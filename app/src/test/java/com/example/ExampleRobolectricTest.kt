@@ -368,7 +368,7 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `external gallery deletion prunes Room DB, evicts fast cache, and emits deleted doc event`() = runBlocking {
+  fun `external gallery deletion prunes Room DB and evicts fast cache`() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val dao = PdfDatabase.getInstance(context).pdfDao()
     val repo = PdfRepository(context)
@@ -383,28 +383,18 @@ class ExampleRobolectricTest {
     assertNotNull(cachedFile)
     assertEquals(true, cachedFile!!.exists())
 
-    val emittedFuture = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).async(
-      start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED
-    ) {
-      repo.deletedLocalDocsFlow.first { batch ->
-        batch.any { it.path == entity.path && it.title == "GalleryDeletedDoc.pdf" }
-      }
-    }
-
     // Simulate external deletion from device Gallery / File Manager
     assertEquals(true, pdfFile.delete())
 
     repo.autoFetchDeviceDocuments()
-    val matchedBatch = kotlinx.coroutines.withTimeout(3_000L) { emittedFuture.await() }
 
     val remaining = dao.getAllPdfsList().map { it.path }
     assertEquals(false, entity.path in remaining)
     assertEquals(false, cachedFile.exists())
-    assertEquals(true, matchedBatch.any { it.path == entity.path && it.title == "GalleryDeletedDoc.pdf" })
   }
 
   @Test
-  fun `mainBottomNavigationBar displays Cloud tab and CloudSyncScreen renders Sign-In and Authenticated states`() {
+  fun `mainBottomNavigationBar displays Documents Recent and Tools tabs`() {
     var currentTab = MainNavTab.FILES
     composeTestRule.setContent {
       com.example.ui.theme.MyApplicationTheme {
@@ -416,116 +406,17 @@ class ExampleRobolectricTest {
     }
     composeTestRule.waitForIdle()
 
-    val cloudTabNode = composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("nav_tab_cloud"),
+    val toolsTabNode = composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("nav_tab_tools"),
       useUnmergedTree = true
     )
-    val cloudBounds = cloudTabNode.fetchSemanticsNode().boundsInRoot
-    assertEquals(true, cloudBounds.width > 0f)
-    assertEquals(true, cloudBounds.height >= 48f)
+    val toolsBounds = toolsTabNode.fetchSemanticsNode().boundsInRoot
+    assertEquals(true, toolsBounds.width > 0f)
+    assertEquals(true, toolsBounds.height >= 48f)
 
-    cloudTabNode.performClick()
+    toolsTabNode.performClick()
     composeTestRule.waitForIdle()
-    assertEquals(MainNavTab.CLOUD, currentTab)
-  }
-
-  @Test
-  fun `cloudSyncAuthenticatedContent renders fast cache card and synced cloud documents`() {
-    val sampleDoc = com.example.data.cloud.CloudDocument(
-      id = "doc_1234567890abcdef",
-      userId = "user_1",
-      title = "Cloud_Contract.pdf",
-      documentType = "PDF",
-      sizeBytes = 25_600L,
-      contentHash = "1234567890abcdef",
-      storagePath = "users/user_1/pdfs/doc_1234567890abcdef.pdf",
-      syncState = com.example.data.cloud.CloudSyncState.SYNCED.name,
-      localPath = "/storage/emulated/0/Download/Cloud_Contract.pdf",
-      folderName = "Download"
-    )
-    var deletedEverywhereTriggered = false
-
-    composeTestRule.setContent {
-      com.example.ui.theme.MyApplicationTheme {
-        com.example.ui.screens.CloudSyncAuthenticatedContent(
-          userEmail = "reader@example.com",
-          userName = "Narayani User",
-          cloudDocsState = com.example.data.cloud.CloudUiState.Success(listOf(sampleDoc)),
-          isSyncing = false,
-          activeSyncTitle = null,
-          storageSetupNeeded = false,
-          cacheStats = com.example.data.cache.CacheStats(fileCount = 2, totalBytes = 4096L),
-          openingDocId = null,
-          onSyncNow = {},
-          onSignOut = {},
-          onClearCache = {},
-          onOpenCloudDoc = {},
-          onDeleteCloudDoc = { _, alsoLocal ->
-            if (alsoLocal) deletedEverywhereTriggered = true
-          }
-        )
-      }
-    }
-    composeTestRule.waitForIdle()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("cloud_fast_cache_card"),
-      useUnmergedTree = true
-    ).fetchSemanticsNode()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("cloud_document_card_Cloud_Contract.pdf"),
-      useUnmergedTree = true
-    ).fetchSemanticsNode()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("cloud_delete_Cloud_Contract.pdf")
-    ).performClick()
-    composeTestRule.waitForIdle()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("confirm_cloud_delete_everywhere")
-    ).performClick()
-    composeTestRule.waitForIdle()
-
-    assertEquals(true, deletedEverywhereTriggered)
-  }
-
-  @Test
-  fun `cloudSyncAuthenticatedContent shows Drive permission banner when setup needed`() {
-    var grantAccessClicked = false
-    composeTestRule.setContent {
-      com.example.ui.theme.MyApplicationTheme {
-        com.example.ui.screens.CloudSyncAuthenticatedContent(
-          userEmail = "reader@example.com",
-          userName = "Narayani User",
-          cloudDocsState = com.example.data.cloud.CloudUiState.Success(emptyList()),
-          isSyncing = false,
-          activeSyncTitle = null,
-          storageSetupNeeded = true,
-          cacheStats = com.example.data.cache.CacheStats(),
-          openingDocId = null,
-          onSyncNow = {},
-          onSignOut = {},
-          onClearCache = {},
-          onOpenCloudDoc = {},
-          onDeleteCloudDoc = { _, _ -> },
-          onGrantDriveAccess = { grantAccessClicked = true }
-        )
-      }
-    }
-    composeTestRule.waitForIdle()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("drive_permission_banner"),
-      useUnmergedTree = true
-    ).fetchSemanticsNode()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("grant_drive_access_button")
-    ).performClick()
-    composeTestRule.waitForIdle()
-    assertEquals(true, grantAccessClicked)
+    assertEquals(MainNavTab.TOOLS, currentTab)
   }
 
   @Test
@@ -686,37 +577,6 @@ class ExampleRobolectricTest {
     ).performClick()
     composeTestRule.waitForIdle()
     assertEquals(true, checkTriggered)
-  }
-
-  @Test
-  fun `cloudSyncScreen sign-in view scrolls on compact height so bottom sign-in button is reachable`() {
-    composeTestRule.setContent {
-      com.example.ui.theme.MyApplicationTheme {
-        androidx.compose.foundation.layout.Box(
-          modifier = androidx.compose.ui.Modifier
-            .size(width = 340.dp, height = 380.dp)
-        ) {
-          com.example.ui.screens.CloudSyncScreen(
-            currentUser = null,
-            cloudViewModel = null,
-            allDocuments = emptyList(),
-            onOpenDocument = {},
-            onDeleteLocalPath = {}
-          )
-        }
-      }
-    }
-    composeTestRule.waitForIdle()
-
-    val scrollContainer = composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("cloud_sign_in_scroll_container"),
-      useUnmergedTree = true
-    )
-    scrollContainer.fetchSemanticsNode()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("cloud_google_sign_in_button")
-    ).performScrollTo().fetchSemanticsNode()
   }
 
   @Test

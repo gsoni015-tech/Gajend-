@@ -8,7 +8,6 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import com.example.data.cache.PdfFastCacheManager
-import com.example.data.cloud.DeletedLocalDoc
 import com.example.data.local.BookmarkEntity
 import com.example.data.local.PdfDao
 import com.example.data.local.PdfDatabase
@@ -16,9 +15,6 @@ import com.example.data.local.PdfEntity
 import com.example.util.PermissionUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -28,8 +24,6 @@ import java.io.FileOutputStream
 class PdfRepository(private val context: Context) {
     private val dao: PdfDao = PdfDatabase.getInstance(context).pdfDao()
     private val scanMutex = Mutex()
-    private val _deletedLocalDocsFlow = MutableSharedFlow<List<DeletedLocalDoc>>(extraBufferCapacity = 16)
-    val deletedLocalDocsFlow: SharedFlow<List<DeletedLocalDoc>> = _deletedLocalDocsFlow.asSharedFlow()
 
     val allPdfs: Flow<List<PdfEntity>> = dao.getAllPdfs()
     val favoritePdfs: Flow<List<PdfEntity>> = dao.getFavoritePdfs()
@@ -430,7 +424,6 @@ class PdfRepository(private val context: Context) {
             val hasFullStorageAccess = PermissionUtils.hasStoragePermission(context)
             val appFilesCanonical = canonicalPathSafe(context.filesDir)
             val appCacheCanonical = canonicalPathSafe(context.cacheDir)
-            val missingDeleted = mutableListOf<DeletedLocalDoc>()
             val missingPaths = mutableListOf<String>()
 
             for (existing in currentEntities) {
@@ -446,13 +439,6 @@ class PdfRepository(private val context: Context) {
                 }
                 if (canVerify && !isEntityAccessible(existing)) {
                     missingPaths.add(existing.path)
-                    missingDeleted.add(
-                        DeletedLocalDoc(
-                            path = existing.path,
-                            title = existing.title,
-                            sizeBytes = existing.sizeBytes
-                        )
-                    )
                     PdfFastCacheManager.evictByEntity(context, existing)
                 }
             }
@@ -461,7 +447,6 @@ class PdfRepository(private val context: Context) {
                 missingPaths.chunked(500).forEach { chunk ->
                     dao.deletePdfsByPaths(chunk)
                 }
-                _deletedLocalDocsFlow.tryEmit(missingDeleted)
             }
         }
     }
@@ -717,15 +702,6 @@ class PdfRepository(private val context: Context) {
             title = existing?.title.orEmpty(),
             sizeBytes = existing?.sizeBytes ?: 0L
         )
-        _deletedLocalDocsFlow.tryEmit(
-            listOf(
-                DeletedLocalDoc(
-                    path = path,
-                    title = existing?.title ?: File(path).name,
-                    sizeBytes = existing?.sizeBytes ?: 0L
-                )
-            )
-        )
     }
 
     suspend fun deletePdfs(paths: List<String>) = withContext(Dispatchers.IO) {
@@ -735,7 +711,7 @@ class PdfRepository(private val context: Context) {
         paths.chunked(500).forEach { chunk ->
             dao.deletePdfsByPaths(chunk)
         }
-        val deletedList = paths.map { p ->
+        paths.forEach { p ->
             val entity = allByPath[p]
             PdfFastCacheManager.evictByPath(
                 context = context,
@@ -743,31 +719,7 @@ class PdfRepository(private val context: Context) {
                 title = entity?.title.orEmpty(),
                 sizeBytes = entity?.sizeBytes ?: 0L
             )
-            DeletedLocalDoc(
-                path = p,
-                title = entity?.title ?: File(p).name,
-                sizeBytes = entity?.sizeBytes ?: 0L
-            )
         }
-        _deletedLocalDocsFlow.tryEmit(deletedList)
-    }
-
-    /**
-     * Used when a document is deleted from the user's Google Account / Cloud:
-     * removes the local physical file, Room entry, and fast mobile cache without
-     * re-emitting another cloud delete event.
-     */
-    suspend fun removeDeletedCloudCopy(path: String) = withContext(Dispatchers.IO) {
-        if (path.isBlank()) return@withContext
-        val existing = dao.getPdfByPath(path)
-        deletePhysicalFiles(listOf(path))
-        dao.deletePdf(path)
-        PdfFastCacheManager.evictByPath(
-            context = context,
-            path = path,
-            title = existing?.title.orEmpty(),
-            sizeBytes = existing?.sizeBytes ?: 0L
-        )
     }
 
     private fun deletePhysicalFiles(paths: List<String>) {

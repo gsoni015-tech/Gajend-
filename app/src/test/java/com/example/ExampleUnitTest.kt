@@ -205,62 +205,6 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun cloudModels_driveIdentityUtf8TruncationAndMimeResolutionWorkSafely() {
-    val entity = com.example.data.local.PdfEntity(
-      path = "/storage/emulated/0/Download/Agreement.pdf",
-      title = "Agreement.pdf",
-      uriString = "file:///storage/emulated/0/Download/Agreement.pdf",
-      sizeBytes = 42_500L,
-      lastModifiedTimestamp = 1_700_000_000L,
-      folderName = "Download"
-    )
-    val id1 = com.example.data.cloud.CloudDocumentIdentity.buildDocId(entity)
-    val id2 = com.example.data.cloud.CloudDocumentIdentity.buildDocId("agreement.pdf", 42_500L)
-    assertEquals(id1, id2)
-    assertTrue(id1.matches(Regex("^doc_[a-f0-9]{40}$")))
-
-    val model = com.example.data.cloud.CloudDocument(
-      id = id1,
-      userId = "uid_123",
-      title = "Agreement.pdf",
-      documentType = "PDF",
-      sizeBytes = 42_500L,
-      contentHash = id1.removePrefix("doc_"),
-      storagePath = "drive://1AbCdEfGhIjK",
-      syncState = "SYNCED",
-      localPath = entity.path,
-      folderName = "Download",
-      driveFileId = "1AbCdEfGhIjK"
-    )
-    assertEquals("1AbCdEfGhIjK", model.resolvedDriveFileId)
-
-    val fallbackModel = model.copy(driveFileId = "")
-    assertEquals("1AbCdEfGhIjK", fallbackModel.resolvedDriveFileId)
-
-    // Multi-byte UTF-8 folder names must stay safely under Google Drive's appProperties byte cap
-    val longHindiFolder = "दस्तावेज़_" + "क".repeat(60)
-    val truncated = com.example.data.cloud.CloudDocumentIdentity.truncateUtf8ForAppProperty(longHindiFolder, maxBytes = 80)
-    assertTrue(truncated.toByteArray(Charsets.UTF_8).size <= 80)
-
-    assertEquals(
-      "application/pdf",
-      com.example.data.cloud.GoogleDriveRepository.mimeTypeForTitle("Contract.PDF")
-    )
-    assertTrue(
-      com.example.data.cloud.GoogleDriveRepository.parseDriveIsoTimestamp("2026-11-21T06:16:43.000Z") > 0L
-    )
-
-    assertEquals(
-      com.example.data.cloud.CloudSyncState.METADATA_ONLY,
-      com.example.data.cloud.CloudSyncState.fromRaw("UNKNOWN_STATE")
-    )
-    assertEquals(
-      com.example.data.cloud.CloudSyncState.SYNCED,
-      com.example.data.cloud.CloudSyncState.fromRaw("SYNCED")
-    )
-  }
-
-  @Test
   fun pdfZoomMath_preventsExcessiveZoomOutAndSplitsVerticalPanForPageScrolling() {
     // Minimum resting zoom must never shrink below 1.0f (fit-to-width)
     assertEquals(1.0f, com.example.ui.components.PdfZoomMath.clampScaleResting(0.35f), 0.0001f)

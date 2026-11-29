@@ -2,7 +2,6 @@ package com.example.data.cache
 
 import android.content.Context
 import android.net.Uri
-import com.example.data.cloud.CloudDocumentIdentity
 import com.example.data.local.PdfEntity
 import com.example.pdf.thumbnail.PdfDocumentThumbnailLoader
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +16,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 
 data class CacheStats(
     val fileCount: Int = 0,
@@ -66,9 +66,24 @@ object PdfFastCacheManager {
         }
     }
 
+    private fun buildDocId(entity: PdfEntity): String {
+        return buildDocId(title = entity.title, sizeBytes = entity.sizeBytes, path = entity.path)
+    }
+
+    private fun buildDocId(title: String, sizeBytes: Long, path: String = ""): String {
+        val key = if (title.isNotBlank() && sizeBytes > 0L) {
+            "${title.trim().lowercase()}|$sizeBytes"
+        } else {
+            "${title.trim().lowercase()}|$sizeBytes|$path"
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        return "doc_${hex.take(40)}"
+    }
+
     suspend fun getOrWarmFastFile(context: Context, entity: PdfEntity): File? = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
-        val cloudId = CloudDocumentIdentity.buildDocId(entity)
+        val cloudId = buildDocId(entity)
         val cached = getCachedFileForEntity(appCtx, entity, cloudId)
         if (cached != null) {
             touchIndex(appCtx, cloudId, entity.path, cached.name, cached.length(), entity.lastModifiedTimestamp)
@@ -133,61 +148,25 @@ object PdfFastCacheManager {
     }
 
     fun getFastReadableFileIfPresent(context: Context, entity: PdfEntity): File? {
-        val cloudId = CloudDocumentIdentity.buildDocId(entity)
+        val cloudId = buildDocId(entity)
         val cached = getCachedFileForEntity(context.applicationContext, entity, cloudId)
         if (cached != null) return cached
         val direct = File(entity.path)
         return if (!entity.path.startsWith("content://") && direct.exists() && direct.canRead()) direct else null
     }
 
-    fun getCachedFileByCloudId(context: Context, cloudId: String, titleHint: String = ""): File? {
-        val appCtx = context.applicationContext
-        val dir = cacheDir(appCtx)
-        val indexedName = readEntry(appCtx, cloudId)?.optString("fileName").orEmpty()
-        if (indexedName.isNotBlank()) {
-            val f = File(dir, indexedName)
-            if (f.exists() && f.length() > 0L) return f
-        }
-        val ext = titleHint.substringAfterLast('.', "pdf").lowercase().ifBlank { "pdf" }
-        val candidate = File(dir, "$cloudId.$ext")
-        if (candidate.exists() && candidate.length() > 0L) return candidate
-        return dir.listFiles()?.firstOrNull { it.isFile && it.name.startsWith("$cloudId.") && it.length() > 0L }
-    }
-
-    fun createCacheTargetFile(context: Context, cloudId: String, title: String): File {
-        val ext = title.substringAfterLast('.', "pdf").lowercase().ifBlank { "pdf" }
-        return File(cacheDir(context), "$cloudId.$ext")
-    }
-
-    fun registerCloudCachedFile(
-        context: Context,
-        cloudId: String,
-        file: File,
-        localPath: String = ""
-    ) {
-        if (!file.exists() || file.length() <= 0L) return
-        val appCtx = context.applicationContext
-        touchIndex(appCtx, cloudId, localPath, file.name, file.length(), file.lastModified())
-        enforceLruBudget(appCtx, protectedFileName = file.name)
-        refreshStats(appCtx)
-    }
-
     fun evictByEntity(context: Context, entity: PdfEntity) {
-        val cloudId = CloudDocumentIdentity.buildDocId(entity)
+        val cloudId = buildDocId(entity)
         evict(context, cloudId = cloudId, localPath = entity.path)
     }
 
     fun evictByPath(context: Context, path: String, title: String = "", sizeBytes: Long = 0L) {
         val cloudId = if (title.isNotBlank() && sizeBytes > 0L) {
-            CloudDocumentIdentity.buildDocId(title = title, sizeBytes = sizeBytes, path = path)
+            buildDocId(title = title, sizeBytes = sizeBytes, path = path)
         } else {
             findCloudIdByPath(context, path)
         }
         evict(context, cloudId = cloudId, localPath = path)
-    }
-
-    fun evictByCloudId(context: Context, cloudId: String) {
-        evict(context, cloudId = cloudId, localPath = null)
     }
 
     fun evict(context: Context, cloudId: String?, localPath: String?) {

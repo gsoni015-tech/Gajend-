@@ -129,8 +129,6 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     val pendingOpenDocument = MutableStateFlow<PdfEntity?>(null)
     private var lastScanCompletedAtMs: Long = 0L
 
-    val deletedLocalDocsFlow = repository.deletedLocalDocsFlow
-
     val allPdfs = repository.allPdfs.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
@@ -245,19 +243,6 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.recordOpened(entity.path)
             checkBookmarkStatus(entity.path, 1)
-        }
-    }
-
-    fun deleteLocalCopyFromCloudSync(path: String) {
-        if (path.isBlank()) return
-        viewModelScope.launch {
-            repository.removeDeletedCloudCopy(path)
-            if (selectedPdf.value?.path == path) {
-                selectedPdf.value = null
-            }
-            if (path in selectedPaths.value) {
-                selectedPaths.value = selectedPaths.value - path
-            }
         }
     }
 

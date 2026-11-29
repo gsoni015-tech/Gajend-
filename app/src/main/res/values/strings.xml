@@ -15,21 +15,4 @@
     <string name="recent_empty_filtered_subtitle">Try clearing your search or switching the document filter.</string>
     <string name="recent_browse_documents">Browse Documents</string>
     <string name="recent_reset_filters">Show All Recent</string>
-    <string name="nav_tab_cloud">Drive</string>
-    <string name="cloud_sync_title">Google Drive</string>
-    <string name="cloud_sign_in_title">Auto-Sync PDFs to Google Drive</string>
-    <string name="cloud_sign_in_subtitle">Automatically back up every new PDF to your Google Drive folder (Narayani PDF Reader) and keep fast local cache in sync across Reader, Gallery, and Drive.</string>
-    <string name="cloud_sign_in_button">Sign in with Google</string>
-    <string name="cloud_feature_auto_upload_title">Automatic PDF Drive Upload</string>
-    <string name="cloud_feature_auto_upload_desc">Any PDF received, imported, or created uploads automatically to your Google Drive folder.</string>
-    <string name="cloud_feature_three_way_delete_title">3-Way Delete Synchronization</string>
-    <string name="cloud_feature_three_way_delete_desc">Deleting from PDF Reader, Device Gallery, or Google Drive deletes from Drive and clears cache automatically.</string>
-    <string name="cloud_feature_fast_cache_title">High-Speed Mobile Cache</string>
-    <string name="cloud_feature_fast_cache_desc">Keeps active PDFs ready locally for instant opening without lag, and auto-cleans when deleted.</string>
-    <string name="cloud_fast_cache_label">Mobile Fast Cache</string>
-    <string name="cloud_clear_cache">Clear Cache</string>
-    <string name="cloud_empty_title">Your Google Drive Is Ready</string>
-    <string name="cloud_empty_subtitle">New PDFs on your device will upload automatically to Google Drive. Tap below to upload existing PDFs right now.</string>
-    <string name="cloud_storage_setup_notice">Allow Google Drive permission so Narayani PDF Reader can automatically upload, open, and sync PDFs in your Drive folder.</string>
-    <string name="cloud_grant_drive_access">Allow Google Drive Access</string>
 </resources>

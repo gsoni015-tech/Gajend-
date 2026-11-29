@@ -12,6 +12,7 @@ import androidx.annotation.Keep
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.R
+import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.IgnoreExtraProperties
@@ -289,6 +290,9 @@ object AppUpdateManager {
         val appContext = context.applicationContext
 
         try {
+            if (FirebaseApp.getApps(appContext).isEmpty() && FirebaseApp.initializeApp(appContext) == null) {
+                throw IllegalStateException("Firebase is not initialized")
+            }
             val dbId = appContext.getString(R.string.firestore_database_id)
             val db = FirebaseFirestore.getInstance(dbId)
             val source = if (isManual) Source.SERVER else Source.DEFAULT

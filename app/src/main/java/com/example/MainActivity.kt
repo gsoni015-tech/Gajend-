@@ -38,7 +38,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AddToDrive
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.History
@@ -56,10 +55,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,28 +64,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.credentials.CredentialManager
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.repeatOnLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ads.StartIoAdManager
 import com.example.ads.StartIoBannerAdView
 import com.example.data.cache.PdfFastCacheManager
-import com.example.data.cloud.GoogleDriveRepository
-import com.example.data.cloud.attemptAutoSignIn
-import com.example.data.cloud.authStateFlow
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
 import com.example.ui.components.AppUpdateDialog
-import com.example.ui.screens.CloudSyncScreen
 import com.example.ui.screens.ExcelViewerScreen
 import com.example.ui.screens.FileListScreen
 import com.example.ui.screens.PdfEditorScreen
@@ -104,21 +90,15 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WhiteMixBorder
 import com.example.ui.theme.WhiteMixSurface
-import com.example.ui.viewmodel.CloudSyncViewModel
 import com.example.ui.viewmodel.PdfViewModel
 import com.example.update.AppUpdateManager
 import com.example.util.PermissionUtils
-import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.auth
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.launch
 import java.io.File
 
 enum class MainNavTab(val title: String, val icon: ImageVector) {
     FILES("Documents", Icons.Default.Description),
     RECENT("Recent Files", Icons.Default.History),
-    CLOUD("Drive", Icons.Default.AddToDrive),
     TOOLS("Tools", Icons.Default.Build)
 }
 
@@ -209,54 +189,13 @@ class MainActivity : ComponentActivity() {
 fun MainAppContent(viewModel: PdfViewModel) {
     val context = LocalContext.current
     val activity = context as? Activity
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val appScope = rememberCoroutineScope()
     val isFirebaseReady = remember(context) { isFirebaseReady(context) }
-    val credentialManager = remember(context) {
-        try {
-            CredentialManager.create(context)
-        } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "CredentialManager creation failed", t)
-            null
-        }
-    }
 
     var currentScreen by remember { mutableStateOf<AppScreen>(AppScreen.Main) }
     var selectedNavTab by remember { mutableStateOf(MainNavTab.FILES) }
     val pendingOpenDocument by viewModel.pendingOpenDocument.collectAsState()
-    val allDocuments by viewModel.allPdfs.collectAsState()
     val updateState by AppUpdateManager.state.collectAsState()
     val isUpdateDialogVisible by AppUpdateManager.dialogVisible.collectAsState()
-
-    val firebaseAuth = remember(isFirebaseReady) {
-        if (isFirebaseReady) {
-            try {
-                Firebase.auth
-            } catch (t: Throwable) {
-                Log.w(MAIN_ACTIVITY_TAG, "Firebase.auth unavailable", t)
-                null
-            }
-        } else {
-            null
-        }
-    }
-    val initialUser = remember(firebaseAuth) {
-        try {
-            firebaseAuth?.currentUser
-        } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "Failed to read Firebase currentUser", t)
-            null
-        }
-    }
-    val authFlow = remember(firebaseAuth) {
-        try {
-            firebaseAuth?.authStateFlow() ?: flowOf(null)
-        } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "Failed to observe Firebase auth state", t)
-            flowOf(null)
-        }
-    }
-    val currentUser by authFlow.collectAsState(initial = initialUser)
 
     LaunchedEffect(Unit) {
         try {
@@ -264,66 +203,12 @@ fun MainAppContent(viewModel: PdfViewModel) {
         } catch (t: Throwable) {
             Log.w(MAIN_ACTIVITY_TAG, "PdfFastCacheManager refreshStats failed", t)
         }
-        if (isFirebaseReady && credentialManager != null) {
-            try {
-                attemptAutoSignIn(
-                    context = context,
-                    credentialManager = credentialManager,
-                    onAuthSuccess = {},
-                    onUnauthenticated = {},
-                    scope = appScope
-                )
-            } catch (t: Throwable) {
-                Log.w(MAIN_ACTIVITY_TAG, "Auto sign-in skipped", t)
-            }
-        }
         if (isFirebaseReady) {
             try {
                 AppUpdateManager.startCheckForUpdates(activity ?: context, isManual = false)
             } catch (t: Throwable) {
                 Log.w(MAIN_ACTIVITY_TAG, "App update check failed on launch", t)
             }
-        }
-    }
-
-    val cloudViewModel: CloudSyncViewModel? = currentUser?.let { user ->
-        key(user.uid) {
-            val driveRepository = remember(user.uid) {
-                GoogleDriveRepository(context.applicationContext)
-            }
-            val factory = remember(user.uid, driveRepository) {
-                object : ViewModelProvider.Factory {
-                    @Suppress("UNCHECKED_CAST")
-                    override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                        return CloudSyncViewModel(
-                            driveRepository = driveRepository,
-                            context = context.applicationContext,
-                            currentUserId = user.uid
-                        ) as T
-                    }
-                }
-            }
-            val vm: CloudSyncViewModel = viewModel(key = "drive_${user.uid}", factory = factory)
-
-            LaunchedEffect(allDocuments, user.uid) {
-                vm.autoSyncLocalPdfs(allDocuments)
-            }
-            LaunchedEffect(user.uid) {
-                viewModel.deletedLocalDocsFlow.collect { deletedDocs ->
-                    vm.handleLocalDeletions(deletedDocs)
-                }
-            }
-            LaunchedEffect(user.uid) {
-                vm.remoteDeletedLocalPaths.collect { path ->
-                    viewModel.deleteLocalCopyFromCloudSync(path)
-                }
-            }
-            LaunchedEffect(lifecycleOwner, user.uid) {
-                lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                    vm.refreshDriveInBackground()
-                }
-            }
-            vm
         }
     }
 
@@ -454,15 +339,6 @@ fun MainAppContent(viewModel: PdfViewModel) {
                                     viewModel = viewModel,
                                     onOpenDocument = { checkAndOpenDocument(it) },
                                     onNavigateToDocuments = { selectedNavTab = MainNavTab.FILES }
-                                )
-                            }
-                            MainNavTab.CLOUD -> {
-                                CloudSyncScreen(
-                                    currentUser = currentUser,
-                                    cloudViewModel = cloudViewModel,
-                                    allDocuments = allDocuments,
-                                    onOpenDocument = { checkAndOpenDocument(it) },
-                                    onDeleteLocalPath = { viewModel.deleteLocalCopyFromCloudSync(it) }
                                 )
                             }
                             MainNavTab.TOOLS -> {
