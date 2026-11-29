@@ -100,7 +100,13 @@ fun CloudSyncScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManager = remember(context) {
+        try {
+            CredentialManager.create(context)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     var isSigningIn by remember { mutableStateOf(false) }
     var authErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -145,11 +151,16 @@ fun CloudSyncScreen(
                             isSigningIn = isSigningIn,
                             authErrorMessage = authErrorMessage,
                             onSignInClick = {
+                                val cm = credentialManager
+                                if (cm == null) {
+                                    authErrorMessage = "Google Credential Manager is unavailable on this device."
+                                    return@CloudSignInSection
+                                }
                                 isSigningIn = true
                                 authErrorMessage = null
                                 onGoogleSignInClicked(
                                     context = context,
-                                    credentialManager = credentialManager,
+                                    credentialManager = cm,
                                     onAuthSuccess = {
                                         isSigningIn = false
                                         authErrorMessage = null
@@ -221,10 +232,13 @@ fun CloudSyncScreen(
         onSyncNow = { cloudViewModel.syncAllNow(allDocuments) },
         onGrantDriveAccess = { cloudViewModel.requestDrivePermission(allDocuments) },
         onSignOut = {
-            signOutGoogleAccount(
-                credentialManager = credentialManager,
-                scope = scope
-            )
+            val cm = credentialManager
+            if (cm != null) {
+                signOutGoogleAccount(
+                    credentialManager = cm,
+                    scope = scope
+                )
+            }
         },
         onClearCache = { cloudViewModel.clearMobileCache() },
         onOpenCloudDoc = { doc ->

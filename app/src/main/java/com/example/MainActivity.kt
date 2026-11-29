@@ -1,9 +1,11 @@
 package com.example
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -108,7 +110,6 @@ import com.example.update.AppUpdateManager
 import com.example.util.PermissionUtils
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -127,19 +128,39 @@ sealed class AppScreen {
     data class Editor(val file: File) : AppScreen()
 }
 
+private const val MAIN_ACTIVITY_TAG = "MainActivity"
+
+private fun isFirebaseReady(context: Context): Boolean {
+    return try {
+        val appContext = context.applicationContext ?: context
+        if (FirebaseApp.getApps(appContext).isNotEmpty()) {
+            true
+        } else {
+            FirebaseApp.initializeApp(appContext) != null
+        }
+    } catch (t: Throwable) {
+        Log.w(MAIN_ACTIVITY_TAG, "Firebase initialization unavailable", t)
+        false
+    }
+}
+
 class MainActivity : ComponentActivity() {
     private val viewModel: PdfViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        isFirebaseReady(this)
         try {
             StartIoAdManager.initialize(this)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "StartIoAdManager initialization failed", t)
         }
         try {
             AppUpdateManager.bindActivity(this)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "AppUpdateManager bindActivity failed", t)
         }
 
         // Handle external Intent if opened with document
@@ -156,12 +177,14 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         try {
             StartIoAdManager.onAppResumed(this)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "StartIoAdManager onAppResumed failed", t)
         }
         try {
             AppUpdateManager.bindActivity(this)
             AppUpdateManager.refreshInstallPermissionState(this)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "AppUpdateManager resume failed", t)
         }
     }
 
@@ -188,10 +211,12 @@ fun MainAppContent(viewModel: PdfViewModel) {
     val activity = context as? Activity
     val lifecycleOwner = LocalLifecycleOwner.current
     val appScope = rememberCoroutineScope()
+    val isFirebaseReady = remember(context) { isFirebaseReady(context) }
     val credentialManager = remember(context) {
         try {
             CredentialManager.create(context)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "CredentialManager creation failed", t)
             null
         }
     }
@@ -203,41 +228,41 @@ fun MainAppContent(viewModel: PdfViewModel) {
     val updateState by AppUpdateManager.state.collectAsState()
     val isUpdateDialogVisible by AppUpdateManager.dialogVisible.collectAsState()
 
-    val isFirebaseReady = remember(context) {
-        try {
-            FirebaseApp.initializeApp(context.applicationContext) != null ||
-                FirebaseApp.getApps(context.applicationContext).isNotEmpty()
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    val currentUser: FirebaseUser? by remember(isFirebaseReady) {
-        if (!isFirebaseReady) {
-            flowOf(null)
-        } else {
+    val firebaseAuth = remember(isFirebaseReady) {
+        if (isFirebaseReady) {
             try {
-                Firebase.auth.authStateFlow()
-            } catch (_: Throwable) {
-                flowOf(null)
-            }
-        }
-    }.collectAsState(
-        initial = if (isFirebaseReady) {
-            try {
-                Firebase.auth.currentUser
-            } catch (_: Throwable) {
+                Firebase.auth
+            } catch (t: Throwable) {
+                Log.w(MAIN_ACTIVITY_TAG, "Firebase.auth unavailable", t)
                 null
             }
         } else {
             null
         }
-    )
+    }
+    val initialUser = remember(firebaseAuth) {
+        try {
+            firebaseAuth?.currentUser
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "Failed to read Firebase currentUser", t)
+            null
+        }
+    }
+    val authFlow = remember(firebaseAuth) {
+        try {
+            firebaseAuth?.authStateFlow() ?: flowOf(null)
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "Failed to observe Firebase auth state", t)
+            flowOf(null)
+        }
+    }
+    val currentUser by authFlow.collectAsState(initial = initialUser)
 
     LaunchedEffect(Unit) {
         try {
             PdfFastCacheManager.refreshStats(context.applicationContext)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "PdfFastCacheManager refreshStats failed", t)
         }
         if (isFirebaseReady && credentialManager != null) {
             try {
@@ -248,13 +273,15 @@ fun MainAppContent(viewModel: PdfViewModel) {
                     onUnauthenticated = {},
                     scope = appScope
                 )
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(MAIN_ACTIVITY_TAG, "Auto sign-in skipped", t)
             }
         }
         if (isFirebaseReady) {
             try {
                 AppUpdateManager.startCheckForUpdates(activity ?: context, isManual = false)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(MAIN_ACTIVITY_TAG, "App update check failed on launch", t)
             }
         }
     }
@@ -309,7 +336,13 @@ fun MainAppContent(viewModel: PdfViewModel) {
     var pinError by remember { mutableStateOf(false) }
 
     fun openWithInterstitialCheck(entity: PdfEntity) {
-        StartIoAdManager.showOpenDocumentInterstitial(activity) {
+        try {
+            StartIoAdManager.showOpenDocumentInterstitial(activity) {
+                viewModel.openPdf(entity)
+                currentScreen = AppScreen.Viewer(entity)
+            }
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "StartIoAdManager interstitial failed, opening document directly", t)
             viewModel.openPdf(entity)
             currentScreen = AppScreen.Viewer(entity)
         }
@@ -520,7 +553,13 @@ fun MainAppContent(viewModel: PdfViewModel) {
             AppUpdateManager.openPlayStoreForUpdate(activity ?: context)
         },
         onRetryCheck = {
-            AppUpdateManager.startCheckForUpdates(activity ?: context, isManual = true)
+            if (isFirebaseReady) {
+                try {
+                    AppUpdateManager.startCheckForUpdates(activity ?: context, isManual = true)
+                } catch (t: Throwable) {
+                    Log.w(MAIN_ACTIVITY_TAG, "Manual update check failed", t)
+                }
+            }
         }
     )
 }

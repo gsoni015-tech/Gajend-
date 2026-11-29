@@ -17,7 +17,10 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+import com.example.BuildConfig
+import com.example.R
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -139,6 +142,20 @@ object GoogleDriveAuthHelper {
     }
 }
 
+internal fun isFirebaseAuthReady(context: Context): Boolean {
+    return try {
+        val appContext = context.applicationContext ?: context
+        if (FirebaseApp.getApps(appContext).isNotEmpty()) {
+            true
+        } else {
+            FirebaseApp.initializeApp(appContext) != null
+        }
+    } catch (t: Throwable) {
+        Log.w(AUTH_TAG, "Firebase initialization unavailable", t)
+        false
+    }
+}
+
 fun attemptAutoSignIn(
     context: Context,
     credentialManager: CredentialManager,
@@ -146,7 +163,18 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
-    if (Firebase.auth.currentUser != null) {
+    if (!isFirebaseAuthReady(context)) {
+        onUnauthenticated()
+        return
+    }
+    val currentUser = try {
+        Firebase.auth.currentUser
+    } catch (t: Throwable) {
+        Log.w(AUTH_TAG, "Firebase.auth unavailable during auto sign-in", t)
+        onUnauthenticated()
+        return
+    }
+    if (currentUser != null) {
         onAuthSuccess()
         return
     }
@@ -193,8 +221,12 @@ fun onGoogleSignInClicked(
         onAuthError("Activity context unavailable for Google Sign-In")
         return
     }
+    if (!isFirebaseAuthReady(context)) {
+        onAuthError("Google Sign-In is unavailable in this build. Please ensure Firebase (google-services.json) is configured.")
+        return
+    }
     val clientId = resolveDefaultWebClientId(context) ?: run {
-        onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
+        onAuthError("Google Sign-In is unavailable in this build. Please ensure Firebase (google-services.json) is configured.")
         return
     }
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
@@ -235,7 +267,11 @@ fun signOutGoogleAccount(
             } catch (e: Exception) {
                 Log.w(AUTH_TAG, "Failed to clear credential state: ${e.message}")
             } finally {
-                Firebase.auth.signOut()
+                try {
+                    Firebase.auth.signOut()
+                } catch (t: Throwable) {
+                    Log.w(AUTH_TAG, "Failed to sign out FirebaseAuth: ${t.message}")
+                }
                 onSignOutComplete()
             }
         }
@@ -244,18 +280,36 @@ fun signOutGoogleAccount(
 
 @Suppress("DiscouragedApi")
 internal fun resolveDefaultWebClientId(context: Context): String? {
-    return try {
-        val resId = context.resources.getIdentifier(
-            "default_web_client_id",
-            "string",
-            context.packageName
-        )
-        if (resId == 0) {
-            null
-        } else {
-            context.getString(resId).trim().takeIf { it.isNotEmpty() }
+    val appContext = context.applicationContext ?: context
+    try {
+        val field = R.string::class.java.getField("default_web_client_id")
+        val resId = field.getInt(null)
+        if (resId != 0) {
+            val value = appContext.getString(resId).trim()
+            if (value.isNotEmpty()) return value
         }
-    } catch (_: Exception) {
-        null
+    } catch (_: Throwable) {
     }
+
+    val candidatePackages = listOf(
+        appContext.packageName,
+        context.packageName,
+        BuildConfig.APPLICATION_ID,
+        "com.example"
+    ).distinct()
+    for (pkg in candidatePackages) {
+        try {
+            val resId = appContext.resources.getIdentifier(
+                "default_web_client_id",
+                "string",
+                pkg
+            )
+            if (resId != 0) {
+                val value = appContext.getString(resId).trim()
+                if (value.isNotEmpty()) return value
+            }
+        } catch (_: Throwable) {
+        }
+    }
+    return null
 }
