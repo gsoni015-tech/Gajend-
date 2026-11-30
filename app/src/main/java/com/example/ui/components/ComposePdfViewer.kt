@@ -919,6 +919,17 @@ private fun ContinuousVerticalViewer(
             }
         }
 
+        // Draggable Fast Scrollbar for large multi-page PDFs
+        LazyListFastScrollbar(
+            listState = listState,
+            totalItemsCount = pageCount,
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(bottom = 52.dp),
+            bubbleLabelProvider = { idx, total -> "Page ${idx + 1} / $total" },
+            testTag = "pdf_fast_scrollbar"
+        )
+
         // Fixed unscaled floating Page Navigation Pill at bottom center
         PdfPageNavigationPill(
             currentPage = displayPageNumber,

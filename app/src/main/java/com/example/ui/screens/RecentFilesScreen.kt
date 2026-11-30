@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -73,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.PdfEntity
 import com.example.ui.components.DocumentQuickPreviewBottomSheet
+import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandOnPrimaryContainer
 import com.example.ui.theme.BrandPrimary
@@ -143,6 +145,7 @@ fun RecentFilesScreenContent(
     var deleteEntity by remember { mutableStateOf<PdfEntity?>(null) }
     var pinEntity by remember { mutableStateOf<PdfEntity?>(null) }
     var showClearDialog by remember { mutableStateOf(false) }
+    val recentListState = rememberLazyListState()
 
     Scaffold(
         modifier = modifier
@@ -306,6 +309,7 @@ fun RecentFilesScreenContent(
                     )
                 } else {
                     LazyColumn(
+                        state = recentListState,
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("recent_files_list"),
@@ -330,6 +334,13 @@ fun RecentFilesScreenContent(
                             )
                         }
                     }
+                    LazyListFastScrollbar(
+                        listState = recentListState,
+                        totalItemsCount = recentFiles.size,
+                        modifier = Modifier.align(Alignment.CenterEnd),
+                        bubbleLabelProvider = { idx, total -> "${idx + 1} / $total" },
+                        testTag = "recent_list_fast_scrollbar"
+                    )
                 }
             }
         }

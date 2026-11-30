@@ -104,6 +104,7 @@ import com.example.pdf.OfficePrintHelper
 import com.example.reader.OfficeDocumentHelper
 import com.example.reader.TextToSpeechHelper
 import com.example.reader.WordDocument
+import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.theme.AppFonts
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -901,6 +902,18 @@ fun WordViewerScreen(
                             }
                             }
                         }
+
+                        // Draggable Fast Scrollbar for large Word documents
+                        LazyListFastScrollbar(
+                            listState = wordListState,
+                            totalItemsCount = wordDoc.paragraphs.size,
+                            modifier = Modifier.align(Alignment.CenterEnd),
+                            bubbleLabelProvider = { idx, total ->
+                                val pct = if (total > 1) ((idx.toFloat() / (total - 1)) * 100).roundToInt() else 100
+                                "Para ${idx + 1} / $total • $pct%"
+                            },
+                            testTag = "word_fast_scrollbar"
+                        )
                     }
 
                     // Floating Reset Zoom Pill when scaled

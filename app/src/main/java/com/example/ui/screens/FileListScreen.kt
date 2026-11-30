@@ -139,6 +139,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
+import com.example.ui.components.LazyGridFastScrollbar
+import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandOnPrimaryContainer
 import com.example.ui.theme.BrandPrimary
@@ -882,6 +884,13 @@ fun FileListScreen(
                                 )
                             }
                         }
+                        LazyGridFastScrollbar(
+                            gridState = gridState,
+                            totalItemsCount = displayedItems.size,
+                            modifier = Modifier.align(Alignment.CenterEnd),
+                            bubbleLabelProvider = { idx, total -> "${idx + 1} / $total" },
+                            testTag = "file_grid_fast_scrollbar"
+                        )
                     } else {
                         LazyColumn(
                             state = listState,
@@ -910,6 +919,13 @@ fun FileListScreen(
                                 )
                             }
                         }
+                        LazyListFastScrollbar(
+                            listState = listState,
+                            totalItemsCount = displayedItems.size,
+                            modifier = Modifier.align(Alignment.CenterEnd),
+                            bubbleLabelProvider = { idx, total -> "${idx + 1} / $total" },
+                            testTag = "file_list_fast_scrollbar"
+                        )
                     }
                 }
             }

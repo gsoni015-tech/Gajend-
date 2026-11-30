@@ -109,6 +109,8 @@ import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
 import com.example.reader.ExcelDocument
 import com.example.reader.OfficeDocumentHelper
+import com.example.ui.components.HorizontalFastScrollbar
+import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.theme.AppFonts
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -1177,6 +1179,39 @@ fun ExcelViewerScreen(
                                         }
                                     }
                                 }
+
+                                // Vertical Fast Scrollbar for large Excel sheets (Grid or Card List)
+                                LazyListFastScrollbar(
+                                    listState = if (isListView) cardListState else gridListState,
+                                    totalItemsCount = if (isListView) sheet.rows.size else sheet.rows.size + 1,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .padding(bottom = if (isListView) 0.dp else 22.dp),
+                                    bubbleLabelProvider = { idx, total ->
+                                        if (isListView) {
+                                            "Row ${idx + 1} / $total"
+                                        } else {
+                                            val rowNum = idx.coerceAtLeast(1)
+                                            "Row $rowNum / ${(total - 1).coerceAtLeast(1)}"
+                                        }
+                                    },
+                                    testTag = "excel_vertical_fast_scrollbar"
+                                )
+
+                                // Horizontal Fast Scrollbar for wide multi-column Excel grids
+                                if (!isListView) {
+                                    HorizontalFastScrollbar(
+                                        scrollState = horizontalScrollState,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .padding(bottom = 2.dp),
+                                        labelProvider = { fraction ->
+                                            val colIndex = (fraction * (colCount - 1)).roundToInt().coerceIn(0, colCount - 1)
+                                            "Col ${colIndex + 1} / $colCount"
+                                        },
+                                        testTag = "excel_horizontal_fast_scrollbar"
+                                    )
+                                }
                             }
                         }
                     }
@@ -1186,7 +1221,7 @@ fun ExcelViewerScreen(
                         Surface(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .padding(bottom = 20.dp)
+                                .padding(bottom = if (isListView) 20.dp else 34.dp)
                                 .clip(RoundedCornerShape(20.dp))
                                 .clickable {
                                     animateExcelZoomTo(1.0f)
