@@ -90,6 +90,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 
 enum class PdfViewerScrollMode {
@@ -324,6 +325,20 @@ internal object PdfZoomMath {
     const val PINCH_ELASTIC_MIN_RATIO = 0.90f
     const val PINCH_ELASTIC_MAX_RATIO = 1.08f
     const val ZOOM_ACTIVE_EPSILON = 0.02f
+    const val QUICK_ZOOM_SENSITIVITY_PER_DP = 0.0075f
+
+    fun computeQuickZoomScale(
+        currentScale: Float,
+        verticalDeltaPx: Float,
+        densityPxPerDp: Float,
+        minScale: Float = DEFAULT_MIN_SCALE,
+        maxScale: Float = DEFAULT_MAX_SCALE
+    ): Float {
+        val safeDensity = densityPxPerDp.coerceAtLeast(0.5f)
+        val deltaDp = verticalDeltaPx / safeDensity
+        val factor = exp(deltaDp * QUICK_ZOOM_SENSITIVITY_PER_DP)
+        return clampScaleDuringPinch(currentScale * factor, minScale, maxScale)
+    }
 
     fun clampScaleResting(
         scale: Float,
@@ -539,13 +554,23 @@ fun SmoothZoomableBox(
                         var horizontalEdgeOverscroll = 0f
                         val velocityTracker = VelocityTracker()
 
-                        val longPressJob = onLongPress?.let { callback ->
-                            coroutineScope.launch {
-                                delay(500)
-                                if (!isMultiTouch && !hasMoved) {
-                                    callback()
+                        val isPotentialDoubleTap = lastTapTime > 0L &&
+                            (downTime - lastTapTime) in 0L..doubleTapTimeout &&
+                            (downPosition - lastTapPosition).getDistance() < doubleTapSlopPx
+                        var isDoubleTapDragging = false
+                        var prevQuickZoomY = downPosition.y
+
+                        val longPressJob = if (!isPotentialDoubleTap) {
+                            onLongPress?.let { callback ->
+                                coroutineScope.launch {
+                                    delay(500)
+                                    if (!isMultiTouch && !hasMoved && !isDoubleTapDragging) {
+                                        callback()
+                                    }
                                 }
                             }
+                        } else {
+                            null
                         }
 
                         var prevDist = 0f
@@ -559,6 +584,7 @@ fun SmoothZoomableBox(
 
                             if (pointerCount >= 2) {
                                 isMultiTouch = true
+                                isDoubleTapDragging = false
                                 longPressJob?.cancel()
                                 val p0 = pointers[0].position
                                 val p1 = pointers[1].position
@@ -601,10 +627,45 @@ fun SmoothZoomableBox(
                                     if (!hasMoved && distFromDown > viewConfiguration.touchSlop) {
                                         hasMoved = true
                                         longPressJob?.cancel()
+                                        if (isPotentialDoubleTap) {
+                                            isDoubleTapDragging = true
+                                            lastTapTime = 0L
+                                            prevQuickZoomY = p.position.y
+                                        }
                                     }
 
-                                    // When zoomed in above 1.0x, coordinate X pan + Y pan/page scrolling
-                                    if (hasMoved && scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON) {
+                                    if (isDoubleTapDragging) {
+                                        val dy = p.position.y - prevQuickZoomY
+                                        prevQuickZoomY = p.position.y
+                                        if (abs(dy) > 0.01f) {
+                                            val oldScale = scaleState
+                                            val newScale = PdfZoomMath.computeQuickZoomScale(
+                                                currentScale = oldScale,
+                                                verticalDeltaPx = dy,
+                                                densityPxPerDp = density.density,
+                                                minScale = effectiveMinScale,
+                                                maxScale = effectiveMaxScale
+                                            )
+                                            val (clampedX, clampedY) = PdfZoomMath.computePinchFocalOffsets(
+                                                oldScale = oldScale,
+                                                newScale = newScale,
+                                                oldX = offsetXState,
+                                                oldY = offsetYState,
+                                                prevCentroidX = downPosition.x,
+                                                prevCentroidY = downPosition.y,
+                                                currCentroidX = downPosition.x,
+                                                currCentroidY = downPosition.y,
+                                                viewWidth = viewWidth,
+                                                viewHeight = viewHeight,
+                                                isPageLocked = isPageLocked
+                                            )
+                                            scaleState = newScale
+                                            offsetXState = clampedX
+                                            offsetYState = clampedY
+                                        }
+                                        p.consume()
+                                    } else if (hasMoved && scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON) {
+                                        // When zoomed in above 1.0x, coordinate X pan + Y pan/page scrolling
                                         velocityTracker.addPosition(p.uptimeMillis, p.position)
                                         val panDelta = p.position - p.previousPosition
 
@@ -633,11 +694,8 @@ fun SmoothZoomableBox(
 
                         longPressJob?.cancel()
 
-                        if (!isMultiTouch && !hasMoved && (releaseTime - downTime < 280L)) {
-                            val timeSinceLast = releaseTime - lastTapTime
-                            val distFromLast = (downPosition - lastTapPosition).getDistance()
-
-                            if (lastTapTime > 0L && timeSinceLast in 0L..doubleTapTimeout && distFromLast < doubleTapSlopPx) {
+                        if (!isMultiTouch && !isDoubleTapDragging && !hasMoved && (releaseTime - downTime < 280L)) {
+                            if (isPotentialDoubleTap) {
                                 lastTapTime = 0L
                                 if (scaleState > effectiveMinScale + 0.06f) {
                                     animateScaleAndOffsets(
@@ -667,6 +725,9 @@ fun SmoothZoomableBox(
                                 lastTapPosition = downPosition
                             }
                         } else {
+                            if (isDoubleTapDragging || isPotentialDoubleTap || isMultiTouch) {
+                                lastTapTime = 0L
+                            }
                             val restingScale = PdfZoomMath.clampScaleResting(
                                 scaleState,
                                 effectiveMinScale,
@@ -700,6 +761,7 @@ fun SmoothZoomableBox(
 
                                 val switchedPage = if (
                                     !isMultiTouch &&
+                                    !isDoubleTapDragging &&
                                     onHorizontalEdgeSwipe != null &&
                                     abs(horizontalEdgeOverscroll) > edgeSwipeThresholdPx
                                 ) {
@@ -719,6 +781,7 @@ fun SmoothZoomableBox(
                                 if (
                                     !switchedPage &&
                                     !isMultiTouch &&
+                                    !isDoubleTapDragging &&
                                     hasMoved &&
                                     scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON &&
                                     onScrollVerticalDelta != null

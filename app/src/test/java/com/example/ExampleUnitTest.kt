@@ -265,6 +265,33 @@ class ExampleUnitTest {
     )
     assertEquals(1000f, splitBackward.newOffsetY, 0.01f)
     assertEquals(200f, splitBackward.leftoverPanDeltaY, 0.01f)
+
+    // Double-tap-and-drag quick zoom: drag down zooms in, drag up zooms out symmetrically
+    val zoomedIn = com.example.ui.components.PdfZoomMath.computeQuickZoomScale(
+      currentScale = 1.0f,
+      verticalDeltaPx = 300f,
+      densityPxPerDp = 3.0f
+    )
+    assertTrue(zoomedIn > 2.0f && zoomedIn < 2.2f)
+
+    val zoomedBackOut = com.example.ui.components.PdfZoomMath.computeQuickZoomScale(
+      currentScale = zoomedIn,
+      verticalDeltaPx = -300f,
+      densityPxPerDp = 3.0f
+    )
+    assertEquals(1.0f, zoomedBackOut, 0.001f)
+
+    // Elastic upper/lower bounds respected during quick zoom
+    assertEquals(
+      4.32f,
+      com.example.ui.components.PdfZoomMath.computeQuickZoomScale(4.0f, 900f, 3.0f),
+      0.001f
+    )
+    assertEquals(
+      0.90f,
+      com.example.ui.components.PdfZoomMath.computeQuickZoomScale(1.0f, -900f, 3.0f),
+      0.001f
+    )
   }
 
   @Test

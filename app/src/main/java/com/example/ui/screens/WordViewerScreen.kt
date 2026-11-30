@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.VolumeUp
@@ -99,6 +100,7 @@ import kotlinx.coroutines.launch
 import com.example.ads.StartIoAdManager
 import com.example.ads.StartIoBannerAdView
 import com.example.data.local.PdfEntity
+import com.example.pdf.OfficePrintHelper
 import com.example.reader.OfficeDocumentHelper
 import com.example.reader.TextToSpeechHelper
 import com.example.reader.WordDocument
@@ -112,6 +114,8 @@ import com.example.ui.theme.WhiteMixBackground
 import com.example.ui.theme.WhiteMixBorder
 import com.example.ui.theme.WhiteMixSurface
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -340,6 +344,39 @@ fun WordViewerScreen(
                             Icon(
                                 imageVector = Icons.Default.ZoomIn,
                                 contentDescription = "Zoom In",
+                                tint = BrandPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        // Print Word document
+                        IconButton(
+                            onClick = {
+                                val loadedDoc = doc
+                                if (loadedDoc != null) {
+                                    OfficePrintHelper.printWordDocument(
+                                        context = context,
+                                        document = loadedDoc,
+                                        fontOverride = selectedFontOverride,
+                                        jobTitle = entity.title
+                                    )
+                                } else {
+                                    OfficePrintHelper.printWordFile(
+                                        context = context,
+                                        file = File(entity.path),
+                                        uriString = entity.uriString,
+                                        documentTitle = entity.title,
+                                        fontOverride = selectedFontOverride
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("word_print_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Print,
+                                contentDescription = "Print Word Document",
                                 tint = BrandPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -636,6 +673,11 @@ fun WordViewerScreen(
                                         val downPosition = down.position
                                         var isMultiTouch = false
                                         var hasMoved = false
+                                        val isPotentialDoubleTap = lastTapTime > 0L &&
+                                            (downTime - lastTapTime) in 0L..doubleTapTimeout &&
+                                            (downPosition - lastTapPosition).getDistance() < doubleTapSlopPx
+                                        var isDoubleTapDragging = false
+                                        var prevQuickZoomY = downPosition.y
                                         var prevDist = 0f
                                         var prevCentroid = Offset.Zero
                                         var gestureScale = liveZoomScale
@@ -650,7 +692,11 @@ fun WordViewerScreen(
                                             if (pointerCount >= 2) {
                                                 if (!isMultiTouch) {
                                                     isMultiTouch = true
+                                                    isDoubleTapDragging = false
                                                     zoomAnimationJob?.cancel()
+                                                    gestureScale = liveZoomScale
+                                                    gesturePanX = livePanX
+                                                    gesturePanY = livePanY
                                                 }
                                                 val p0 = pointers[0].position
                                                 val p1 = pointers[1].position
@@ -697,19 +743,60 @@ fun WordViewerScreen(
                                                     event.changes.forEach { it.consume() }
                                                 } else {
                                                     val p = pointers[0]
-                                                    if ((p.position - downPosition).getDistance() > touchSlop) {
+                                                    if (!hasMoved && (p.position - downPosition).getDistance() > touchSlop) {
                                                         hasMoved = true
+                                                        if (isPotentialDoubleTap) {
+                                                            isDoubleTapDragging = true
+                                                            lastTapTime = 0L
+                                                            prevQuickZoomY = p.position.y
+                                                            zoomAnimationJob?.cancel()
+                                                            gestureScale = liveZoomScale
+                                                            gesturePanX = livePanX
+                                                            gesturePanY = livePanY
+                                                        }
+                                                    }
+                                                    if (isDoubleTapDragging) {
+                                                        val dy = p.position.y - prevQuickZoomY
+                                                        prevQuickZoomY = p.position.y
+                                                        if (abs(dy) > 0.01f) {
+                                                            val deltaDp = dy / density.density.coerceAtLeast(0.5f)
+                                                            val zoomStep = exp(deltaDp * 0.0075f)
+                                                            val nextScale = (gestureScale * zoomStep)
+                                                                .coerceIn(minZoomScale * 0.88f, maxZoomScale * 1.12f)
+                                                            val effectiveStep = nextScale / gestureScale
+                                                            gestureScale = nextScale
+
+                                                            val nextVisual = (gestureScale / committedScale).coerceAtLeast(0.2f)
+                                                            val rawX = downPosition.x - (downPosition.x - gesturePanX) * effectiveStep
+                                                            val rawY = downPosition.y - (downPosition.y - gesturePanY) * effectiveStep
+                                                            if (nextVisual >= 1f) {
+                                                                val maxX = (nextVisual - 1f) * viewWidthPx
+                                                                val maxY = (nextVisual - 1f) * viewHeightPx
+                                                                gesturePanX = rawX.coerceIn(-maxX, 0f)
+                                                                gesturePanY = rawY.coerceIn(-maxY, 0f)
+                                                            } else {
+                                                                val marginX = ((1f - nextVisual) * viewWidthPx) / 2f
+                                                                gesturePanX = rawX.coerceIn(-marginX * 0.5f, marginX * 1.5f)
+                                                                gesturePanY = rawY.coerceIn(-viewHeightPx * 0.25f, viewHeightPx * 0.25f)
+                                                            }
+
+                                                            liveZoomScale = gestureScale
+                                                            livePanX = gesturePanX
+                                                            livePanY = gesturePanY
+                                                        }
+                                                        p.consume()
                                                     }
                                                 }
                                             }
                                         } while (event.changes.any { it.pressed })
 
-                                        if (isMultiTouch) {
+                                        if (isMultiTouch || isDoubleTapDragging) {
+                                            lastTapTime = 0L
                                             val settledScale = gestureScale.coerceIn(minZoomScale, maxZoomScale)
                                             val currentPanY = gesturePanY
                                             zoomAnimationJob?.cancel()
                                             zoomAnimationJob = coroutineScope.launch {
-                                                if (kotlin.math.abs(gestureScale - settledScale) > 0.01f) {
+                                                if (abs(gestureScale - settledScale) > 0.01f) {
                                                     zoomAnim.snapTo(gestureScale)
                                                     zoomAnim.animateTo(
                                                         settledScale,
@@ -723,9 +810,7 @@ fun WordViewerScreen(
                                         } else {
                                             val releaseTime = SystemClock.uptimeMillis()
                                             if (!hasMoved && (releaseTime - downTime < 300L)) {
-                                                val timeSinceLast = releaseTime - lastTapTime
-                                                val distFromLast = (downPosition - lastTapPosition).getDistance()
-                                                if (timeSinceLast in 20L..doubleTapTimeout && distFromLast < doubleTapSlopPx) {
+                                                if (isPotentialDoubleTap) {
                                                     lastTapTime = 0L
                                                     val current = liveZoomScale
                                                     val target = when {
@@ -743,6 +828,8 @@ fun WordViewerScreen(
                                                     lastTapTime = releaseTime
                                                     lastTapPosition = downPosition
                                                 }
+                                            } else if (isPotentialDoubleTap) {
+                                                lastTapTime = 0L
                                             }
                                         }
                                     }

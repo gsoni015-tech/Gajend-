@@ -1567,12 +1567,15 @@ fun DocumentItemCard(
                                 },
                                 leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) }
                             )
-                            if (entity.documentType == DocumentType.PDF) {
+                            if (entity.documentType == DocumentType.PDF ||
+                                entity.documentType == DocumentType.WORD ||
+                                entity.documentType == DocumentType.EXCEL
+                            ) {
                                 DropdownMenuItem(
                                     text = { Text("Print") },
                                     onClick = {
                                         menuExpanded = false
-                                        com.example.pdf.PdfPrintHelper.printPdf(context, File(entity.path), entity.uriString, entity.title)
+                                        com.example.pdf.PdfPrintHelper.printDocument(context, entity)
                                     },
                                     leadingIcon = { Icon(Icons.Default.Print, null, modifier = Modifier.size(18.dp)) }
                                 )

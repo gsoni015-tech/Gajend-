@@ -51,11 +51,15 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -63,11 +67,13 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -100,6 +106,7 @@ import androidx.core.content.FileProvider
 import com.example.ads.StartIoAdManager
 import com.example.ads.StartIoBannerAdView
 import com.example.data.local.PdfEntity
+import com.example.pdf.OfficePrintHelper
 import com.example.reader.ExcelDocument
 import com.example.reader.OfficeDocumentHelper
 import com.example.ui.theme.AppFonts
@@ -115,6 +122,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -145,6 +153,7 @@ fun ExcelViewerScreen(
     var isLoading by remember { mutableStateOf(true) }
     var selectedSheetIndex by remember { mutableIntStateOf(0) }
     var isListView by remember { mutableStateOf(false) }
+    var showPrintOptionsDialog by remember { mutableStateOf(false) }
 
     val coroutineScope = rememberCoroutineScope()
     var committedScale by remember { mutableFloatStateOf(1.0f) }
@@ -401,6 +410,45 @@ fun ExcelViewerScreen(
                             Icon(
                                 imageVector = Icons.Default.ZoomIn,
                                 contentDescription = "Zoom In",
+                                tint = BrandPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        // Print Excel spreadsheet
+                        IconButton(
+                            onClick = {
+                                val loadedDoc = excelDoc
+                                if (loadedDoc != null) {
+                                    if (loadedDoc.sheets.size > 1) {
+                                        showPrintOptionsDialog = true
+                                    } else {
+                                        val firstSheet = loadedDoc.sheets.keys.firstOrNull()
+                                        OfficePrintHelper.printExcelDocument(
+                                            context = context,
+                                            document = loadedDoc,
+                                            sheetName = firstSheet,
+                                            fontOverride = selectedFontOverride,
+                                            jobTitle = entity.title
+                                        )
+                                    }
+                                } else {
+                                    OfficePrintHelper.printExcelFile(
+                                        context = context,
+                                        file = File(entity.path),
+                                        uriString = entity.uriString,
+                                        documentTitle = entity.title,
+                                        fontOverride = selectedFontOverride
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("excel_print_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Print,
+                                contentDescription = "Print Spreadsheet",
                                 tint = BrandPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -786,6 +834,11 @@ fun ExcelViewerScreen(
                                         val downPosition = down.position
                                         var isMultiTouch = false
                                         var hasMoved = false
+                                        val isPotentialDoubleTap = lastTapTime > 0L &&
+                                            (downTime - lastTapTime) in 0L..doubleTapTimeout &&
+                                            (downPosition - lastTapPosition).getDistance() < doubleTapSlopPx
+                                        var isDoubleTapDragging = false
+                                        var prevQuickZoomY = downPosition.y
                                         var prevDist = 0f
                                         var prevCentroid = Offset.Zero
                                         var gestureScale = liveZoomScale
@@ -800,7 +853,11 @@ fun ExcelViewerScreen(
                                             if (pointerCount >= 2) {
                                                 if (!isMultiTouch) {
                                                     isMultiTouch = true
+                                                    isDoubleTapDragging = false
                                                     zoomAnimationJob?.cancel()
+                                                    gestureScale = liveZoomScale
+                                                    gesturePanX = livePanX
+                                                    gesturePanY = livePanY
                                                 }
                                                 val p0 = pointers[0].position
                                                 val p1 = pointers[1].position
@@ -847,14 +904,55 @@ fun ExcelViewerScreen(
                                                     event.changes.forEach { it.consume() }
                                                 } else {
                                                     val p = pointers[0]
-                                                    if ((p.position - downPosition).getDistance() > touchSlop) {
+                                                    if (!hasMoved && (p.position - downPosition).getDistance() > touchSlop) {
                                                         hasMoved = true
+                                                        if (isPotentialDoubleTap) {
+                                                            isDoubleTapDragging = true
+                                                            lastTapTime = 0L
+                                                            prevQuickZoomY = p.position.y
+                                                            zoomAnimationJob?.cancel()
+                                                            gestureScale = liveZoomScale
+                                                            gesturePanX = livePanX
+                                                            gesturePanY = livePanY
+                                                        }
+                                                    }
+                                                    if (isDoubleTapDragging) {
+                                                        val dy = p.position.y - prevQuickZoomY
+                                                        prevQuickZoomY = p.position.y
+                                                        if (abs(dy) > 0.01f) {
+                                                            val deltaDp = dy / density.density.coerceAtLeast(0.5f)
+                                                            val zoomStep = exp(deltaDp * 0.0075f)
+                                                            val nextScale = (gestureScale * zoomStep)
+                                                                .coerceIn(minZoomScale * 0.88f, maxZoomScale * 1.12f)
+                                                            val effectiveStep = nextScale / gestureScale
+                                                            gestureScale = nextScale
+
+                                                            val nextVisual = (gestureScale / committedScale).coerceAtLeast(0.15f)
+                                                            val rawX = downPosition.x - (downPosition.x - gesturePanX) * effectiveStep
+                                                            val rawY = downPosition.y - (downPosition.y - gesturePanY) * effectiveStep
+                                                            if (nextVisual >= 1f) {
+                                                                val maxX = (nextVisual - 1f) * viewportWidthPx
+                                                                val maxY = (nextVisual - 1f) * viewportHeightPx
+                                                                gesturePanX = rawX.coerceIn(-maxX, 0f)
+                                                                gesturePanY = rawY.coerceIn(-maxY, 0f)
+                                                            } else {
+                                                                val marginX = ((1f - nextVisual) * viewportWidthPx) / 2f
+                                                                gesturePanX = rawX.coerceIn(-marginX * 0.5f, marginX * 1.5f)
+                                                                gesturePanY = rawY.coerceIn(-viewportHeightPx * 0.25f, viewportHeightPx * 0.25f)
+                                                            }
+
+                                                            liveZoomScale = gestureScale
+                                                            livePanX = gesturePanX
+                                                            livePanY = gesturePanY
+                                                        }
+                                                        p.consume()
                                                     }
                                                 }
                                             }
                                         } while (event.changes.any { it.pressed })
 
-                                        if (isMultiTouch) {
+                                        if (isMultiTouch || isDoubleTapDragging) {
+                                            lastTapTime = 0L
                                             val settledScale = gestureScale.coerceIn(minZoomScale, maxZoomScale)
                                             val currentPanX = gesturePanX
                                             val currentPanY = gesturePanY
@@ -874,9 +972,7 @@ fun ExcelViewerScreen(
                                         } else {
                                             val releaseTime = SystemClock.uptimeMillis()
                                             if (!hasMoved && (releaseTime - downTime < 300L)) {
-                                                val timeSinceLast = releaseTime - lastTapTime
-                                                val distFromLast = (downPosition - lastTapPosition).getDistance()
-                                                if (timeSinceLast in 20L..doubleTapTimeout && distFromLast < doubleTapSlopPx) {
+                                                if (isPotentialDoubleTap) {
                                                     lastTapTime = 0L
                                                     val current = liveZoomScale
                                                     val target = when {
@@ -894,6 +990,8 @@ fun ExcelViewerScreen(
                                                     lastTapTime = releaseTime
                                                     lastTapPosition = downPosition
                                                 }
+                                            } else if (isPotentialDoubleTap) {
+                                                lastTapTime = 0L
                                             }
                                         }
                                     }
@@ -1109,6 +1207,88 @@ fun ExcelViewerScreen(
                 }
             }
         }
+    }
+
+    val loadedExcelDoc = excelDoc
+    if (showPrintOptionsDialog && loadedExcelDoc != null) {
+        val sheetNames = loadedExcelDoc.sheets.keys.toList()
+        val safeIndex = selectedSheetIndex.coerceIn(0, (sheetNames.size - 1).coerceAtLeast(0))
+        val currentSheetName = sheetNames.getOrNull(safeIndex) ?: "Sheet 1"
+
+        AlertDialog(
+            onDismissRequest = { showPrintOptionsDialog = false },
+            title = {
+                Text(
+                    text = "Print Spreadsheet",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "This workbook has ${sheetNames.size} sheets. Choose what you want to print:",
+                        fontSize = 13.sp,
+                        color = TextSecondary
+                    )
+                    Button(
+                        onClick = {
+                            showPrintOptionsDialog = false
+                            OfficePrintHelper.printExcelDocument(
+                                context = context,
+                                document = loadedExcelDoc,
+                                sheetName = currentSheetName,
+                                fontOverride = selectedFontOverride,
+                                jobTitle = entity.title
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("excel_print_current_sheet_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)
+                    ) {
+                        Text(
+                            text = "Print Current Sheet ($currentSheetName)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showPrintOptionsDialog = false
+                            OfficePrintHelper.printExcelDocument(
+                                context = context,
+                                document = loadedExcelDoc,
+                                sheetName = null,
+                                fontOverride = selectedFontOverride,
+                                jobTitle = entity.title
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("excel_print_all_sheets_button"),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = "Print All Sheets (${sheetNames.size} sheets)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = BrandPrimary
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showPrintOptionsDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

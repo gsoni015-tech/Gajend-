@@ -11,17 +11,31 @@ import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import android.widget.Toast
+import com.example.data.local.DocumentType
+import com.example.data.local.PdfEntity
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 
 /**
- * Helper to print PDF documents via Android's native PrintManager framework.
+ * Helper to print PDF, Word, and Excel documents via Android's native PrintManager framework.
  * Supports Wi-Fi printers, Wi-Fi Direct (printer hotspot), IPP, and standard
  * Android print settings (page ranges, copies, paper size, color/B&W, orientation).
  */
 object PdfPrintHelper {
+
+    fun printDocument(context: Context, entity: PdfEntity) {
+        val file = File(entity.path)
+        when (entity.documentType) {
+            DocumentType.PDF -> printPdf(context, file, entity.uriString, entity.title)
+            DocumentType.WORD -> OfficePrintHelper.printWordFile(context, file, entity.uriString, entity.title)
+            DocumentType.EXCEL -> OfficePrintHelper.printExcelFile(context, file, entity.uriString, entity.title)
+            DocumentType.OTHER -> {
+                Toast.makeText(context, "Printing is supported for PDF, Word, and Excel files", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     fun printPdf(
         context: Context,
