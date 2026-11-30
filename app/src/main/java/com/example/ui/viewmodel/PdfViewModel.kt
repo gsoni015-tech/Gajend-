@@ -418,13 +418,20 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Imports PDF without showing any toast message and opens it immediately!
      */
-    fun importPdfAndOpen(uri: Uri, onOpened: (PdfEntity) -> Unit) {
+    fun importPdfAndOpen(
+        uri: Uri,
+        hintMimeType: String? = null,
+        onFailed: (() -> Unit)? = null,
+        onOpened: (PdfEntity) -> Unit
+    ) {
         viewModelScope.launch {
-            val entity = repository.importPdfFromUri(uri)
+            val entity = repository.importPdfFromUri(uri, hintMimeType)
             if (entity != null) {
                 // Open immediately without showing any bottom "imported" toast
                 openPdf(entity)
                 onOpened(entity)
+            } else {
+                onFailed?.invoke()
             }
         }
     }

@@ -14,6 +14,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.IntentCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -55,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -170,16 +172,31 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW) {
-            val uri: Uri? = intent.data
-            uri?.let {
-                viewModel.importPdfAndOpen(it) { openedEntity ->
-                    viewModel.requestOpenDocument(openedEntity)
+        if (intent == null) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            else -> null
+        }
+
+        if (uri != null) {
+            val mimeType = intent.type
+            viewModel.importPdfAndOpen(
+                uri = uri,
+                hintMimeType = mimeType,
+                onFailed = {
+                    Toast.makeText(this, "Unable to open selected document", Toast.LENGTH_SHORT).show()
                 }
+            ) { openedEntity ->
+                viewModel.requestOpenDocument(openedEntity)
             }
         }
     }
@@ -252,38 +269,40 @@ fun MainAppContent(viewModel: PdfViewModel) {
 
     when (val screen = currentScreen) {
         is AppScreen.Viewer -> {
-            when (screen.entity.documentType) {
-                DocumentType.PDF -> {
-                    PdfViewerScreen(
-                        entity = screen.entity,
-                        viewModel = viewModel,
-                        onBack = { currentScreen = AppScreen.Main },
-                        onNavigateToEdit = { entity ->
-                            currentScreen = AppScreen.Editor(File(entity.path))
-                        }
-                    )
-                }
-                DocumentType.WORD -> {
-                    WordViewerScreen(
-                        entity = screen.entity,
-                        onBack = { currentScreen = AppScreen.Main }
-                    )
-                }
-                DocumentType.EXCEL -> {
-                    ExcelViewerScreen(
-                        entity = screen.entity,
-                        onBack = { currentScreen = AppScreen.Main }
-                    )
-                }
-                else -> {
-                    PdfViewerScreen(
-                        entity = screen.entity,
-                        viewModel = viewModel,
-                        onBack = { currentScreen = AppScreen.Main },
-                        onNavigateToEdit = { entity ->
-                            currentScreen = AppScreen.Editor(File(entity.path))
-                        }
-                    )
+            key(screen.entity.path, screen.entity.lastModifiedTimestamp) {
+                when (screen.entity.documentType) {
+                    DocumentType.PDF -> {
+                        PdfViewerScreen(
+                            entity = screen.entity,
+                            viewModel = viewModel,
+                            onBack = { currentScreen = AppScreen.Main },
+                            onNavigateToEdit = { entity ->
+                                currentScreen = AppScreen.Editor(File(entity.path))
+                            }
+                        )
+                    }
+                    DocumentType.WORD -> {
+                        WordViewerScreen(
+                            entity = screen.entity,
+                            onBack = { currentScreen = AppScreen.Main }
+                        )
+                    }
+                    DocumentType.EXCEL -> {
+                        ExcelViewerScreen(
+                            entity = screen.entity,
+                            onBack = { currentScreen = AppScreen.Main }
+                        )
+                    }
+                    else -> {
+                        PdfViewerScreen(
+                            entity = screen.entity,
+                            viewModel = viewModel,
+                            onBack = { currentScreen = AppScreen.Main },
+                            onNavigateToEdit = { entity ->
+                                currentScreen = AppScreen.Editor(File(entity.path))
+                            }
+                        )
+                    }
                 }
             }
         }

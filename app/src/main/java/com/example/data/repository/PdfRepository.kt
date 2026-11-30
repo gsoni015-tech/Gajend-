@@ -532,7 +532,67 @@ class PdfRepository(private val context: Context) {
         return null
     }
 
-    suspend fun importPdfFromUri(uri: Uri): PdfEntity? = withContext(Dispatchers.IO) {
+    private fun hasKnownDocumentExtension(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".pdf") || lower.endsWith(".docx") ||
+            lower.endsWith(".doc") || lower.endsWith(".xlsx") ||
+            lower.endsWith(".xls") || lower.endsWith(".csv")
+    }
+
+    private fun extensionFromMimeType(mimeType: String?): String? {
+        val mime = mimeType?.trim()?.lowercase() ?: return null
+        return when {
+            mime == "application/pdf" || mime == "application/x-pdf" ||
+                mime == "application/acrobat" || mime == "applications/vnd.pdf" ||
+                mime == "text/pdf" || mime == "text/x-pdf" -> ".pdf"
+            mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> ".docx"
+            mime == "application/msword" || mime == "application/vnd.ms-word" -> ".doc"
+            mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
+                mime == "application/vnd.ms-excel.sheet.macroenabled.12" -> ".xlsx"
+            mime == "application/vnd.ms-excel" || mime == "application/msexcel" -> ".xls"
+            mime == "text/csv" || mime == "text/comma-separated-values" ||
+                mime == "application/csv" -> ".csv"
+            else -> null
+        }
+    }
+
+    private fun detectExtensionFromFileContent(file: File): String? {
+        try {
+            val header = ByteArray(8)
+            val read = java.io.FileInputStream(file).use { it.read(header) }
+            if (read >= 4 &&
+                header[0] == 0x25.toByte() && header[1] == 0x50.toByte() &&
+                header[2] == 0x44.toByte() && header[3] == 0x46.toByte()
+            ) {
+                return ".pdf"
+            }
+            if (read >= 4 &&
+                header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+                header[2] == 0x03.toByte() && header[3] == 0x04.toByte()
+            ) {
+                java.util.zip.ZipFile(file).use { zip ->
+                    if (zip.getEntry("word/document.xml") != null) return ".docx"
+                    if (zip.getEntry("xl/workbook.xml") != null) return ".xlsx"
+                }
+            }
+            if (read >= 4 &&
+                header[0] == 0xD0.toByte() && header[1] == 0xCF.toByte() &&
+                header[2] == 0x11.toByte() && header[3] == 0xE0.toByte()
+            ) {
+                val sample = ByteArray(minOf(file.length(), 65536L).toInt())
+                java.io.FileInputStream(file).use { it.read(sample) }
+                val textUtf16 = String(sample, Charsets.UTF_16LE)
+                return if (textUtf16.contains("Workbook") || textUtf16.contains("Worksheet")) {
+                    ".xls"
+                } else {
+                    ".doc"
+                }
+            }
+        } catch (_: Exception) {}
+        return null
+    }
+
+    suspend fun importPdfFromUri(uri: Uri, hintMimeType: String? = null): PdfEntity? = withContext(Dispatchers.IO) {
         try {
             val allExisting = dao.getAllPdfsList()
             val uriStr = uri.toString()
@@ -569,25 +629,44 @@ class PdfRepository(private val context: Context) {
                 return@withContext entity
             }
 
-            // 3. Query display name & size from ContentResolver
-            var fileName = "Document_${System.currentTimeMillis()}"
+            // 3. Query display name & size from ContentResolver safely (providers vary in supported columns)
+            var fileName = uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.substringAfterLast(':')
+                ?.takeIf { it.isNotBlank() && !it.all { ch -> ch.isDigit() } }
+                ?: "Document_${System.currentTimeMillis()}"
             var uriSize = -1L
-            context.contentResolver.query(
-                uri,
-                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
-                    if (nameIndex != -1) {
-                        cursor.getString(nameIndex)?.takeIf { it.isNotBlank() }?.let { fileName = it }
+            try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                        val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                        if (nameIndex != -1) {
+                            cursor.getString(nameIndex)?.takeIf { it.isNotBlank() }?.let { fileName = it }
+                        }
+                        if (sizeIndex != -1 && !cursor.isNull(sizeIndex)) {
+                            uriSize = cursor.getLong(sizeIndex)
+                        }
                     }
-                    if (sizeIndex != -1 && !cursor.isNull(sizeIndex)) {
-                        uriSize = cursor.getLong(sizeIndex)
-                    }
+                }
+            } catch (_: Exception) {
+                // Ignore provider-specific query restrictions and proceed via openInputStream
+            }
+
+            if (!hasKnownDocumentExtension(fileName)) {
+                val resolvedMime = hintMimeType ?: try {
+                    context.contentResolver.getType(uri)
+                } catch (_: Exception) {
+                    null
+                }
+                extensionFromMimeType(resolvedMime)?.let { ext ->
+                    fileName += ext
                 }
             }
 
@@ -605,8 +684,8 @@ class PdfRepository(private val context: Context) {
             // 5. Copy opaque content:// stream into NarayaniDocuments only when no existing match was found
             val destDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
             val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            val destFile = File(destDir, safeName)
-            val destCanonical = canonicalPathSafe(destFile)
+            var destFile = File(destDir, safeName)
+            var destCanonical = canonicalPathSafe(destFile)
 
             val existingAtDest = dao.getPdfByPath(destCanonical)
             if (existingAtDest != null && destFile.exists() && uriSize > 0L && destFile.length() == uriSize) {
@@ -618,6 +697,17 @@ class PdfRepository(private val context: Context) {
                     input.copyTo(output)
                 }
             } ?: return@withContext null
+
+            if (!hasKnownDocumentExtension(destFile.name)) {
+                val sniffedExt = detectExtensionFromFileContent(destFile)
+                if (sniffedExt != null) {
+                    val renamedFile = File(destDir, "${destFile.name}$sniffedExt")
+                    if (destFile.renameTo(renamedFile)) {
+                        destFile = renamedFile
+                        destCanonical = canonicalPathSafe(destFile)
+                    }
+                }
+            }
 
             val copiedSig = fileSignature(destFile.name, destFile.length())
             if (copiedSig != null) {
@@ -632,6 +722,7 @@ class PdfRepository(private val context: Context) {
                 }
             }
 
+            PdfFastCacheManager.evictByPath(context, destCanonical)
             val preserved = dao.getPdfByPath(destCanonical)
             val entity = PdfEntity(
                 path = destCanonical,
