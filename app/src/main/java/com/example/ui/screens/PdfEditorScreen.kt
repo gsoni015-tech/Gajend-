@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.FormatColorFill
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.ui.text.style.TextOverflow
+import com.example.ui.components.readFromClipboard
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -915,7 +917,28 @@ fun PdfEditorScreen(
                         value = annotationText,
                         onValueChange = { annotationText = it },
                         label = { Text("Enter text (Hindi / English)") },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_annotation_text_field"),
+                        trailingIcon = {
+                            IconButton(
+                                onClick = {
+                                    val clip = readFromClipboard(context)
+                                    if (clip.isNullOrBlank()) {
+                                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        annotationText = if (annotationText.isBlank()) clip else "$annotationText $clip"
+                                    }
+                                },
+                                modifier = Modifier.testTag("editor_annotation_paste_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentPaste,
+                                    contentDescription = "Paste from Clipboard",
+                                    tint = BrandPrimary
+                                )
+                            }
+                        }
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text("Select Font:", fontSize = 12.sp, color = TextSecondary)
@@ -1041,7 +1064,28 @@ fun PdfEditorScreen(
                         value = watermarkText,
                         onValueChange = { watermarkText = it },
                         label = { Text("Watermark Text") },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("editor_watermark_text_field"),
+                        trailingIcon = {
+                            IconButton(
+                                onClick = {
+                                    val clip = readFromClipboard(context)
+                                    if (clip.isNullOrBlank()) {
+                                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        watermarkText = clip
+                                    }
+                                },
+                                modifier = Modifier.testTag("editor_watermark_paste_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentPaste,
+                                    contentDescription = "Paste Watermark Text",
+                                    tint = BrandPrimary
+                                )
+                            }
+                        }
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Will be placed behind text content on all pages.", fontSize = 12.sp, color = TextSecondary)

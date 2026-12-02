@@ -14,6 +14,8 @@ import com.example.data.local.SortPreferences
 import com.example.data.repository.PdfRepository
 import com.example.pdf.PdfToolsHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -246,8 +248,12 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private var bookmarkCheckJob: Job? = null
+
     fun checkBookmarkStatus(path: String, page: Int) {
-        viewModelScope.launch {
+        bookmarkCheckJob?.cancel()
+        bookmarkCheckJob = viewModelScope.launch {
+            delay(90)
             currentBookmarkStatus.value = repository.isBookmarked(path, page)
         }
     }

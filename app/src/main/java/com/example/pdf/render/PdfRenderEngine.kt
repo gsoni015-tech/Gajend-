@@ -8,19 +8,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 120Hz Ultra-Smooth Asynchronous Background PDF Rendering Engine.
- * 
+ *
  * Features:
  * - Offloads all decoding & native rasterization strictly to Dispatchers.IO
- * - Thread-safe Mutex serialization for Android native PdfRenderer
- * - Predictive bidirectional prefetching (±4 pages) around visible viewport
- * - Zero Main-Thread contention, enabling 120fps jank-free scrolling
+ * - Thread-safe Mutex serialization with visible-page priority over background prefetch
+ * - Dimension capping to avoid massive scanned-PDF allocations & GC pauses
+ * - Two-stage progressive preview -> HD rendering for rapid flings
  */
 class PdfRenderEngine(
     private val renderer: PdfRenderer,
@@ -29,43 +32,103 @@ class PdfRenderEngine(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val rendererMutex = Mutex()
+    private val activeDemandCount = AtomicInteger(0)
     private var prefetchJob: Job? = null
 
     val pageCount: Int
         get() = renderer.pageCount
 
     init {
-        // Immediately inspect the first page on background thread to establish standard aspect ratio
         scope.launch {
             try {
                 rendererMutex.withLock {
-                    if (renderer.pageCount > 0) {
-                        val page = renderer.openPage(0)
+                    val count = renderer.pageCount
+                    val initialScanCount = count.coerceAtMost(6)
+                    for (idx in 0 until initialScanCount) {
+                        val page = renderer.openPage(idx)
                         val ratio = if (page.height > 0) page.width.toFloat() / page.height.toFloat() else 0.707f
-                        cache.setAspectRatio(0, ratio)
+                        cache.setAspectRatio(idx, ratio)
                         page.close()
                     }
                 }
-            } catch (e: Exception) {
-                e.printStackTrace()
+            } catch (_: Exception) {
             }
         }
     }
 
+    private fun computeBoundedSize(
+        originalW: Int,
+        originalH: Int,
+        desiredScale: Float,
+        maxDimensionPx: Int
+    ): Pair<Int, Int> {
+        val rawW = (originalW * desiredScale).coerceAtLeast(60f)
+        val rawH = (originalH * desiredScale).coerceAtLeast(60f)
+        val peak = maxOf(rawW, rawH)
+        return if (peak > maxDimensionPx) {
+            val clampRatio = maxDimensionPx.toFloat() / peak
+            (rawW * clampRatio).toInt().coerceAtLeast(60) to (rawH * clampRatio).toInt().coerceAtLeast(60)
+        } else {
+            rawW.toInt().coerceAtLeast(60) to rawH.toInt().coerceAtLeast(60)
+        }
+    }
+
     /**
-     * Renders a specific page at HD resolution.
-     * Checks LruCache first. If missing, renders asynchronously on Dispatchers.IO.
+     * Ultra-fast low-res preview render (~15ms) so rapidly flung pages appear immediately
+     * instead of showing blank spinners while HD rendering completes.
+     */
+    suspend fun getOrRenderQuickPreview(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
+        if (pageIndex !in 0 until pageCount) return@withContext null
+
+        cache.getHighRes(pageIndex)?.let { return@withContext it }
+        cache.getLowRes(pageIndex)?.let { return@withContext it }
+
+        activeDemandCount.incrementAndGet()
+        try {
+            rendererMutex.withLock {
+                cache.getHighRes(pageIndex)?.let { return@withContext it }
+                cache.getLowRes(pageIndex)?.let { return@withContext it }
+
+                val page = renderer.openPage(pageIndex)
+                val originalW = page.width
+                val originalH = page.height
+                val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
+                cache.setAspectRatio(pageIndex, aspectRatio)
+
+                val (targetW, targetH) = computeBoundedSize(
+                    originalW = originalW,
+                    originalH = originalH,
+                    desiredScale = config.lowResScaleFactor,
+                    maxDimensionPx = config.lowResMaxDimensionPx
+                )
+
+                val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(Color.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close()
+
+                cache.putLowRes(pageIndex, bitmap)
+                bitmap
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            activeDemandCount.decrementAndGet()
+        }
+    }
+
+    /**
+     * Renders a specific page at bounded HD resolution.
+     * Visible page requests increment [activeDemandCount] so background prefetch yields immediately.
      */
     suspend fun getOrRenderPage(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
         if (pageIndex !in 0 until pageCount) return@withContext null
 
-        // 1. Fast cache hit
         cache.getHighRes(pageIndex)?.let { return@withContext it }
 
-        // 2. Render from native engine under Mutex lock
+        activeDemandCount.incrementAndGet()
         try {
             rendererMutex.withLock {
-                // Double check cache under lock
                 cache.getHighRes(pageIndex)?.let { return@withContext it }
 
                 val page = renderer.openPage(pageIndex)
@@ -74,8 +137,12 @@ class PdfRenderEngine(
                 val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
                 cache.setAspectRatio(pageIndex, aspectRatio)
 
-                val targetW = (originalW * config.scaleFactor).toInt().coerceAtLeast(100)
-                val targetH = (originalH * config.scaleFactor).toInt().coerceAtLeast(100)
+                val (targetW, targetH) = computeBoundedSize(
+                    originalW = originalW,
+                    originalH = originalH,
+                    desiredScale = config.scaleFactor,
+                    maxDimensionPx = config.maxDimensionPx
+                )
 
                 val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                 bitmap.eraseColor(Color.WHITE)
@@ -86,15 +153,15 @@ class PdfRenderEngine(
                 cache.putHighRes(pageIndex, bitmap)
                 bitmap
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (_: Exception) {
             null
+        } finally {
+            activeDemandCount.decrementAndGet()
         }
     }
 
     /**
      * Fast lightweight thumbnail rendering for the side drawer or bottom thumbnail strip.
-     * Uses low resolution scaling (0.4x) and lowResCache for minimal memory and instant display.
      */
     suspend fun getOrRenderThumbnail(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
         if (pageIndex !in 0 until pageCount) return@withContext null
@@ -113,8 +180,12 @@ class PdfRenderEngine(
                 val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
                 cache.setAspectRatio(pageIndex, aspectRatio)
 
-                val targetW = (originalW * config.lowResScaleFactor).toInt().coerceAtLeast(60)
-                val targetH = (originalH * config.lowResScaleFactor).toInt().coerceAtLeast(80)
+                val (targetW, targetH) = computeBoundedSize(
+                    originalW = originalW,
+                    originalH = originalH,
+                    desiredScale = config.lowResScaleFactor,
+                    maxDimensionPx = config.lowResMaxDimensionPx
+                )
 
                 val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                 bitmap.eraseColor(Color.WHITE)
@@ -125,32 +196,37 @@ class PdfRenderEngine(
                 cache.putLowRes(pageIndex, bitmap)
                 bitmap
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (_: Exception) {
             null
         }
     }
 
     /**
-     * Proactively prefetches pages around the visible range (e.g. current page ± 4)
-     * Ordered by proximity so next visible pages are rendered first.
+     * Proactively prefetches pages around the visible range with a small settle debounce
+     * and yields automatically whenever visible pages are waiting for the renderer.
      */
     fun prefetchSurroundingPages(visibleCenterIndex: Int) {
         prefetchJob?.cancel()
         prefetchJob = scope.launch {
+            delay(75)
             val total = pageCount
             val window = config.prefetchWindow
-            
-            // Generate priority list: center, center+1, center-1, center+2, center-2, ...
-            val prefetchList = mutableListOf<Int>()
+
+            val prefetchList = ArrayList<Int>(window * 2)
             for (step in 1..window) {
                 val next = visibleCenterIndex + step
-                val prev = visibleCenterIndex - step
                 if (next in 0 until total) prefetchList.add(next)
+            }
+            for (step in 1..2.coerceAtMost(window)) {
+                val prev = visibleCenterIndex - step
                 if (prev in 0 until total) prefetchList.add(prev)
             }
 
             for (pageIndex in prefetchList) {
+                while (activeDemandCount.get() > 0) {
+                    delay(45)
+                }
+                yield()
                 if (cache.getHighRes(pageIndex) == null) {
                     try {
                         rendererMutex.withLock {
@@ -161,8 +237,12 @@ class PdfRenderEngine(
                                 val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
                                 cache.setAspectRatio(pageIndex, aspectRatio)
 
-                                val targetW = (originalW * config.scaleFactor).toInt().coerceAtLeast(100)
-                                val targetH = (originalH * config.scaleFactor).toInt().coerceAtLeast(100)
+                                val (targetW, targetH) = computeBoundedSize(
+                                    originalW = originalW,
+                                    originalH = originalH,
+                                    desiredScale = config.scaleFactor,
+                                    maxDimensionPx = config.maxDimensionPx
+                                )
 
                                 val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                                 bitmap.eraseColor(Color.WHITE)
@@ -173,8 +253,7 @@ class PdfRenderEngine(
                                 cache.putHighRes(pageIndex, bitmap)
                             }
                         }
-                    } catch (e: Exception) {
-                        // Prefetch failures are non-critical
+                    } catch (_: Exception) {
                     }
                 }
             }

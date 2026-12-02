@@ -24,22 +24,29 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.KeyboardOptions
-import android.content.ClipData
-import android.content.ClipboardManager
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.VolumeUp
 import com.example.pdf.text.PageTextContent
 import com.example.pdf.text.PdfTextExtractor
 import com.example.pdf.text.TextSearchMatch
+import com.example.reader.TextToSpeechHelper
+import com.example.ui.components.DocumentLongPressSheet
+import com.example.ui.components.LongPressActionItem
+import com.example.ui.components.copyToClipboard
+import com.example.ui.components.readFromClipboard
+import com.example.ui.components.sharePlainText
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material.icons.Icons
@@ -87,7 +94,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -98,6 +107,7 @@ import com.example.ads.StartIoAdManager
 import com.example.ads.StartIoBannerAdView
 import com.example.data.cache.PdfFastCacheManager
 import com.example.data.local.PdfEntity
+import com.example.pdf.PdfPrintHelper
 import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.ComposePdfViewer
 import com.example.ui.components.PdfViewerScrollMode
@@ -161,18 +171,27 @@ fun PdfViewerScreen(
     var searchMatches by remember { mutableStateOf<List<TextSearchMatch>>(emptyList()) }
     var currentMatchIndex by remember { mutableIntStateOf(0) }
 
-    // Text Extraction Dialog State
+    // Text Extraction & Long-Press Menu State
+    val haptic = LocalHapticFeedback.current
+    val ttsHelper = remember { TextToSpeechHelper(context) }
+    var isTtsActive by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose { ttsHelper.shutdown() }
+    }
+
     var showExtractDialog by remember { mutableStateOf(false) }
     var extractedTextContent by remember { mutableStateOf<PageTextContent?>(null) }
     var isExtractingPage by remember { mutableStateOf(false) }
 
-    LaunchedEffect(file.absolutePath) {
-        try {
-            if (file.exists() && file.canRead()) {
-                allPdfTextMap = PdfTextExtractor.extractAllText(file)
+    LaunchedEffect(file.absolutePath, isSearchActive, showExtractDialog) {
+        if ((isSearchActive || showExtractDialog) && allPdfTextMap.isEmpty()) {
+            try {
+                if (file.exists() && file.canRead()) {
+                    allPdfTextMap = PdfTextExtractor.extractAllText(file)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
     }
 
@@ -289,9 +308,30 @@ fun PdfViewerScreen(
                                     if (searchQuery.isNotEmpty()) {
                                         IconButton(
                                             onClick = { searchQuery = "" },
-                                            modifier = Modifier.size(20.dp)
+                                            modifier = Modifier.size(24.dp)
                                         ) {
                                             Icon(Icons.Default.Close, "Clear", modifier = Modifier.size(14.dp))
+                                        }
+                                    } else {
+                                        IconButton(
+                                            onClick = {
+                                                val clip = readFromClipboard(context)
+                                                if (clip.isNullOrBlank()) {
+                                                    Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    searchQuery = clip.trim()
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .testTag("pdf_search_paste_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ContentPaste,
+                                                contentDescription = "Paste to Search",
+                                                tint = BrandPrimary,
+                                                modifier = Modifier.size(15.dp)
+                                            )
                                         }
                                     }
                                 }
@@ -664,7 +704,10 @@ fun PdfViewerScreen(
                     currentPage = page
                 },
                 onPagePillClick = { showThumbnailBottomSheet = true },
-                onPageLongPress = { pageNum -> openExtractTextDialog(pageNum) },
+                onPageLongPress = { pageNum ->
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    openExtractTextDialog(pageNum)
+                },
                 onPageChanged = { page, total ->
                     currentPage = page
                     totalPages = total
@@ -882,125 +925,128 @@ fun PdfViewerScreen(
         )
     }
 
-    // Extracted Text Dialog (Triggered via Long-Press or Toolbar Icon)
+    // Long-Press / Extract Text Action Sheet (Copy, Paste Pad, Read Aloud, Bookmark, Edit, Print, Share)
     if (showExtractDialog && extractedTextContent != null) {
         val content = extractedTextContent!!
-        AlertDialog(
-            onDismissRequest = { showExtractDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.TextFields,
-                        contentDescription = null,
-                        tint = BrandPrimary,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Page ${content.pageNumber} Text",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp
-                    )
-                }
-            },
-            text = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFEFF6FF)
-                        ) {
-                            Text(
-                                text = "${content.wordCount} words",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = BrandPrimary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFF1F5F9)
-                        ) {
-                            Text(
-                                text = "${content.characterCount} characters",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TextSecondary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
+        val allPagesText = remember(allPdfTextMap) {
+            allPdfTextMap.entries
+                .sortedBy { it.key }
+                .joinToString("\n\n") { it.value }
+                .trim()
+        }
 
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xFFF8FAFC),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFE2E8F0)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 100.dp, max = 260.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(12.dp)
-                        ) {
-                            SelectionContainer {
-                                Text(
-                                    text = if (content.text.isNotBlank()) content.text else "No extractable text found on this page (page may be an image or scanned document).",
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp,
-                                    color = if (content.text.isNotBlank()) TextPrimary else TextSecondary
-                                )
-                            }
-                        }
+        DocumentLongPressSheet(
+            title = "Page ${content.pageNumber} of $totalPages",
+            subtitle = "${content.wordCount} words • ${content.characterCount} chars",
+            previewText = content.text,
+            emptyPreviewMessage = "No extractable text found on this page (may be a scanned image).",
+            primaryActions = listOf(
+                LongPressActionItem(
+                    id = "copy_pdf_page",
+                    label = "Copy Page Text",
+                    subtitle = "Page ${content.pageNumber}",
+                    icon = Icons.Default.ContentCopy,
+                    tint = BrandPrimary,
+                    enabled = content.text.isNotBlank(),
+                    testTag = "pdf_long_press_copy_page"
+                ) {
+                    copyToClipboard(context, "Page ${content.pageNumber}", content.text)
+                    showExtractDialog = false
+                },
+                LongPressActionItem(
+                    id = "copy_pdf_all",
+                    label = "Copy Full PDF",
+                    subtitle = "$totalPages pages",
+                    icon = Icons.Default.SelectAll,
+                    tint = Color(0xFF0284C7),
+                    enabled = allPagesText.isNotBlank(),
+                    testTag = "pdf_long_press_copy_all"
+                ) {
+                    copyToClipboard(context, entity.title, allPagesText)
+                    showExtractDialog = false
+                }
+            ),
+            otherActions = listOf(
+                LongPressActionItem(
+                    id = "pdf_tts",
+                    label = if (isTtsActive) "Stop Reading" else "Read Page Aloud",
+                    subtitle = if (isTtsActive) "Stop voice" else "Listen page",
+                    icon = if (isTtsActive) Icons.Default.Stop else Icons.Default.VolumeUp,
+                    tint = if (isTtsActive) BrandCrimson else Color(0xFF16A34A),
+                    enabled = isTtsActive || content.text.isNotBlank(),
+                    testTag = "pdf_long_press_tts"
+                ) {
+                    if (isTtsActive) {
+                        ttsHelper.stop()
+                        isTtsActive = false
+                    } else {
+                        isTtsActive = true
+                        ttsHelper.speak(content.text.take(1500))
                     }
+                    showExtractDialog = false
+                },
+                LongPressActionItem(
+                    id = "pdf_bookmark_page",
+                    label = if (isBookmarked) "Remove Bookmark" else "Bookmark Page",
+                    subtitle = "Page $currentPage",
+                    icon = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                    tint = BrandCrimson,
+                    testTag = "pdf_long_press_bookmark"
+                ) {
+                    viewModel.toggleCurrentBookmark(entity.path, content.pageNumber, "Page ${content.pageNumber}")
+                    showExtractDialog = false
+                },
+                LongPressActionItem(
+                    id = "pdf_search",
+                    label = "Search in PDF",
+                    subtitle = "Find keywords",
+                    icon = Icons.Default.Search,
+                    tint = BrandPrimary,
+                    testTag = "pdf_long_press_search"
+                ) {
+                    isSearchActive = true
+                    showExtractDialog = false
+                },
+                LongPressActionItem(
+                    id = "pdf_annotate_edit",
+                    label = "Edit & Annotate",
+                    subtitle = "Paste / draw / sign",
+                    icon = Icons.Default.Edit,
+                    tint = Color(0xFF7C3AED),
+                    testTag = "pdf_long_press_edit"
+                ) {
+                    showExtractDialog = false
+                    onNavigateToEdit(entity)
+                },
+                LongPressActionItem(
+                    id = "pdf_share_text",
+                    label = "Share Text",
+                    subtitle = "Send page text",
+                    icon = Icons.Default.Share,
+                    tint = Color(0xFFEA580C),
+                    enabled = content.text.isNotBlank(),
+                    testTag = "pdf_long_press_share_text"
+                ) {
+                    sharePlainText(context, "Page ${content.pageNumber} from ${entity.title}", content.text)
+                    showExtractDialog = false
+                },
+                LongPressActionItem(
+                    id = "pdf_print",
+                    label = "Print PDF",
+                    subtitle = "Printer / Save",
+                    icon = Icons.Default.Print,
+                    tint = BrandPrimary,
+                    testTag = "pdf_long_press_print"
+                ) {
+                    showExtractDialog = false
+                    PdfPrintHelper.printPdf(context, file, entity.uriString, entity.title)
                 }
+            ),
+            onPasteAndSearch = { query ->
+                isSearchActive = true
+                searchQuery = query
             },
-            confirmButton = {
-                Row {
-                    if (content.text.isNotBlank()) {
-                        TextButton(
-                            onClick = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val clip = ClipData.newPlainText("Page ${content.pageNumber} Text", content.text)
-                                clipboard.setPrimaryClip(clip)
-                                Toast.makeText(context, "Text copied to clipboard", Toast.LENGTH_SHORT).show()
-                            }
-                        ) {
-                            Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Copy")
-                        }
-
-                        TextButton(
-                            onClick = {
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_SUBJECT, "Page ${content.pageNumber} from ${entity.title}")
-                                    putExtra(Intent.EXTRA_TEXT, content.text)
-                                }
-                                context.startActivity(Intent.createChooser(sendIntent, "Share Page Text"))
-                            }
-                        ) {
-                            Icon(Icons.Default.Share, null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Share")
-                        }
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showExtractDialog = false }) {
-                    Text("Close")
-                }
-            }
+            onDismiss = { showExtractDialog = false }
         )
     }
 }

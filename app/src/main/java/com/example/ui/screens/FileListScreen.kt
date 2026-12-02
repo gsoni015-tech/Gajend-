@@ -67,7 +67,6 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.SortByAlpha
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.ViewList
-import androidx.compose.material.icons.filled.Visibility
 import com.example.ui.components.DocumentThumbnailView
 import com.example.ui.components.DocumentQuickPreviewBottomSheet
 import androidx.compose.material.icons.Icons
@@ -1520,21 +1519,6 @@ fun DocumentItemCard(
             }
 
             if (!isMultiSelectMode) {
-                // Quick Preview Eye Button
-                IconButton(
-                    onClick = { onQuickPreview(entity) },
-                    modifier = Modifier
-                        .size(32.dp)
-                        .testTag("preview_btn_${entity.title}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Visibility,
-                        contentDescription = "Quick Preview",
-                        tint = BrandPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
                 // Favorite Button
                 IconButton(
                     onClick = { onToggleFavorite(entity) },
@@ -1573,7 +1557,7 @@ fun DocumentItemCard(
                                     menuExpanded = false
                                     onQuickPreview(entity)
                                 },
-                                leadingIcon = { Icon(Icons.Default.Visibility, null, modifier = Modifier.size(18.dp)) }
+                                leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) }
                             )
                             DropdownMenuItem(
                                 text = { Text("Share") },
@@ -1728,31 +1712,6 @@ fun DocumentGridItemCard(
                                 .testTag("grid_checkbox_${entity.title}")
                         )
                     }
-                } else {
-                    // Quick Preview Pill on overlay
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(4.dp)
-                            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Visibility,
-                                contentDescription = "Quick Preview",
-                                tint = Color.White,
-                                modifier = Modifier.size(11.dp)
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Text(
-                                text = "Preview",
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White
-                            )
-                        }
-                    }
                 }
             }
 
@@ -1822,7 +1781,7 @@ fun DocumentGridItemCard(
                                             menuExpanded = false
                                             onQuickPreview(entity)
                                         },
-                                        leadingIcon = { Icon(Icons.Default.Visibility, null, modifier = Modifier.size(18.dp)) }
+                                        leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) }
                                     )
                                     DropdownMenuItem(
                                         text = { Text("Share") },

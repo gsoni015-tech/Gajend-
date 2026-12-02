@@ -18,6 +18,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -65,7 +66,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
@@ -552,7 +553,7 @@ fun SmoothZoomableBox(
                         var isMultiTouch = false
                         var hasMoved = false
                         var horizontalEdgeOverscroll = 0f
-                        val velocityTracker = VelocityTracker()
+                        var velocityTracker: VelocityTracker? = null
 
                         val isPotentialDoubleTap = lastTapTime > 0L &&
                             (downTime - lastTapTime) in 0L..doubleTapTimeout &&
@@ -578,16 +579,26 @@ fun SmoothZoomableBox(
 
                         do {
                             val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                            releaseTime = event.changes.maxOfOrNull { it.uptimeMillis } ?: releaseTime
-                            val pointers = event.changes.filter { it.pressed }
-                            val pointerCount = pointers.size
+                            val changes = event.changes
+                            var pressedCount = 0
+                            var firstPressed: PointerInputChange? = null
+                            var secondPressed: PointerInputChange? = null
+                            for (i in changes.indices) {
+                                val c = changes[i]
+                                if (c.uptimeMillis > releaseTime) releaseTime = c.uptimeMillis
+                                if (c.pressed) {
+                                    if (pressedCount == 0) firstPressed = c
+                                    else if (pressedCount == 1) secondPressed = c
+                                    pressedCount++
+                                }
+                            }
 
-                            if (pointerCount >= 2) {
+                            if (pressedCount >= 2 && firstPressed != null && secondPressed != null) {
                                 isMultiTouch = true
                                 isDoubleTapDragging = false
                                 longPressJob?.cancel()
-                                val p0 = pointers[0].position
-                                val p1 = pointers[1].position
+                                val p0 = firstPressed.position
+                                val p1 = secondPressed.position
                                 val currentDist = (p0 - p1).getDistance()
                                 val currentCentroid = Offset((p0.x + p1.x) / 2f, (p0.y + p1.y) / 2f)
 
@@ -615,14 +626,14 @@ fun SmoothZoomableBox(
                                     scaleState = newScale
                                     offsetXState = clampedX
                                     offsetYState = clampedY
-                                    event.changes.forEach { it.consume() }
+                                    for (i in changes.indices) changes[i].consume()
                                 }
                                 prevDist = currentDist
                                 prevCentroid = currentCentroid
-                            } else if (pointerCount == 1) {
+                            } else if (pressedCount == 1 && firstPressed != null) {
                                 prevDist = 0f
                                 if (!isMultiTouch) {
-                                    val p = pointers[0]
+                                    val p = firstPressed
                                     val distFromDown = (p.position - downPosition).getDistance()
                                     if (!hasMoved && distFromDown > viewConfiguration.touchSlop) {
                                         hasMoved = true
@@ -666,7 +677,8 @@ fun SmoothZoomableBox(
                                         p.consume()
                                     } else if (hasMoved && scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON) {
                                         // When zoomed in above 1.0x, coordinate X pan + Y pan/page scrolling
-                                        velocityTracker.addPosition(p.uptimeMillis, p.position)
+                                        val tracker = velocityTracker ?: VelocityTracker().also { velocityTracker = it }
+                                        tracker.addPosition(p.uptimeMillis, p.position)
                                         val panDelta = p.position - p.previousPosition
 
                                         if (!isPageLocked) {
@@ -690,7 +702,7 @@ fun SmoothZoomableBox(
                                     }
                                 }
                             }
-                        } while (event.changes.any { it.pressed })
+                        } while (changes.any { it.pressed })
 
                         longPressJob?.cancel()
 
@@ -786,15 +798,15 @@ fun SmoothZoomableBox(
                                     scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON &&
                                     onScrollVerticalDelta != null
                                 ) {
-                                    val vy = velocityTracker.calculateVelocity().y
-                                    if (abs(vy) > 150f) {
+                                    val vy = velocityTracker?.calculateVelocity()?.y ?: 0f
+                                    if (abs(vy) > 120f) {
                                         activeAnimJob = coroutineScope.launch {
                                             var prevVal = 0f
                                             AnimationState(
                                                 initialValue = 0f,
                                                 initialVelocity = vy
                                             ).animateDecay(
-                                                animationSpec = exponentialDecay(frictionMultiplier = 1.6f)
+                                                animationSpec = exponentialDecay(frictionMultiplier = 1.05f)
                                             ) {
                                                 val delta = value - prevVal
                                                 prevVal = value
@@ -815,7 +827,7 @@ fun SmoothZoomableBox(
                     scaleY = scaleState
                     translationX = if (isPageLocked) 0f else offsetXState
                     translationY = offsetYState
-                    clip = true
+                    clip = isZoomed
                 }
         ) {
             content(scaleState)
@@ -908,7 +920,11 @@ private fun ContinuousVerticalViewer(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 contentPadding = PaddingValues(top = 8.dp, bottom = 68.dp)
             ) {
-                items(pageCount, key = { it }) { index ->
+                items(
+                    count = pageCount,
+                    key = { it },
+                    contentType = { "pdf_page" }
+                ) { index ->
                     PdfPageItem(
                         renderEngine = renderEngine,
                         pageIndex = index,
@@ -1129,14 +1145,33 @@ fun PdfPageItem(
     colorFilter: ColorFilter?,
     modifier: Modifier = Modifier
 ) {
-    var bitmap by remember(pageIndex) { mutableStateOf(renderEngine.cache.getHighRes(pageIndex)) }
-    var pageRatio by remember(pageIndex) { mutableFloatStateOf(renderEngine.cache.getAspectRatio(pageIndex)) }
+    var bitmap by remember(renderEngine, pageIndex) {
+        mutableStateOf(
+            renderEngine.cache.getHighRes(pageIndex) ?: renderEngine.cache.getLowRes(pageIndex)
+        )
+    }
+    var isHighRes by remember(renderEngine, pageIndex) {
+        mutableStateOf(renderEngine.cache.getHighRes(pageIndex) != null)
+    }
+    var pageRatio by remember(renderEngine, pageIndex) {
+        mutableFloatStateOf(renderEngine.cache.getAspectRatio(pageIndex))
+    }
 
-    LaunchedEffect(pageIndex) {
-        if (bitmap == null) {
-            val rendered = renderEngine.getOrRenderPage(pageIndex)
-            bitmap = rendered
-            pageRatio = renderEngine.cache.getAspectRatio(pageIndex)
+    LaunchedEffect(renderEngine, pageIndex) {
+        if (!isHighRes) {
+            if (bitmap == null) {
+                val quick = renderEngine.getOrRenderQuickPreview(pageIndex)
+                if (quick != null) {
+                    bitmap = quick
+                    pageRatio = renderEngine.cache.getAspectRatio(pageIndex)
+                }
+            }
+            val hd = renderEngine.getOrRenderPage(pageIndex)
+            if (hd != null) {
+                bitmap = hd
+                isHighRes = true
+                pageRatio = renderEngine.cache.getAspectRatio(pageIndex)
+            }
         }
     }
 
@@ -1146,23 +1181,22 @@ fun PdfPageItem(
             .widthIn(max = 760.dp)
             .padding(horizontal = 10.dp)
             .aspectRatio(pageRatio) // Locked aspect ratio prevents LazyColumn relayout jank
-            .shadow(1.dp, RoundedCornerShape(4.dp))
-            .background(Color.White, RoundedCornerShape(4.dp))
             .clip(RoundedCornerShape(4.dp))
-            .graphicsLayer {
-                clip = true
-            },
+            .background(Color.White)
+            .border(0.6.dp, Color(0xFFE2E8F0), RoundedCornerShape(4.dp)),
         contentAlignment = Alignment.Center
     ) {
-        bitmap?.let { bmp ->
+        val currentBitmap = bitmap
+        if (currentBitmap != null) {
+            val imageBitmap = remember(currentBitmap) { currentBitmap.asImageBitmap() }
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "Page ${pageIndex + 1}",
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Fit,
                 colorFilter = colorFilter
             )
-        } ?: run {
+        } else {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1170,7 +1204,7 @@ fun PdfPageItem(
                 contentAlignment = Alignment.Center
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(28.dp),
+                    modifier = Modifier.size(26.dp),
                     strokeWidth = 2.dp,
                     color = MaterialTheme.colorScheme.primary
                 )

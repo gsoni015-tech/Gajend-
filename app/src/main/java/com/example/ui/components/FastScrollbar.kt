@@ -36,9 +36,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -54,7 +54,8 @@ import kotlin.math.roundToInt
 
 /**
  * Draggable right-edge fast scrollbar for [LazyListState] (Word paragraphs, Excel rows,
- * continuous PDF pages, and long document lists). Displays a floating position bubble while dragging.
+ * continuous PDF pages, and long document lists). Zero-recomposition during scrolling:
+ * thumb position is updated purely in layout/graphicsLayer phase.
  */
 @Composable
 fun LazyListFastScrollbar(
@@ -67,7 +68,7 @@ fun LazyListFastScrollbar(
 ) {
     if (totalItemsCount <= 1) return
 
-    val isScrollable by remember(totalItemsCount) {
+    val isScrollable by remember(listState, totalItemsCount) {
         derivedStateOf {
             listState.canScrollForward || listState.canScrollBackward
         }
@@ -82,12 +83,12 @@ fun LazyListFastScrollbar(
         if (listState.isScrollInProgress || isDragging) {
             recentlyActive = true
         } else {
-            delay(1800)
+            delay(1600)
             recentlyActive = false
         }
     }
 
-    val scrollProgress by remember(totalItemsCount) {
+    val scrollProgress by remember(listState, totalItemsCount) {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
             val visibleItems = layoutInfo.visibleItemsInfo
@@ -99,12 +100,22 @@ fun LazyListFastScrollbar(
                 0f
             } else {
                 val first = visibleItems.first()
-                val avgSize = (visibleItems.sumOf { it.size }.toFloat() / visibleItems.size).coerceAtLeast(1f)
+                var sumSize = 0
+                for (i in visibleItems.indices) {
+                    sumSize += visibleItems[i].size
+                }
+                val avgSize = (sumSize.toFloat() / visibleItems.size).coerceAtLeast(1f)
                 val firstFraction = (-first.offset / avgSize).coerceIn(0f, 1f)
                 val viewportItems = (layoutInfo.viewportSize.height / avgSize).coerceAtLeast(1f)
                 val maxFirstIndex = (totalItemsCount - viewportItems).coerceAtLeast(1f)
                 ((first.index + firstFraction) / maxFirstIndex).coerceIn(0f, 1f)
             }
+        }
+    }
+
+    val estimatedVisibleCount by remember(listState, totalItemsCount) {
+        derivedStateOf {
+            listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
         }
     }
 
@@ -119,17 +130,29 @@ fun LazyListFastScrollbar(
                 } else if (clamped <= 0.005f) {
                     listState.scrollToItem(0, 0)
                 } else {
-                    val targetIndex = (clamped * (totalItemsCount - 1)).roundToInt()
-                        .coerceIn(0, totalItemsCount - 1)
-                    listState.scrollToItem(targetIndex, 0)
+                    val visible = listState.layoutInfo.visibleItemsInfo
+                    val avgSize = if (visible.isNotEmpty()) {
+                        var sum = 0
+                        for (i in visible.indices) sum += visible[i].size
+                        (sum.toFloat() / visible.size).coerceAtLeast(1f)
+                    } else 0f
+                    val viewportItems = if (avgSize > 0f) {
+                        (listState.layoutInfo.viewportSize.height / avgSize).coerceAtLeast(1f)
+                    } else 1f
+                    val maxIndexSpan = (totalItemsCount - viewportItems).coerceAtLeast(1f)
+                    val exactIndex = (clamped * maxIndexSpan).coerceIn(0f, (totalItemsCount - 1).toFloat())
+                    val targetIndex = exactIndex.toInt().coerceIn(0, totalItemsCount - 1)
+                    val subOffsetPx = if (avgSize > 0f && targetIndex < totalItemsCount - 1) {
+                        ((exactIndex - targetIndex) * avgSize).roundToInt().coerceAtLeast(0)
+                    } else 0
+                    listState.scrollToItem(targetIndex, subOffsetPx)
                 }
             }
     }
 
-    val activeFraction = if (isDragging) dragFraction else scrollProgress
-    val alpha by animateFloatAsState(
-        targetValue = if (isDragging || recentlyActive) 1f else 0.45f,
-        animationSpec = tween(durationMillis = 220),
+    val thumbAlpha by animateFloatAsState(
+        targetValue = if (isDragging || recentlyActive) 1f else 0.42f,
+        animationSpec = tween(durationMillis = 200),
         label = "scrollbarAlpha"
     )
 
@@ -142,33 +165,31 @@ fun LazyListFastScrollbar(
             .testTag(testTag)
     ) {
         val trackHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-        val visibleCount = listState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
-        val thumbRatio = (visibleCount.toFloat() / totalItemsCount.toFloat()).coerceIn(0.06f, 0.35f)
+        val thumbRatio = (estimatedVisibleCount.toFloat() / totalItemsCount.toFloat()).coerceIn(0.06f, 0.35f)
         val minThumbPx = with(density) { 42.dp.toPx() }
         val maxThumbPx = with(density) { 104.dp.toPx() }
         val thumbHeightPx = (trackHeightPx * thumbRatio).coerceIn(minThumbPx, maxThumbPx.coerceAtMost(trackHeightPx * 0.6f))
         val maxTravelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
-        val thumbOffsetPx = (activeFraction * maxTravelPx).coerceIn(0f, maxTravelPx)
 
-        val currentDisplayIndex = ((activeFraction * (totalItemsCount - 1)).roundToInt())
-            .coerceIn(0, (totalItemsCount - 1).coerceAtLeast(0))
-        val bubbleText = bubbleLabelProvider?.invoke(currentDisplayIndex, totalItemsCount)
-            ?: "${(activeFraction * 100).roundToInt()}%"
-
-        // Floating progress pill next to the thumb while dragging
+        // Floating progress pill — only reads dragFraction when actively dragging
         AnimatedVisibility(
             visible = isDragging,
             enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(180)),
+            exit = fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .offset {
-                    val centerAlignedY = (thumbOffsetPx + thumbHeightPx / 2f - with(density) { 16.dp.toPx() })
+                    val thumbY = (dragFraction * maxTravelPx).coerceIn(0f, maxTravelPx)
+                    val centerAlignedY = (thumbY + thumbHeightPx / 2f - 16.dp.toPx())
                         .roundToInt()
-                        .coerceIn(0, (trackHeightPx - with(density) { 32.dp.toPx() }).roundToInt().coerceAtLeast(0))
-                    IntOffset(x = -with(density) { 38.dp.toPx() }.roundToInt(), y = centerAlignedY)
+                        .coerceIn(0, (trackHeightPx - 32.dp.toPx()).roundToInt().coerceAtLeast(0))
+                    IntOffset(x = -38.dp.toPx().roundToInt(), y = centerAlignedY)
                 }
         ) {
+            val currentDisplayIndex = ((dragFraction * (totalItemsCount - 1)).roundToInt())
+                .coerceIn(0, (totalItemsCount - 1).coerceAtLeast(0))
+            val bubbleText = bubbleLabelProvider?.invoke(currentDisplayIndex, totalItemsCount)
+                ?: "${(dragFraction * 100).roundToInt()}%"
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = Color(0xFF111827).copy(alpha = 0.92f),
@@ -211,7 +232,6 @@ fun LazyListFastScrollbar(
                     }
                 }
         ) {
-            // Subtle track line while dragging
             if (isDragging) {
                 Box(
                     modifier = Modifier
@@ -224,15 +244,18 @@ fun LazyListFastScrollbar(
                 )
             }
 
-            // Draggable Thumb Handle
+            // Draggable Thumb Handle — updated strictly in draw/layer phase
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .offset { IntOffset(x = 0, y = thumbOffsetPx.roundToInt()) }
+                    .graphicsLayer {
+                        val fraction = if (isDragging) dragFraction else scrollProgress
+                        translationY = (fraction * maxTravelPx).coerceIn(0f, maxTravelPx)
+                        alpha = thumbAlpha
+                    }
                     .padding(end = 3.dp)
                     .width(if (isDragging) 10.dp else 7.dp)
                     .height(with(density) { thumbHeightPx.toDp() })
-                    .alpha(alpha)
                     .clip(RoundedCornerShape(6.dp))
                     .background(if (isDragging) thumbColor else thumbColor.copy(alpha = 0.85f))
             )
@@ -242,6 +265,7 @@ fun LazyListFastScrollbar(
 
 /**
  * Draggable right-edge fast scrollbar for [LazyGridState] (Document grid view).
+ * Zero-recomposition during scrolling.
  */
 @Composable
 fun LazyGridFastScrollbar(
@@ -254,7 +278,7 @@ fun LazyGridFastScrollbar(
 ) {
     if (totalItemsCount <= 1) return
 
-    val isScrollable by remember(totalItemsCount) {
+    val isScrollable by remember(gridState, totalItemsCount) {
         derivedStateOf {
             gridState.canScrollForward || gridState.canScrollBackward
         }
@@ -269,12 +293,12 @@ fun LazyGridFastScrollbar(
         if (gridState.isScrollInProgress || isDragging) {
             recentlyActive = true
         } else {
-            delay(1800)
+            delay(1600)
             recentlyActive = false
         }
     }
 
-    val scrollProgress by remember(totalItemsCount) {
+    val scrollProgress by remember(gridState, totalItemsCount) {
         derivedStateOf {
             val layoutInfo = gridState.layoutInfo
             val visibleItems = layoutInfo.visibleItemsInfo
@@ -289,6 +313,12 @@ fun LazyGridFastScrollbar(
                 val maxFirstIndex = (totalItemsCount - visibleItems.size).coerceAtLeast(1)
                 (first.index.toFloat() / maxFirstIndex.toFloat()).coerceIn(0f, 1f)
             }
+        }
+    }
+
+    val estimatedVisibleCount by remember(gridState, totalItemsCount) {
+        derivedStateOf {
+            gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
         }
     }
 
@@ -310,10 +340,9 @@ fun LazyGridFastScrollbar(
             }
     }
 
-    val activeFraction = if (isDragging) dragFraction else scrollProgress
-    val alpha by animateFloatAsState(
-        targetValue = if (isDragging || recentlyActive) 1f else 0.45f,
-        animationSpec = tween(durationMillis = 220),
+    val thumbAlpha by animateFloatAsState(
+        targetValue = if (isDragging || recentlyActive) 1f else 0.42f,
+        animationSpec = tween(durationMillis = 200),
         label = "gridScrollbarAlpha"
     )
 
@@ -326,32 +355,30 @@ fun LazyGridFastScrollbar(
             .testTag(testTag)
     ) {
         val trackHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-        val visibleCount = gridState.layoutInfo.visibleItemsInfo.size.coerceAtLeast(1)
-        val thumbRatio = (visibleCount.toFloat() / totalItemsCount.toFloat()).coerceIn(0.06f, 0.35f)
+        val thumbRatio = (estimatedVisibleCount.toFloat() / totalItemsCount.toFloat()).coerceIn(0.06f, 0.35f)
         val minThumbPx = with(density) { 42.dp.toPx() }
         val maxThumbPx = with(density) { 104.dp.toPx() }
         val thumbHeightPx = (trackHeightPx * thumbRatio).coerceIn(minThumbPx, maxThumbPx.coerceAtMost(trackHeightPx * 0.6f))
         val maxTravelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
-        val thumbOffsetPx = (activeFraction * maxTravelPx).coerceIn(0f, maxTravelPx)
-
-        val currentDisplayIndex = ((activeFraction * (totalItemsCount - 1)).roundToInt())
-            .coerceIn(0, (totalItemsCount - 1).coerceAtLeast(0))
-        val bubbleText = bubbleLabelProvider?.invoke(currentDisplayIndex, totalItemsCount)
-            ?: "${currentDisplayIndex + 1} / $totalItemsCount"
 
         AnimatedVisibility(
             visible = isDragging,
             enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(180)),
+            exit = fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .offset {
-                    val centerAlignedY = (thumbOffsetPx + thumbHeightPx / 2f - with(density) { 16.dp.toPx() })
+                    val thumbY = (dragFraction * maxTravelPx).coerceIn(0f, maxTravelPx)
+                    val centerAlignedY = (thumbY + thumbHeightPx / 2f - 16.dp.toPx())
                         .roundToInt()
-                        .coerceIn(0, (trackHeightPx - with(density) { 32.dp.toPx() }).roundToInt().coerceAtLeast(0))
-                    IntOffset(x = -with(density) { 38.dp.toPx() }.roundToInt(), y = centerAlignedY)
+                        .coerceIn(0, (trackHeightPx - 32.dp.toPx()).roundToInt().coerceAtLeast(0))
+                    IntOffset(x = -38.dp.toPx().roundToInt(), y = centerAlignedY)
                 }
         ) {
+            val currentDisplayIndex = ((dragFraction * (totalItemsCount - 1)).roundToInt())
+                .coerceIn(0, (totalItemsCount - 1).coerceAtLeast(0))
+            val bubbleText = bubbleLabelProvider?.invoke(currentDisplayIndex, totalItemsCount)
+                ?: "${currentDisplayIndex + 1} / $totalItemsCount"
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = Color(0xFF111827).copy(alpha = 0.92f),
@@ -408,11 +435,14 @@ fun LazyGridFastScrollbar(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .offset { IntOffset(x = 0, y = thumbOffsetPx.roundToInt()) }
+                    .graphicsLayer {
+                        val fraction = if (isDragging) dragFraction else scrollProgress
+                        translationY = (fraction * maxTravelPx).coerceIn(0f, maxTravelPx)
+                        alpha = thumbAlpha
+                    }
                     .padding(end = 3.dp)
                     .width(if (isDragging) 10.dp else 7.dp)
                     .height(with(density) { thumbHeightPx.toDp() })
-                    .alpha(alpha)
                     .clip(RoundedCornerShape(6.dp))
                     .background(if (isDragging) thumbColor else thumbColor.copy(alpha = 0.85f))
             )
@@ -422,6 +452,7 @@ fun LazyGridFastScrollbar(
 
 /**
  * Draggable bottom-edge horizontal fast scrollbar for [ScrollState] (wide Excel tables).
+ * Zero-recomposition during scrolling.
  */
 @Composable
 fun HorizontalFastScrollbar(
@@ -431,7 +462,7 @@ fun HorizontalFastScrollbar(
     labelProvider: ((fraction: Float) -> String)? = null,
     testTag: String = "horizontal_fast_scrollbar"
 ) {
-    val maxVal = scrollState.maxValue
+    val maxVal by remember(scrollState) { derivedStateOf { scrollState.maxValue } }
     if (maxVal <= 0) return
 
     var isDragging by remember { mutableStateOf(false) }
@@ -442,7 +473,7 @@ fun HorizontalFastScrollbar(
         if (scrollState.isScrollInProgress || isDragging) {
             recentlyActive = true
         } else {
-            delay(1800)
+            delay(1600)
             recentlyActive = false
         }
     }
@@ -456,11 +487,9 @@ fun HorizontalFastScrollbar(
             }
     }
 
-    val scrollProgress = (scrollState.value.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
-    val activeFraction = if (isDragging) dragFraction else scrollProgress
-    val alpha by animateFloatAsState(
-        targetValue = if (isDragging || recentlyActive) 1f else 0.45f,
-        animationSpec = tween(durationMillis = 220),
+    val thumbAlpha by animateFloatAsState(
+        targetValue = if (isDragging || recentlyActive) 1f else 0.42f,
+        animationSpec = tween(durationMillis = 200),
         label = "horizontalScrollbarAlpha"
     )
 
@@ -479,23 +508,22 @@ fun HorizontalFastScrollbar(
         val thumbRatio = (viewportPx / (viewportPx + maxVal)).coerceIn(0.10f, 0.45f)
         val thumbWidthPx = (trackWidthPx * thumbRatio).coerceIn(minThumbPx, maxThumbPx.coerceAtMost(trackWidthPx * 0.6f))
         val maxTravelPx = (trackWidthPx - thumbWidthPx).coerceAtLeast(1f)
-        val thumbOffsetPx = (activeFraction * maxTravelPx).coerceIn(0f, maxTravelPx)
-
-        val bubbleText = labelProvider?.invoke(activeFraction) ?: "${(activeFraction * 100).roundToInt()}%"
 
         AnimatedVisibility(
             visible = isDragging,
             enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(180)),
+            exit = fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .offset {
-                    val bubbleX = (thumbOffsetPx + thumbWidthPx / 2f - with(density) { 36.dp.toPx() })
+                    val thumbX = (dragFraction * maxTravelPx).coerceIn(0f, maxTravelPx)
+                    val bubbleX = (thumbX + thumbWidthPx / 2f - 36.dp.toPx())
                         .roundToInt()
-                        .coerceIn(0, (trackWidthPx - with(density) { 72.dp.toPx() }).roundToInt().coerceAtLeast(0))
-                    IntOffset(x = bubbleX, y = -with(density) { 34.dp.toPx() }.roundToInt())
+                        .coerceIn(0, (trackWidthPx - 72.dp.toPx()).roundToInt().coerceAtLeast(0))
+                    IntOffset(x = bubbleX, y = -34.dp.toPx().roundToInt())
                 }
         ) {
+            val bubbleText = labelProvider?.invoke(dragFraction) ?: "${(dragFraction * 100).roundToInt()}%"
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = Color(0xFF111827).copy(alpha = 0.92f),
@@ -557,11 +585,17 @@ fun HorizontalFastScrollbar(
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .offset { IntOffset(x = thumbOffsetPx.roundToInt(), y = 0) }
+                    .graphicsLayer {
+                        val scrollProgress = if (maxVal > 0) {
+                            (scrollState.value.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                        val fraction = if (isDragging) dragFraction else scrollProgress
+                        translationX = (fraction * maxTravelPx).coerceIn(0f, maxTravelPx)
+                        alpha = thumbAlpha
+                    }
                     .padding(bottom = 3.dp)
                     .width(with(density) { thumbWidthPx.toDp() })
                     .height(if (isDragging) 9.dp else 6.dp)
-                    .alpha(alpha)
                     .clip(RoundedCornerShape(6.dp))
                     .background(if (isDragging) thumbColor else thumbColor.copy(alpha = 0.85f))
             )

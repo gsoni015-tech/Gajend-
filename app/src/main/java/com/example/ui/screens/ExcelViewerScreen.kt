@@ -49,12 +49,22 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.FitScreen
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.TableRows
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.ViewAgenda
+import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
@@ -68,6 +78,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
@@ -83,21 +94,27 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -108,9 +125,15 @@ import com.example.ads.StartIoBannerAdView
 import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
 import com.example.reader.ExcelDocument
+import com.example.reader.ExcelTableData
 import com.example.reader.OfficeDocumentHelper
+import com.example.ui.components.DocumentLongPressSheet
 import com.example.ui.components.HorizontalFastScrollbar
 import com.example.ui.components.LazyListFastScrollbar
+import com.example.ui.components.LongPressActionItem
+import com.example.ui.components.copyToClipboard
+import com.example.ui.components.readFromClipboard
+import com.example.ui.components.sharePlainText
 import com.example.ui.theme.AppFonts
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -121,11 +144,26 @@ import com.example.ui.theme.WhiteMixBorder
 import com.example.ui.theme.WhiteMixCard
 import com.example.ui.theme.WhiteMixSurface
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
+
+private data class ExcelLongPressSelection(
+    val sheetName: String,
+    val sheet: ExcelTableData,
+    val rowIndex: Int,
+    val colIndex: Int,
+    val previewText: String,
+    val font: AppFonts.SupportedFont
+)
+
+private data class ExcelSearchHit(
+    val rowIndex: Int,
+    val colIndex: Int
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -144,8 +182,6 @@ fun ExcelViewerScreen(
         }
     }
 
-    BackHandler { handleBack() }
-
     // Preload interstitial so it is ready when closing the spreadsheet
     LaunchedEffect(entity.path) {
         StartIoAdManager.loadInterstitial(context.applicationContext)
@@ -156,6 +192,23 @@ fun ExcelViewerScreen(
     var selectedSheetIndex by remember { mutableIntStateOf(0) }
     var isListView by remember { mutableStateOf(false) }
     var showPrintOptionsDialog by remember { mutableStateOf(false) }
+
+    val haptic = LocalHapticFeedback.current
+    var longPressSelection by remember { mutableStateOf<ExcelLongPressSelection?>(null) }
+
+    var isSearchActive by remember(entity.path) { mutableStateOf(false) }
+    var searchQuery by remember(entity.path) { mutableStateOf("") }
+    var currentMatchPos by remember(entity.path) { mutableIntStateOf(0) }
+
+    BackHandler {
+        if (isSearchActive) {
+            isSearchActive = false
+            searchQuery = ""
+            currentMatchPos = 0
+        } else {
+            handleBack()
+        }
+    }
 
     val coroutineScope = rememberCoroutineScope()
     var committedScale by remember { mutableFloatStateOf(1.0f) }
@@ -316,6 +369,57 @@ fun ExcelViewerScreen(
         (selectedFontOverride == null && detectedPrimaryFont == AppFonts.SupportedFont.KRUTI_DEV)
     val isFitPageActive = abs(zoomScale - currentFitPageScale) < 0.04f && currentFitPageScale < 0.96f
 
+    val activeSheetNameAndData = remember(excelDoc, selectedSheetIndex) {
+        val doc = excelDoc ?: return@remember null
+        val sheetNames = doc.sheets.keys.toList()
+        val safeIdx = selectedSheetIndex.coerceIn(0, (sheetNames.size - 1).coerceAtLeast(0))
+        val name = sheetNames.getOrNull(safeIdx) ?: return@remember null
+        val data = doc.sheets[name] ?: return@remember null
+        name to data
+    }
+
+    val searchHits = remember(activeSheetNameAndData, searchQuery) {
+        val q = searchQuery.trim()
+        val sheet = activeSheetNameAndData?.second
+        if (q.length < 2 || sheet == null) {
+            emptyList()
+        } else {
+            buildList {
+                sheet.headers.forEachIndexed { colIdx, header ->
+                    if (header.contains(q, ignoreCase = true)) {
+                        add(ExcelSearchHit(rowIndex = -1, colIndex = colIdx))
+                    }
+                }
+                sheet.rows.forEachIndexed { rowIdx, row ->
+                    row.forEachIndexed { colIdx, cell ->
+                        if (cell.contains(q, ignoreCase = true)) {
+                            add(ExcelSearchHit(rowIndex = rowIdx, colIndex = colIdx))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val jumpToExcelHit: suspend (ExcelSearchHit) -> Unit = { hit ->
+        if (isListView) {
+            cardListState.animateScrollToItem(hit.rowIndex.coerceAtLeast(0))
+        } else {
+            val targetLazyRow = if (hit.rowIndex < 0) 0 else hit.rowIndex + 1
+            gridListState.animateScrollToItem(targetLazyRow)
+            val cellWidthPx = (130f * committedScale).coerceIn(10f, 390f) * context.resources.displayMetrics.density
+            val targetX = (hit.colIndex * cellWidthPx).roundToInt().coerceAtLeast(0)
+            horizontalScrollState.animateScrollTo(targetX)
+        }
+    }
+
+    LaunchedEffect(searchHits) {
+        currentMatchPos = 0
+        searchHits.firstOrNull()?.let { firstHit ->
+            jumpToExcelHit(firstHit)
+        }
+    }
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -331,6 +435,105 @@ fun ExcelViewerScreen(
                         .statusBarsPadding()
                         .displayCutoutPadding()
                 ) {
+                    if (isSearchActive) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    isSearchActive = false
+                                    searchQuery = ""
+                                    currentMatchPos = 0
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Close Search", tint = TextPrimary)
+                            }
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                placeholder = { Text("Search in Sheet...", fontSize = 12.sp) },
+                                singleLine = true,
+                                textStyle = TextStyle(fontSize = 12.5.sp, color = TextPrimary),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(46.dp)
+                                    .testTag("excel_search_input"),
+                                trailingIcon = {
+                                    if (searchQuery.isNotEmpty()) {
+                                        IconButton(
+                                            onClick = { searchQuery = "" },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = "Clear", modifier = Modifier.size(16.dp))
+                                        }
+                                    } else {
+                                        IconButton(
+                                            onClick = {
+                                                val clip = readFromClipboard(context)
+                                                if (clip.isNullOrBlank()) {
+                                                    Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    searchQuery = clip.trim()
+                                                }
+                                            },
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .testTag("excel_search_paste_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ContentPaste,
+                                                contentDescription = "Paste to Search",
+                                                tint = BrandPrimary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+                            if (searchHits.isNotEmpty()) {
+                                Text(
+                                    text = "${currentMatchPos + 1}/${searchHits.size}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BrandPrimary,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                )
+                                IconButton(
+                                    onClick = {
+                                        currentMatchPos = if (currentMatchPos > 0) currentMatchPos - 1 else searchHits.size - 1
+                                        val hit = searchHits[currentMatchPos]
+                                        coroutineScope.launch { jumpToExcelHit(hit) }
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous Match", tint = BrandPrimary)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        currentMatchPos = (currentMatchPos + 1) % searchHits.size
+                                        val hit = searchHits[currentMatchPos]
+                                        coroutineScope.launch { jumpToExcelHit(hit) }
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next Match", tint = BrandPrimary)
+                                }
+                            } else if (searchQuery.trim().length >= 2) {
+                                Text(
+                                    text = "0",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary,
+                                    modifier = Modifier.padding(horizontal = 6.dp)
+                                )
+                            }
+                        }
+                    } else {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -481,6 +684,7 @@ fun ExcelViewerScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
+                    }
                     }
 
                     HorizontalDivider(color = WhiteMixBorder, thickness = 0.7.dp)
@@ -702,6 +906,29 @@ fun ExcelViewerScreen(
                                 }
                             }
                         }
+
+                        // Search in Sheet Chip
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { isSearchActive = !isSearchActive }
+                                .testTag("excel_search_toggle_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isSearchActive) BrandPrimary else Color(0xFFF3F6FC),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSearchActive) BrandPrimary else BrandPrimary.copy(alpha = 0.28f)
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "Search in Sheet",
+                                tint = if (isSearchActive) Color.White else BrandPrimary,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .size(15.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -815,6 +1042,18 @@ fun ExcelViewerScreen(
                                 }
                                 val visualMultiplier = (zoomScale / committedScale).coerceIn(0.15f, 5.0f)
 
+                                val cellWidthPx = with(density) { cellWidth.toPx() }.coerceAtLeast(1f)
+                                val gridPadPx = if (committedScale < 0.7f) with(density) { 4.dp.toPx() } else 0f
+                                val currentSheetName = sheetNames.getOrNull(safeIndex) ?: "Sheet 1"
+
+                                val latestSheet by rememberUpdatedState(sheet)
+                                val latestSheetName by rememberUpdatedState(currentSheetName)
+                                val latestColCount by rememberUpdatedState(colCount)
+                                val latestCellWidthPx by rememberUpdatedState(cellWidthPx)
+                                val latestGridPadPx by rememberUpdatedState(gridPadPx)
+                                val latestFontOverride by rememberUpdatedState(selectedFontOverride)
+                                val latestPrimaryFont by rememberUpdatedState(detectedPrimaryFont)
+
                                 val gestureModifier = Modifier.pointerInput(
                                     minZoomScale,
                                     maxZoomScale,
@@ -836,6 +1075,7 @@ fun ExcelViewerScreen(
                                         val downPosition = down.position
                                         var isMultiTouch = false
                                         var hasMoved = false
+                                        var longPressFired = false
                                         val isPotentialDoubleTap = lastTapTime > 0L &&
                                             (downTime - lastTapTime) in 0L..doubleTapTimeout &&
                                             (downPosition - lastTapPosition).getDistance() < doubleTapSlopPx
@@ -847,22 +1087,104 @@ fun ExcelViewerScreen(
                                         var gesturePanX = livePanX
                                         var gesturePanY = livePanY
 
+                                        val longPressJob = if (!isPotentialDoubleTap) {
+                                            coroutineScope.launch {
+                                                delay(450)
+                                                if (!isMultiTouch && !hasMoved && !isDoubleTapDragging) {
+                                                    val s = latestSheet
+                                                    val sName = latestSheetName
+                                                    val visualMult = (liveZoomScale / committedScale).coerceAtLeast(0.1f)
+                                                    val localX = (downPosition.x - livePanX) / visualMult
+                                                    val localY = (downPosition.y - livePanY) / visualMult
+
+                                                    if (isListView) {
+                                                        val hit = cardListState.layoutInfo.visibleItemsInfo
+                                                            .firstOrNull { localY >= it.offset && localY <= it.offset + it.size }
+                                                        val rIdx = hit?.index ?: -1
+                                                        if (rIdx in s.rows.indices) {
+                                                            longPressFired = true
+                                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            val rowCells = s.rows[rIdx]
+                                                            val rowFonts = s.rowFonts.getOrNull(rIdx)
+                                                            val rowFormatted = rowCells.mapIndexed { cIdx, v ->
+                                                                val h = s.headers.getOrNull(cIdx) ?: "Col ${excelColLabel(cIdx)}"
+                                                                "$h: $v"
+                                                            }.joinToString("\n")
+                                                            val rowFont = latestFontOverride
+                                                                ?: rowFonts?.firstOrNull()
+                                                                ?: latestPrimaryFont
+                                                            longPressSelection = ExcelLongPressSelection(
+                                                                sheetName = sName,
+                                                                sheet = s,
+                                                                rowIndex = rIdx,
+                                                                colIndex = -1,
+                                                                previewText = rowFormatted,
+                                                                font = rowFont
+                                                            )
+                                                        }
+                                                    } else {
+                                                        val adjY = localY - latestGridPadPx
+                                                        val hit = gridListState.layoutInfo.visibleItemsInfo
+                                                            .firstOrNull { adjY >= it.offset && adjY <= it.offset + it.size }
+                                                        if (hit != null) {
+                                                            val rIdx = if (hit.index == 0) -1 else hit.index - 1
+                                                            if (rIdx in -1 until s.rows.size) {
+                                                                val contentX = (localX + horizontalScrollState.value - latestGridPadPx).coerceAtLeast(0f)
+                                                                val cIdx = (contentX / latestCellWidthPx).toInt().coerceIn(0, latestColCount - 1)
+                                                                longPressFired = true
+                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                val text = if (rIdx < 0) {
+                                                                    s.headers.getOrNull(cIdx).orEmpty()
+                                                                } else {
+                                                                    s.rows.getOrNull(rIdx)?.getOrNull(cIdx).orEmpty()
+                                                                }
+                                                                val font = latestFontOverride
+                                                                    ?: (if (rIdx < 0) s.headerFonts.getOrNull(cIdx) else s.rowFonts.getOrNull(rIdx)?.getOrNull(cIdx))
+                                                                    ?: latestPrimaryFont
+                                                                longPressSelection = ExcelLongPressSelection(
+                                                                    sheetName = sName,
+                                                                    sheet = s,
+                                                                    rowIndex = rIdx,
+                                                                    colIndex = cIdx,
+                                                                    previewText = text,
+                                                                    font = font
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        }
+
                                         do {
                                             val event = awaitPointerEvent(PointerEventPass.Initial)
-                                            val pointers = event.changes.filter { it.pressed }
-                                            val pointerCount = pointers.size
+                                            val changes = event.changes
+                                            var pressedCount = 0
+                                            var firstPressed: PointerInputChange? = null
+                                            var secondPressed: PointerInputChange? = null
+                                            for (i in changes.indices) {
+                                                val c = changes[i]
+                                                if (c.pressed) {
+                                                    if (pressedCount == 0) firstPressed = c
+                                                    else if (pressedCount == 1) secondPressed = c
+                                                    pressedCount++
+                                                }
+                                            }
 
-                                            if (pointerCount >= 2) {
+                                            if (pressedCount >= 2 && firstPressed != null && secondPressed != null) {
                                                 if (!isMultiTouch) {
                                                     isMultiTouch = true
                                                     isDoubleTapDragging = false
+                                                    longPressJob?.cancel()
                                                     zoomAnimationJob?.cancel()
                                                     gestureScale = liveZoomScale
                                                     gesturePanX = livePanX
                                                     gesturePanY = livePanY
                                                 }
-                                                val p0 = pointers[0].position
-                                                val p1 = pointers[1].position
+                                                val p0 = firstPressed.position
+                                                val p1 = secondPressed.position
                                                 val currentDist = (p0 - p1).getDistance()
                                                 val currentCentroid = Offset((p0.x + p1.x) / 2f, (p0.y + p1.y) / 2f)
 
@@ -898,16 +1220,17 @@ fun ExcelViewerScreen(
                                                 }
                                                 prevDist = currentDist
                                                 prevCentroid = currentCentroid
-                                                event.changes.forEach { it.consume() }
-                                            } else if (pointerCount == 1) {
+                                                for (i in changes.indices) changes[i].consume()
+                                            } else if (pressedCount == 1 && firstPressed != null) {
                                                 prevDist = 0f
                                                 prevCentroid = Offset.Zero
                                                 if (isMultiTouch) {
-                                                    event.changes.forEach { it.consume() }
+                                                    for (i in changes.indices) changes[i].consume()
                                                 } else {
-                                                    val p = pointers[0]
+                                                    val p = firstPressed
                                                     if (!hasMoved && (p.position - downPosition).getDistance() > touchSlop) {
                                                         hasMoved = true
+                                                        longPressJob?.cancel()
                                                         if (isPotentialDoubleTap) {
                                                             isDoubleTapDragging = true
                                                             lastTapTime = 0L
@@ -951,7 +1274,9 @@ fun ExcelViewerScreen(
                                                     }
                                                 }
                                             }
-                                        } while (event.changes.any { it.pressed })
+                                        } while (changes.any { it.pressed })
+
+                                        longPressJob?.cancel()
 
                                         if (isMultiTouch || isDoubleTapDragging) {
                                             lastTapTime = 0L
@@ -971,7 +1296,7 @@ fun ExcelViewerScreen(
                                                 }
                                                 commitExcelZoom(settledScale, currentPanX, currentPanY)
                                             }
-                                        } else {
+                                        } else if (!longPressFired) {
                                             val releaseTime = SystemClock.uptimeMillis()
                                             if (!hasMoved && (releaseTime - downTime < 300L)) {
                                                 if (isPotentialDoubleTap) {
@@ -1020,14 +1345,24 @@ fun ExcelViewerScreen(
                                             contentPadding = PaddingValues((12.dp * committedScale).coerceIn(4.dp, 20.dp)),
                                             verticalArrangement = Arrangement.spacedBy((8.dp * committedScale).coerceIn(3.dp, 16.dp))
                                         ) {
-                                            itemsIndexed(sheet.rows) { rowIndex, rowCells ->
+                                            itemsIndexed(
+                                                items = sheet.rows,
+                                                key = { index, _ -> index },
+                                                contentType = { _, _ -> "excel_list_card" }
+                                            ) { rowIndex, rowCells ->
                                                 val rowFonts = sheet.rowFonts.getOrNull(rowIndex)
+                                                val isRowSearchMatch = isSearchActive && searchQuery.trim().length >= 2 &&
+                                                    rowCells.any { it.contains(searchQuery.trim(), ignoreCase = true) }
+                                                val isActiveRowHit = isSearchActive && searchHits.getOrNull(currentMatchPos)?.rowIndex == rowIndex
                                                 Surface(
                                                     modifier = Modifier.fillMaxWidth(),
                                                     shape = RoundedCornerShape(8.dp),
-                                                    color = WhiteMixCard,
-                                                    border = BorderStroke(1.dp, WhiteMixBorder),
-                                                    shadowElevation = 0.5.dp
+                                                    color = when {
+                                                        isActiveRowHit -> Color(0xFFFEF08A)
+                                                        isRowSearchMatch -> Color(0xFFFEF9C3)
+                                                        else -> WhiteMixCard
+                                                    },
+                                                    border = BorderStroke(1.dp, WhiteMixBorder)
                                                 ) {
                                                     Column(modifier = Modifier.padding((12.dp * committedScale).coerceIn(4.dp, 18.dp))) {
                                                         Text(
@@ -1039,7 +1374,7 @@ fun ExcelViewerScreen(
                                                         Spacer(modifier = Modifier.height(4.dp))
                                                         rowCells.forEachIndexed { colIndex, cellVal ->
                                                             val headerName = sheet.headers.getOrNull(colIndex)
-                                                                ?: "Column ${('A' + colIndex)}"
+                                                                ?: "Column ${excelColLabel(colIndex)}"
                                                             val headerFont = selectedFontOverride
                                                                 ?: sheet.headerFonts.getOrNull(colIndex)
                                                                 ?: detectedPrimaryFont
@@ -1075,7 +1410,29 @@ fun ExcelViewerScreen(
                                         }
                                     }
                                 } else {
-                                    // Horizontal & Vertical Table Grid with full A4 zoom-out & double-tap
+                                    // Horizontal & Vertical Table Grid with single-pass Canvas gridlines & zero per-cell gesture nodes
+                                    val activeHit = if (isSearchActive) searchHits.getOrNull(currentMatchPos) else null
+                                    val trimmedQuery = if (isSearchActive) searchQuery.trim() else ""
+                                    val activeSelection = longPressSelection
+                                    val gridModifier = Modifier.drawBehind {
+                                        val strokePx = 0.7.dp.toPx()
+                                        for (c in 1..colCount) {
+                                            val x = c * cellWidthPx
+                                            drawLine(
+                                                color = WhiteMixBorder,
+                                                start = Offset(x, 0f),
+                                                end = Offset(x, size.height),
+                                                strokeWidth = strokePx
+                                            )
+                                        }
+                                        drawLine(
+                                            color = WhiteMixBorder,
+                                            start = Offset(0f, size.height),
+                                            end = Offset(size.width, size.height),
+                                            strokeWidth = strokePx
+                                        )
+                                    }
+
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -1103,21 +1460,31 @@ fun ExcelViewerScreen(
                                                     )
                                             ) {
                                                 // Header Row
-                                                item {
+                                                item(key = -1, contentType = "excel_header") {
                                                     Row(
                                                         modifier = Modifier
                                                             .background(Color(0xFFF3F4F6))
-                                                            .border(0.5.dp, WhiteMixBorder)
+                                                            .then(gridModifier)
                                                     ) {
                                                         for (colIdx in 0 until colCount) {
                                                             val header = sheet.headers.getOrNull(colIdx) ?: ""
                                                             val headerFont = selectedFontOverride
                                                                 ?: sheet.headerFonts.getOrNull(colIdx)
                                                                 ?: detectedPrimaryFont
+                                                            val isSelectedCell = activeSelection?.rowIndex == -1 && activeSelection.colIndex == colIdx
+                                                            val isActiveHitCell = activeHit?.rowIndex == -1 && activeHit.colIndex == colIdx
+                                                            val isMatchCell = trimmedQuery.length >= 2 &&
+                                                                header.contains(trimmedQuery, ignoreCase = true)
+                                                            val cellBg = when {
+                                                                isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
+                                                                isActiveHitCell -> Color(0xFFFEF08A)
+                                                                isMatchCell -> Color(0xFFFEF9C3)
+                                                                else -> Color.Transparent
+                                                            }
                                                             Box(
                                                                 modifier = Modifier
                                                                     .width(cellWidth)
-                                                                    .border(0.5.dp, WhiteMixBorder)
+                                                                    .let { if (cellBg != Color.Transparent) it.background(cellBg) else it }
                                                                     .padding(
                                                                         horizontal = cellPaddingH,
                                                                         vertical = cellPaddingV + (1.dp * committedScale).coerceAtLeast(0.5.dp)
@@ -1139,24 +1506,38 @@ fun ExcelViewerScreen(
                                                 }
 
                                                 // Data Rows
-                                                itemsIndexed(sheet.rows) { rowIndex, row ->
+                                                itemsIndexed(
+                                                    items = sheet.rows,
+                                                    key = { index, _ -> index },
+                                                    contentType = { _, _ -> "excel_grid_row" }
+                                                ) { rowIndex, row ->
                                                     val rowFonts = sheet.rowFonts.getOrNull(rowIndex)
                                                     Row(
                                                         modifier = Modifier
                                                             .background(
                                                                 if (rowIndex % 2 == 0) WhiteMixSurface else Color(0xFFFAFAFA)
                                                             )
-                                                            .border(0.5.dp, WhiteMixBorder)
+                                                            .then(gridModifier)
                                                     ) {
                                                         for (colIdx in 0 until colCount) {
                                                             val cell = row.getOrNull(colIdx) ?: ""
                                                             val cellFont = selectedFontOverride
                                                                 ?: rowFonts?.getOrNull(colIdx)
                                                                 ?: detectedPrimaryFont
+                                                            val isSelectedCell = activeSelection?.rowIndex == rowIndex && activeSelection.colIndex == colIdx
+                                                            val isActiveHitCell = activeHit?.rowIndex == rowIndex && activeHit.colIndex == colIdx
+                                                            val isMatchCell = trimmedQuery.length >= 2 &&
+                                                                cell.contains(trimmedQuery, ignoreCase = true)
+                                                            val cellBg = when {
+                                                                isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
+                                                                isActiveHitCell -> Color(0xFFFEF08A)
+                                                                isMatchCell -> Color(0xFFFEF9C3)
+                                                                else -> Color.Transparent
+                                                            }
                                                             Box(
                                                                 modifier = Modifier
                                                                     .width(cellWidth)
-                                                                    .border(0.5.dp, WhiteMixBorder)
+                                                                    .let { if (cellBg != Color.Transparent) it.background(cellBg) else it }
                                                                     .padding(
                                                                         horizontal = cellPaddingH,
                                                                         vertical = cellPaddingV
@@ -1325,6 +1706,193 @@ fun ExcelViewerScreen(
             }
         )
     }
+
+    val sel = longPressSelection
+    if (sel != null) {
+        val colLabel = if (sel.colIndex >= 0) excelColLabel(sel.colIndex) else null
+        val headerName = if (sel.colIndex >= 0) sel.sheet.headers.getOrNull(sel.colIndex) else null
+        val titleText = when {
+            sel.rowIndex < 0 && colLabel != null -> "Header Column $colLabel"
+            colLabel != null -> "Cell $colLabel${sel.rowIndex + 2}"
+            else -> "Row #${sel.rowIndex + 1}"
+        }
+        val subtitleText = buildString {
+            append(sel.sheetName)
+            if (!headerName.isNullOrBlank() && sel.rowIndex >= 0) {
+                append(" • $headerName")
+            }
+        }
+
+        val rowValuesText = if (sel.rowIndex < 0) {
+            sel.sheet.headers.joinToString("\t")
+        } else {
+            sel.sheet.rows.getOrNull(sel.rowIndex)?.joinToString("\t").orEmpty()
+        }
+
+        val columnValuesText = if (sel.colIndex >= 0) {
+            buildList {
+                sel.sheet.headers.getOrNull(sel.colIndex)?.let { add(it) }
+                sel.sheet.rows.forEach { r -> add(r.getOrNull(sel.colIndex).orEmpty()) }
+            }.joinToString("\n")
+        } else ""
+
+        val fullSheetText = buildString {
+            if (sel.sheet.headers.isNotEmpty()) {
+                append(sel.sheet.headers.joinToString("\t"))
+                append("\n")
+            }
+            sel.sheet.rows.forEachIndexed { idx, r ->
+                append(r.joinToString("\t"))
+                if (idx < sel.sheet.rows.lastIndex) append("\n")
+            }
+        }
+
+        val primaryCopyActions = buildList {
+            if (sel.colIndex >= 0) {
+                add(
+                    LongPressActionItem(
+                        id = "copy_cell",
+                        label = "Copy Cell",
+                        subtitle = "Copy value only",
+                        icon = Icons.Default.ContentCopy,
+                        tint = BrandPrimary,
+                        enabled = sel.previewText.isNotBlank(),
+                        testTag = "excel_long_press_copy_cell"
+                    ) {
+                        copyToClipboard(context, titleText, sel.previewText)
+                        longPressSelection = null
+                    }
+                )
+            }
+            add(
+                LongPressActionItem(
+                    id = "copy_row",
+                    label = "Copy Row",
+                    subtitle = "Tab-separated row",
+                    icon = Icons.Default.TableRows,
+                    tint = Color(0xFF0284C7),
+                    enabled = rowValuesText.isNotBlank(),
+                    testTag = "excel_long_press_copy_row"
+                ) {
+                    copyToClipboard(context, "Excel Row", rowValuesText)
+                    longPressSelection = null
+                }
+            )
+            if (sel.colIndex >= 0) {
+                add(
+                    LongPressActionItem(
+                        id = "copy_column",
+                        label = "Copy Column",
+                        subtitle = "Col ${colLabel ?: ""} (${sel.sheet.rows.size + 1} cells)",
+                        icon = Icons.Default.ViewColumn,
+                        tint = Color(0xFF0D9488),
+                        enabled = columnValuesText.isNotBlank(),
+                        testTag = "excel_long_press_copy_col"
+                    ) {
+                        copyToClipboard(context, "Excel Column", columnValuesText)
+                        longPressSelection = null
+                    }
+                )
+            }
+            add(
+                LongPressActionItem(
+                    id = "copy_sheet",
+                    label = "Copy Sheet",
+                    subtitle = "All ${sel.sheet.rows.size} rows",
+                    icon = Icons.Default.SelectAll,
+                    tint = Color(0xFF4F46E5),
+                    enabled = fullSheetText.isNotBlank(),
+                    testTag = "excel_long_press_copy_sheet"
+                ) {
+                    copyToClipboard(context, sel.sheetName, fullSheetText)
+                    longPressSelection = null
+                }
+            )
+        }
+
+        DocumentLongPressSheet(
+            title = titleText,
+            subtitle = subtitleText,
+            previewText = sel.previewText,
+            previewFontFamily = sel.font.fontFamily,
+            emptyPreviewMessage = "This cell is empty.",
+            primaryActions = primaryCopyActions,
+            otherActions = listOf(
+                LongPressActionItem(
+                    id = "excel_search",
+                    label = "Search Sheet",
+                    subtitle = "Find cell / text",
+                    icon = Icons.Default.Search,
+                    tint = BrandPrimary,
+                    testTag = "excel_long_press_search"
+                ) {
+                    isSearchActive = true
+                    longPressSelection = null
+                },
+                LongPressActionItem(
+                    id = "excel_share_text",
+                    label = "Share Selection",
+                    subtitle = "Send text / row",
+                    icon = Icons.Default.Share,
+                    tint = Color(0xFFEA580C),
+                    enabled = sel.previewText.isNotBlank() || rowValuesText.isNotBlank(),
+                    testTag = "excel_long_press_share"
+                ) {
+                    val toShare = sel.previewText.ifBlank { rowValuesText }
+                    sharePlainText(context, "${entity.title} • $titleText", toShare)
+                    longPressSelection = null
+                },
+                LongPressActionItem(
+                    id = "excel_print_sheet",
+                    label = "Print Sheet",
+                    subtitle = sel.sheetName,
+                    icon = Icons.Default.Print,
+                    tint = BrandPrimary,
+                    testTag = "excel_long_press_print"
+                ) {
+                    val doc = excelDoc
+                    val targetSheet = sel.sheetName
+                    longPressSelection = null
+                    if (doc != null) {
+                        OfficePrintHelper.printExcelDocument(
+                            context = context,
+                            document = doc,
+                            sheetName = targetSheet,
+                            fontOverride = selectedFontOverride,
+                            jobTitle = entity.title
+                        )
+                    }
+                },
+                LongPressActionItem(
+                    id = "excel_open_external",
+                    label = "Open in Excel/Sheets",
+                    subtitle = "External app",
+                    icon = Icons.Default.OpenInNew,
+                    tint = Color(0xFF475569),
+                    testTag = "excel_long_press_open_external"
+                ) {
+                    longPressSelection = null
+                    openExcelInExternalApp(context, entity)
+                }
+            ),
+            onPasteAndSearch = { query ->
+                isSearchActive = true
+                searchQuery = query
+                currentMatchPos = 0
+            },
+            onDismiss = { longPressSelection = null }
+        )
+    }
+}
+
+private fun excelColLabel(index: Int): String {
+    var n = index
+    val sb = StringBuilder()
+    while (n >= 0) {
+        sb.append(('A' + (n % 26)))
+        n = (n / 26) - 1
+    }
+    return sb.reverse().toString()
 }
 
 private fun openExcelInExternalApp(context: Context, entity: PdfEntity) {

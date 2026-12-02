@@ -22,8 +22,10 @@ data class PdfPageRenderState(
  */
 @Immutable
 data class PdfRenderConfig(
-    val scaleFactor: Float = 2.2f, // Crisp Ultra-HD rendering on modern density displays and high zoom
-    val prefetchWindow: Int = 4,   // ±4 pages ahead/behind active viewport for 0-delay instant display
-    val maxMemoryHeapRatio: Float = 0.25f, // Use up to 25% of app heap for bitmap cache
-    val lowResScaleFactor: Float = 0.4f    // Fast blur-up thumbnail for rapid flings
+    val scaleFactor: Float = 1.85f,        // Crisp HD rendering with fast native rasterization
+    val maxDimensionPx: Int = 2048,        // Caps huge scanned PDF pages to prevent GC pauses/OOM
+    val prefetchWindow: Int = 4,           // ±4 pages ahead/behind active viewport
+    val maxMemoryHeapRatio: Float = 0.28f, // Up to 28% of app heap for multi-page LRU cache
+    val lowResScaleFactor: Float = 0.45f,  // Fast preview for zero-stutter rapid flings
+    val lowResMaxDimensionPx: Int = 560    // Caps preview size for instant ~15ms render
 )
