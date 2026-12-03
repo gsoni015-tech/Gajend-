@@ -120,8 +120,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
-import com.example.ads.StartIoAdManager
-import com.example.ads.StartIoBannerAdView
+import com.example.ads.AdMobBannerView
+import com.example.ads.AdMobManager
 import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
 import com.example.reader.ExcelDocument
@@ -176,7 +176,7 @@ fun ExcelViewerScreen(
     val activity = context as? Activity
     val handleBack: () -> Unit = {
         if (activity != null) {
-            StartIoAdManager.showBackPressInterstitial(activity) { onBack() }
+            AdMobManager.showBackPressInterstitial(activity) { onBack() }
         } else {
             onBack()
         }
@@ -184,7 +184,7 @@ fun ExcelViewerScreen(
 
     // Preload interstitial so it is ready when closing the spreadsheet
     LaunchedEffect(entity.path) {
-        StartIoAdManager.loadInterstitial(context.applicationContext)
+        AdMobManager.loadInterstitial(context.applicationContext)
     }
 
     var excelDoc by remember { mutableStateOf<ExcelDocument?>(null) }
@@ -944,7 +944,7 @@ fun ExcelViewerScreen(
                         .navigationBarsPadding(),
                     contentAlignment = Alignment.Center
                 ) {
-                    StartIoBannerAdView(
+                    AdMobBannerView(
                         modifier = Modifier
                             .fillMaxWidth()
                             .widthIn(max = 728.dp)
