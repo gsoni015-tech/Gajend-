@@ -1,6 +1,5 @@
 <resources>
     <string name="app_name">Narayani PDF Reader</string>
-    <string name="startio_app_id" translatable="false">210114038</string>
     <string name="nav_tab_documents">Documents</string>
     <string name="nav_tab_recent">Recent Files</string>
     <string name="nav_tab_tools">Tools</string>

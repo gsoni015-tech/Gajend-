@@ -29,17 +29,9 @@
 }
 -keep,includedescriptorclasses class com.example.**$$serializer { *; }
 
-# Start.io (StartApp In-App SDK 5.+)
--keep class com.startapp.** { *; }
--keep class com.truenet.** { *; }
--dontwarn com.startapp.**
--dontwarn com.truenet.**
--dontwarn android.webkit.JavascriptInterface
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
-}
--keep class * extends android.webkit.WebViewClient { *; }
--keep class * extends android.webkit.WebChromeClient { *; }
+# Google Mobile Ads (AdMob) - keep manager and banner state alongside bundled consumer rules
+-keep class com.example.ads.AdMobManager { *; }
+-keep class com.example.ads.BannerAdState { *; }
 
 # @Keep annotations (Firestore @IgnoreExtraProperties, CloudDocument, AppReleaseConfig, etc.)
 -keep @androidx.annotation.Keep class * { *; }

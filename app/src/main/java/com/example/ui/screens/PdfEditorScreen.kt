@@ -126,7 +126,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 import android.app.Activity
-import com.example.ads.StartIoAdManager
+import com.example.ads.AdMobManager
 
 enum class EditorToolMode {
     VIEW, DRAW, HIGHLIGHT, TEXT, SIGNATURE, STAMP, WATERMARK
@@ -150,7 +150,7 @@ fun PdfEditorScreen(
     val activity = context as? Activity
     val handleBack: () -> Unit = {
         if (activity != null) {
-            StartIoAdManager.showBackPressInterstitial(activity) { onBack() }
+            AdMobManager.showBackPressInterstitial(activity) { onBack() }
         } else {
             onBack()
         }
@@ -159,7 +159,7 @@ fun PdfEditorScreen(
     BackHandler { handleBack() }
 
     LaunchedEffect(file.absolutePath) {
-        StartIoAdManager.loadInterstitial(context.applicationContext)
+        AdMobManager.loadInterstitial(context.applicationContext)
     }
 
     var activeTool by remember { mutableStateOf(EditorToolMode.VIEW) }
@@ -428,7 +428,7 @@ fun PdfEditorScreen(
                                         Toast.makeText(context, "Saved successfully: ${outFile.name}", Toast.LENGTH_LONG).show()
                                         viewModel.refreshDocuments(force = true)
                                         if (activity != null) {
-                                            StartIoAdManager.showTaskCompletionInterstitial(activity) { onBack() }
+                                            AdMobManager.showTaskCompletionInterstitial(activity) { onBack() }
                                         } else {
                                             onBack()
                                         }

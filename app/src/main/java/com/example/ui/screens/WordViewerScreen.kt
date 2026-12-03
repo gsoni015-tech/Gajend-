@@ -113,8 +113,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import com.example.ads.StartIoAdManager
-import com.example.ads.StartIoBannerAdView
+import com.example.ads.AdMobBannerView
+import com.example.ads.AdMobManager
 import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
 import com.example.reader.OfficeDocumentHelper
@@ -152,7 +152,7 @@ fun WordViewerScreen(
     val activity = context as? Activity
     val handleBack: () -> Unit = {
         if (activity != null) {
-            StartIoAdManager.showBackPressInterstitial(activity) { onBack() }
+            AdMobManager.showBackPressInterstitial(activity) { onBack() }
         } else {
             onBack()
         }
@@ -160,7 +160,7 @@ fun WordViewerScreen(
 
     // Preload interstitial so it is ready when closing the document
     LaunchedEffect(entity.path) {
-        StartIoAdManager.loadInterstitial(context.applicationContext)
+        AdMobManager.loadInterstitial(context.applicationContext)
     }
     var doc by remember { mutableStateOf<WordDocument?>(null) }
     var isLoading by remember { mutableStateOf(true) }
@@ -800,7 +800,7 @@ fun WordViewerScreen(
                         .navigationBarsPadding(),
                     contentAlignment = Alignment.Center
                 ) {
-                    StartIoBannerAdView(
+                    AdMobBannerView(
                         modifier = Modifier
                             .fillMaxWidth()
                             .widthIn(max = 728.dp)

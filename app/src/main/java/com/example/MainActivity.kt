@@ -71,8 +71,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ads.StartIoAdManager
-import com.example.ads.StartIoBannerAdView
+import com.example.ads.AdMobBannerView
+import com.example.ads.AdMobManager
 import com.example.data.cache.PdfFastCacheManager
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
@@ -135,9 +135,9 @@ class MainActivity : ComponentActivity() {
 
         isFirebaseReady(this)
         try {
-            StartIoAdManager.initialize(this)
+            AdMobManager.initialize(this)
         } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "StartIoAdManager initialization failed", t)
+            Log.w(MAIN_ACTIVITY_TAG, "AdMobManager initialization failed", t)
         }
         try {
             AppUpdateManager.bindActivity(this)
@@ -158,9 +158,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         try {
-            StartIoAdManager.onAppResumed(this)
+            AdMobManager.onAppResumed(this)
         } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "StartIoAdManager onAppResumed failed", t)
+            Log.w(MAIN_ACTIVITY_TAG, "AdMobManager onAppResumed failed", t)
         }
         try {
             AppUpdateManager.bindActivity(this)
@@ -239,12 +239,12 @@ fun MainAppContent(viewModel: PdfViewModel) {
 
     fun openWithInterstitialCheck(entity: PdfEntity) {
         try {
-            StartIoAdManager.showOpenDocumentInterstitial(activity) {
+            AdMobManager.showOpenDocumentInterstitial(activity) {
                 viewModel.openPdf(entity)
                 currentScreen = AppScreen.Viewer(entity)
             }
         } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "StartIoAdManager interstitial failed, opening document directly", t)
+            Log.w(MAIN_ACTIVITY_TAG, "AdMobManager interstitial failed, opening document directly", t)
             viewModel.openPdf(entity)
             currentScreen = AppScreen.Viewer(entity)
         }
@@ -326,7 +326,9 @@ fun MainAppContent(viewModel: PdfViewModel) {
                             .navigationBarsPadding(),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        StartIoBannerAdView(modifier = Modifier.fillMaxWidth().widthIn(max = 728.dp))
+                        AdMobBannerView(modifier = Modifier.fillMaxWidth().widthIn(max = 728.dp))
+
+                        Spacer(modifier = Modifier.height(6.dp))
 
                         MainBottomNavigationBar(
                             selectedNavTab = selectedNavTab,

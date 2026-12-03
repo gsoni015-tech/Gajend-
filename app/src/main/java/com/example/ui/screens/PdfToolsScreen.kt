@@ -85,7 +85,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.ads.StartIoAdManager
+import com.example.ads.AdMobManager
 import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.AppUpdateToolsCard
 import com.example.ui.theme.BrandCrimson
@@ -123,12 +123,11 @@ fun PdfToolsScreen(
     val scope = rememberCoroutineScope()
     val isProcessing by viewModel.isProcessing.collectAsState()
     val progressMessage by viewModel.progressMessage.collectAsState()
-    val isRewardedAdLoading by StartIoAdManager.isRewardedLoadingFlow.collectAsState()
+    val isRewardedAdLoading by AdMobManager.isRewardedLoadingFlow.collectAsState()
     val updateState by AppUpdateManager.state.collectAsState()
 
     LaunchedEffect(Unit) {
-        StartIoAdManager.loadRewarded(context.applicationContext)
-        StartIoAdManager.loadInterstitial(context.applicationContext)
+        AdMobManager.preloadAds(context.applicationContext)
     }
 
     var isProUnlocked by remember { mutableStateOf(false) }
@@ -366,18 +365,22 @@ fun PdfToolsScreen(
                                 if (!isProUnlocked) {
                                     OutlinedButton(
                                         onClick = {
-                                            StartIoAdManager.showRewardedAd(
+                                            var earned = false
+                                            AdMobManager.showRewardedToolUnlock(
                                                 activity = activity,
-                                                onRewarded = {
+                                                onRewardEarned = {
+                                                    earned = true
                                                     isProUnlocked = true
                                                     Toast.makeText(context, "Ultra HD & Pro Features Unlocked!", Toast.LENGTH_LONG).show()
                                                 },
-                                                onUnavailable = {
-                                                    Toast.makeText(
-                                                        context,
-                                                        "Rewarded ad unavailable right now. Please try again shortly.",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
+                                                onClosed = {
+                                                    if (!earned) {
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Ad unavailable right now. Please try again shortly.",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
                                                 }
                                             )
                                         },
@@ -570,7 +573,7 @@ fun PdfToolsScreen(
                             jpgConversionResult = result
                             // Interstitial on task completion
                             if (activity != null) {
-                                StartIoAdManager.showTaskCompletionInterstitial(activity) {}
+                                AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
                         }
                     },
@@ -654,7 +657,7 @@ fun PdfToolsScreen(
                         showImageToPdfDialog = false
                         viewModel.executeImagesToPdf(context, selectedImageUris, pdfTitle) {
                             if (activity != null) {
-                                StartIoAdManager.showTaskCompletionInterstitial(activity) {}
+                                AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
                         }
                     },
@@ -713,25 +716,31 @@ fun PdfToolsScreen(
                     onClick = {
                         val file = selectedPdfForCompress!!
                         if (requiresReward) {
-                            StartIoAdManager.showRewardedAd(
+                            var earned = false
+                            AdMobManager.showRewardedToolUnlock(
                                 activity = activity,
-                                onRewarded = {
+                                onRewardEarned = {
+                                    earned = true
                                     isProUnlocked = true
                                     showCompressDialog = false
                                     viewModel.executeCompressPdf(file, selectedLevel) {}
                                 },
-                                onUnavailable = {
-                                    Toast.makeText(
-                                        context,
-                                        "Rewarded ad unavailable right now. Please try again shortly.",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+                                onClosed = {
+                                    if (!earned) {
+                                        showCompressDialog = false
+                                        Toast.makeText(
+                                            context,
+                                            "Ad unavailable — running High Compression...",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        viewModel.executeCompressPdf(file, selectedLevel) {}
+                                    }
                                 }
                             )
                         } else {
                             showCompressDialog = false
                             viewModel.executeCompressPdf(file, selectedLevel) {
-                                StartIoAdManager.showTaskCompletionInterstitial(activity) {}
+                                AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
                         }
                     },
@@ -847,7 +856,7 @@ fun PdfToolsScreen(
                         showSplitDialog = false
                         viewModel.executeSplitPdf(context, file, from, to, splitTitle) { success ->
                             if (success && activity != null) {
-                                StartIoAdManager.showTaskCompletionInterstitial(activity) {}
+                                AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
                         }
                     },
@@ -962,7 +971,7 @@ fun PdfToolsScreen(
                                     viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, "")
                                     showLockDialog = false
                                     if (activity != null) {
-                                        StartIoAdManager.showTaskCompletionInterstitial(activity) {}
+                                        AdMobManager.showTaskCompletionInterstitial(activity) {}
                                     }
                                 } else {
                                     lockPinError = "Incorrect current PIN. Cannot unlock."
@@ -983,7 +992,7 @@ fun PdfToolsScreen(
                                     viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput)
                                     showLockDialog = false
                                     if (activity != null) {
-                                        StartIoAdManager.showTaskCompletionInterstitial(activity) {}
+                                        AdMobManager.showTaskCompletionInterstitial(activity) {}
                                     }
                                 }
                             } else {
@@ -993,7 +1002,7 @@ fun PdfToolsScreen(
                                     viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput)
                                     showLockDialog = false
                                     if (activity != null) {
-                                        StartIoAdManager.showTaskCompletionInterstitial(activity) {}
+                                        AdMobManager.showTaskCompletionInterstitial(activity) {}
                                     }
                                 }
                             }
@@ -1172,7 +1181,7 @@ fun PdfToolsScreen(
     // On-Demand Rewarded Ad Loading Dialog
     if (isRewardedAdLoading) {
         AlertDialog(
-            onDismissRequest = { StartIoAdManager.cancelPendingRewardedAd() },
+            onDismissRequest = { AdMobManager.cancelPendingRewardedAd() },
             title = {
                 Text(
                     text = "Loading Reward Ad...",
@@ -1203,7 +1212,7 @@ fun PdfToolsScreen(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { StartIoAdManager.cancelPendingRewardedAd() }) {
+                TextButton(onClick = { AdMobManager.cancelPendingRewardedAd() }) {
                     Text("Cancel", color = TextSecondary)
                 }
             }

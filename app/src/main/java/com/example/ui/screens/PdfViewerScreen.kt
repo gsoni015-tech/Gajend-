@@ -103,8 +103,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
-import com.example.ads.StartIoAdManager
-import com.example.ads.StartIoBannerAdView
+import com.example.ads.AdMobBannerView
+import com.example.ads.AdMobManager
 import com.example.data.cache.PdfFastCacheManager
 import com.example.data.local.PdfEntity
 import com.example.pdf.PdfPrintHelper
@@ -146,12 +146,12 @@ fun PdfViewerScreen(
 
     // Preload interstitial so it is ready when closing the document
     LaunchedEffect(entity.path) {
-        StartIoAdManager.loadInterstitial(context.applicationContext)
+        AdMobManager.loadInterstitial(context.applicationContext)
     }
 
     // Interstitial Ad trigger on device Back press with strict 60s cooldown protection
     val handleBackPress: () -> Unit = {
-        StartIoAdManager.showBackPressInterstitial(activity) { onBack() }
+        AdMobManager.showBackPressInterstitial(activity) { onBack() }
     }
 
     var showThumbnailBottomSheet by remember { mutableStateOf(false) }
@@ -672,7 +672,7 @@ fun PdfViewerScreen(
                     .navigationBarsPadding(),
                 contentAlignment = Alignment.Center
             ) {
-                StartIoBannerAdView(
+                AdMobBannerView(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 728.dp)
@@ -909,7 +909,7 @@ fun PdfViewerScreen(
                     onClick = {
                         showCompressDialog = false
                         viewModel.executeCompressPdf(file, selectedLevel) {
-                            StartIoAdManager.showTaskCompletionInterstitial(activity) {}
+                            AdMobManager.showTaskCompletionInterstitial(activity) {}
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)

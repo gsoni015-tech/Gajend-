@@ -1,13 +1,13 @@
 package com.example
 
-import com.example.ads.StartIoAdManager
+import com.example.ads.AdMobManager
 import com.example.ui.theme.AppFonts
 import com.example.util.KrutiDevConverter
 import org.junit.Assert.*
 import org.junit.Test
 
 /**
- * Local unit tests for document font resolution, Kruti Dev detection, and StartIoAdManager safeguards.
+ * Local unit tests for document font resolution, Kruti Dev detection, and AdMobManager safeguards.
  */
 class ExampleUnitTest {
   @Test
@@ -16,36 +16,37 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun startIoAdManager_usesExactAppIdTestModeAnd60SecondCooldown() {
-    assertEquals("210114038", StartIoAdManager.START_IO_APP_ID)
-    assertEquals(60_000L, StartIoAdManager.INTERSTITIAL_COOLDOWN_MS)
-    assertTrue(StartIoAdManager.shouldEnableTestAds(isDebug = true))
-    assertFalse(StartIoAdManager.shouldEnableTestAds(isDebug = false))
+  fun adMobManager_usesExactAdUnitIdsAnd60SecondCooldown() {
+    assertEquals("ca-app-pub-9152382053485083~6422928689", AdMobManager.ADMOB_APP_ID)
+    assertEquals("ca-app-pub-9152382053485083/1469984904", AdMobManager.INTERSTITIAL_AD_UNIT_ID)
+    assertEquals("ca-app-pub-9152382053485083/8342515019", AdMobManager.REWARDED_INTERSTITIAL_AD_UNIT_ID)
+    assertEquals("ca-app-pub-9152382053485083/7221005039", AdMobManager.BANNER_AD_UNIT_ID)
+    assertEquals(60_000L, AdMobManager.INTERSTITIAL_COOLDOWN_MS)
 
-    StartIoAdManager.resetForTesting()
-    assertTrue(StartIoAdManager.canShowInterstitial(100_000L))
-    assertEquals(0L, StartIoAdManager.remainingInterstitialCooldownMs(100_000L))
+    AdMobManager.resetForTesting()
+    assertTrue(AdMobManager.canShowInterstitial(100_000L))
+    assertEquals(0L, AdMobManager.remainingInterstitialCooldownMs(100_000L))
 
-    StartIoAdManager.setLastInterstitialShownTimestampForTesting(100_000L)
-    assertFalse(StartIoAdManager.canShowInterstitial(110_000L))
-    assertEquals(50_000L, StartIoAdManager.remainingInterstitialCooldownMs(110_000L))
-    assertFalse(StartIoAdManager.canShowInterstitial(159_999L))
-    assertEquals(1L, StartIoAdManager.remainingInterstitialCooldownMs(159_999L))
-    assertTrue(StartIoAdManager.canShowInterstitial(160_000L))
-    assertEquals(0L, StartIoAdManager.remainingInterstitialCooldownMs(160_000L))
-    StartIoAdManager.resetForTesting()
+    AdMobManager.setLastInterstitialShownTimestampForTesting(100_000L)
+    assertFalse(AdMobManager.canShowInterstitial(110_000L))
+    assertEquals(50_000L, AdMobManager.remainingInterstitialCooldownMs(110_000L))
+    assertFalse(AdMobManager.canShowInterstitial(159_999L))
+    assertEquals(1L, AdMobManager.remainingInterstitialCooldownMs(159_999L))
+    assertTrue(AdMobManager.canShowInterstitial(160_000L))
+    assertEquals(0L, AdMobManager.remainingInterstitialCooldownMs(160_000L))
+    AdMobManager.resetForTesting()
   }
 
   @Test
-  fun startIoAdManager_retryBackoffAndDefaultReadyState() {
-    StartIoAdManager.resetForTesting()
-    assertEquals(3, StartIoAdManager.MAX_LOAD_RETRIES)
-    assertEquals(5_000L, StartIoAdManager.retryDelayForAttempt(0))
-    assertEquals(15_000L, StartIoAdManager.retryDelayForAttempt(1))
-    assertEquals(30_000L, StartIoAdManager.retryDelayForAttempt(2))
-    assertEquals(30_000L, StartIoAdManager.retryDelayForAttempt(99))
-    assertFalse(StartIoAdManager.isRewardedAdReady())
-    assertFalse(StartIoAdManager.isInterstitialReadyFlow.value)
+  fun adMobManager_retryBackoffAndDefaultReadyState() {
+    AdMobManager.resetForTesting()
+    assertEquals(3, AdMobManager.MAX_LOAD_RETRIES)
+    assertEquals(5_000L, AdMobManager.retryDelayForAttempt(0))
+    assertEquals(15_000L, AdMobManager.retryDelayForAttempt(1))
+    assertEquals(30_000L, AdMobManager.retryDelayForAttempt(2))
+    assertEquals(30_000L, AdMobManager.retryDelayForAttempt(99))
+    assertFalse(AdMobManager.isRewardedAdReady())
+    assertFalse(AdMobManager.isInterstitialReadyFlow.value)
   }
 
   @Test
