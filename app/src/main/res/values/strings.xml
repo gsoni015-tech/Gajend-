@@ -22,10 +22,8 @@
     <string name="notif_rationale_allow">Allow</string>
     <string name="notif_rationale_not_now">Not Now</string>
     <string name="notif_card_title">Push Notifications</string>
-    <string name="notif_status_enabled">Enabled for updates &amp; tips</string>
+    <string name="notif_status_enabled">Notifications are enabled</string>
     <string name="notif_status_disabled">Notifications are turned off</string>
     <string name="notif_enable_button">Enable</string>
     <string name="notif_settings_button">Settings</string>
-    <string name="notif_topic_updates_label">App update alerts</string>
-    <string name="notif_topic_tips_label">PDF tips &amp; new tools</string>
 </resources>

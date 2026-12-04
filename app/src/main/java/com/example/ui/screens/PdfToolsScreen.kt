@@ -523,12 +523,6 @@ fun PdfToolsScreen(
                             } else {
                                 PushNotificationManager.openNotificationSettings(activity ?: context)
                             }
-                        },
-                        onToggleUpdatesTopic = { enabled ->
-                            PushNotificationManager.setUpdatesTopicEnabled(context, enabled)
-                        },
-                        onToggleTipsTopic = { enabled ->
-                            PushNotificationManager.setTipsTopicEnabled(context, enabled)
                         }
                     )
                 }

@@ -211,11 +211,15 @@ class MainActivity : ComponentActivity() {
             ?: intent.getStringExtra("target_tab")
             ?: intent.getStringExtra("notification_target")
         val rawNotifAction = intent.getStringExtra("action")
+        val fcmMessageId = intent.getStringExtra("google.message_id")
+            ?: intent.getStringExtra("gcm.message_id")
         if (!rawNotifTarget.isNullOrBlank() || !rawNotifAction.isNullOrBlank()) {
             pendingNotificationTarget.value = PushNotificationManager.parseNotificationTarget(
                 rawTarget = rawNotifTarget,
                 rawAction = rawNotifAction
             )
+        } else if (!fcmMessageId.isNullOrBlank()) {
+            AppAnalytics.logNotificationOpened(this, "general")
         }
 
         val uri: Uri? = when (intent.action) {

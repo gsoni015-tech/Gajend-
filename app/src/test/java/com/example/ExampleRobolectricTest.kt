@@ -628,11 +628,9 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `notificationsToolsCard and notificationRationaleDialog trigger permission and topic toggles`() {
+  fun `notificationsToolsCard and notificationRationaleDialog trigger permission action`() {
     var allowClicked = false
     var enableClicked = false
-    var updatesToggledValue: Boolean? = null
-    var tipsToggledValue: Boolean? = null
 
     composeTestRule.setContent {
       com.example.ui.theme.MyApplicationTheme {
@@ -645,9 +643,7 @@ class ExampleRobolectricTest {
               updatesTopicEnabled = true,
               tipsTopicEnabled = false
             ),
-            onRequestOrOpenSettings = { enableClicked = true },
-            onToggleUpdatesTopic = { updatesToggledValue = it },
-            onToggleTipsTopic = { tipsToggledValue = it }
+            onRequestOrOpenSettings = { enableClicked = true }
           )
           com.example.ui.components.NotificationRationaleDialog(
             visible = true,
@@ -670,18 +666,6 @@ class ExampleRobolectricTest {
     ).performClick()
     composeTestRule.waitForIdle()
     assertEquals(true, enableClicked)
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("tools_notif_updates_switch")
-    ).performClick()
-    composeTestRule.waitForIdle()
-    assertEquals(false, updatesToggledValue)
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("tools_notif_tips_switch")
-    ).performClick()
-    composeTestRule.waitForIdle()
-    assertEquals(true, tipsToggledValue)
   }
 
   @Test
