@@ -1,9 +1,11 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -86,8 +88,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ads.AdMobManager
+import com.example.analytics.AppAnalytics
+import com.example.notifications.PushNotificationManager
 import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.AppUpdateToolsCard
+import com.example.ui.components.NotificationsToolsCard
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -125,9 +130,17 @@ fun PdfToolsScreen(
     val progressMessage by viewModel.progressMessage.collectAsState()
     val isRewardedAdLoading by AdMobManager.isRewardedLoadingFlow.collectAsState()
     val updateState by AppUpdateManager.state.collectAsState()
+    val notificationUiState by PushNotificationManager.uiState.collectAsState()
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        PushNotificationManager.onPermissionResult(context, granted, activity)
+    }
 
     LaunchedEffect(Unit) {
         AdMobManager.preloadAds(context.applicationContext)
+        PushNotificationManager.refreshPermissionState(context, activity)
     }
 
     var isProUnlocked by remember { mutableStateOf(false) }
@@ -371,6 +384,7 @@ fun PdfToolsScreen(
                                                 onRewardEarned = {
                                                     earned = true
                                                     isProUnlocked = true
+                                                    AppAnalytics.logProToolsUnlocked(context, "rewarded_ad")
                                                     Toast.makeText(context, "Ultra HD & Pro Features Unlocked!", Toast.LENGTH_LONG).show()
                                                 },
                                                 onClosed = {
@@ -444,6 +458,7 @@ fun PdfToolsScreen(
                     ToolGridCard(
                         tool = tool,
                         onClick = {
+                            AppAnalytics.logToolStarted(context, tool.id)
                             when (tool.id) {
                                 "pdf_to_jpg" -> pdfPickerForJpg.launch(arrayOf("application/pdf"))
                                 "edit_pdf" -> pdfPickerForEdit.launch(arrayOf("application/pdf"))
@@ -486,6 +501,34 @@ fun PdfToolsScreen(
                                 release = (updateState as? com.example.update.UpdateCheckState.Downloading)?.release
                                     ?: return@AppUpdateToolsCard
                             )
+                        },
+                        onOpenPlayStore = {
+                            AppUpdateManager.openPlayStoreForUpdate(activity ?: context)
+                        },
+                        onOpenFallbackUrl = { url ->
+                            AppUpdateManager.openDownloadInBrowser(activity ?: context, url)
+                        }
+                    )
+                }
+
+                item(span = { GridItemSpan(maxLineSpan) }, key = "notifications_card") {
+                    NotificationsToolsCard(
+                        uiState = notificationUiState,
+                        onRequestOrOpenSettings = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !notificationUiState.shouldShowSystemSettingsHint
+                            ) {
+                                PushNotificationManager.markPermissionAsked(context)
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                PushNotificationManager.openNotificationSettings(activity ?: context)
+                            }
+                        },
+                        onToggleUpdatesTopic = { enabled ->
+                            PushNotificationManager.setUpdatesTopicEnabled(context, enabled)
+                        },
+                        onToggleTipsTopic = { enabled ->
+                            PushNotificationManager.setTipsTopicEnabled(context, enabled)
                         }
                     )
                 }
@@ -571,6 +614,7 @@ fun PdfToolsScreen(
                             qualityPercent = quality
                         ) { result ->
                             jpgConversionResult = result
+                            AppAnalytics.logToolCompleted(context, "pdf_to_jpg", success = true)
                             // Interstitial on task completion
                             if (activity != null) {
                                 AdMobManager.showTaskCompletionInterstitial(activity) {}
@@ -656,6 +700,7 @@ fun PdfToolsScreen(
                     onClick = {
                         showImageToPdfDialog = false
                         viewModel.executeImagesToPdf(context, selectedImageUris, pdfTitle) {
+                            AppAnalytics.logToolCompleted(context, "image_to_pdf", success = true)
                             if (activity != null) {
                                 AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
@@ -722,8 +767,11 @@ fun PdfToolsScreen(
                                 onRewardEarned = {
                                     earned = true
                                     isProUnlocked = true
+                                    AppAnalytics.logProToolsUnlocked(context, "high_compress_reward")
                                     showCompressDialog = false
-                                    viewModel.executeCompressPdf(file, selectedLevel) {}
+                                    viewModel.executeCompressPdf(file, selectedLevel) {
+                                        AppAnalytics.logToolCompleted(context, "compress_pdf", success = true)
+                                    }
                                 },
                                 onClosed = {
                                     if (!earned) {
@@ -733,13 +781,16 @@ fun PdfToolsScreen(
                                             "Ad unavailable — running High Compression...",
                                             Toast.LENGTH_SHORT
                                         ).show()
-                                        viewModel.executeCompressPdf(file, selectedLevel) {}
+                                        viewModel.executeCompressPdf(file, selectedLevel) {
+                                            AppAnalytics.logToolCompleted(context, "compress_pdf", success = true)
+                                        }
                                     }
                                 }
                             )
                         } else {
                             showCompressDialog = false
                             viewModel.executeCompressPdf(file, selectedLevel) {
+                                AppAnalytics.logToolCompleted(context, "compress_pdf", success = true)
                                 AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
                         }
@@ -855,6 +906,7 @@ fun PdfToolsScreen(
                         }
                         showSplitDialog = false
                         viewModel.executeSplitPdf(context, file, from, to, splitTitle) { success ->
+                            AppAnalytics.logToolCompleted(context, "split_pdf", success = success)
                             if (success && activity != null) {
                                 AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
@@ -969,6 +1021,7 @@ fun PdfToolsScreen(
                             onClick = {
                                 if (lockPinInput == currentPinForDoc || currentPinForDoc.isBlank()) {
                                     viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, "")
+                                    AppAnalytics.logToolCompleted(context, "unlock_pdf", success = true)
                                     showLockDialog = false
                                     if (activity != null) {
                                         AdMobManager.showTaskCompletionInterstitial(activity) {}
@@ -990,6 +1043,7 @@ fun PdfToolsScreen(
                                     lockPinError = "PINs do not match"
                                 } else {
                                     viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput)
+                                    AppAnalytics.logToolCompleted(context, "lock_pdf", success = true)
                                     showLockDialog = false
                                     if (activity != null) {
                                         AdMobManager.showTaskCompletionInterstitial(activity) {}
@@ -1000,6 +1054,7 @@ fun PdfToolsScreen(
                                     lockPinError = "New PIN must be at least 4 digits"
                                 } else {
                                     viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput)
+                                    AppAnalytics.logToolCompleted(context, "lock_pdf", success = true)
                                     showLockDialog = false
                                     if (activity != null) {
                                         AdMobManager.showTaskCompletionInterstitial(activity) {}

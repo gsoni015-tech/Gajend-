@@ -580,6 +580,111 @@ class ExampleRobolectricTest {
   }
 
   @Test
+  fun `appUpdateToolsCard error state triggers retry and play store actions and parses rest release json`() {
+    val restJson = """
+      {
+        "name": "projects/demo/databases/db/documents/app_config/latest_release",
+        "fields": {
+          "latestVersionCode": { "integerValue": "5" },
+          "latestVersionName": { "stringValue": "1.5" },
+          "apkUrl": { "stringValue": "https://example.com/narayani-v1.5.apk" },
+          "releaseNotes": { "stringValue": "Faster PDF updates" },
+          "forceUpdate": { "booleanValue": true }
+        }
+      }
+    """.trimIndent()
+    val parsedRest = com.example.update.AppUpdateManager.parseFirestoreRestReleaseJson(restJson)
+    assertNotNull(parsedRest)
+    assertEquals(5L, parsedRest!!.latestVersionCode)
+    assertEquals("1.5", parsedRest.latestVersionName)
+    assertEquals(true, parsedRest.forceUpdate)
+
+    var retryClicked = false
+    var playStoreClicked = false
+
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        com.example.ui.components.AppUpdateToolsCard(
+          state = com.example.update.UpdateCheckState.Error("Unable to reach update server."),
+          onCheckUpdate = { retryClicked = true },
+          onUpdateNow = {},
+          onOpenPlayStore = { playStoreClicked = true }
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("tools_check_update_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(true, retryClicked)
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("tools_play_store_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(true, playStoreClicked)
+  }
+
+  @Test
+  fun `notificationsToolsCard and notificationRationaleDialog trigger permission and topic toggles`() {
+    var allowClicked = false
+    var enableClicked = false
+    var updatesToggledValue: Boolean? = null
+    var tipsToggledValue: Boolean? = null
+
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        androidx.compose.foundation.layout.Column {
+          com.example.ui.components.NotificationsToolsCard(
+            uiState = com.example.notifications.NotificationUiState(
+              notificationsEnabled = false,
+              shouldShowSystemSettingsHint = false,
+              hasAskedPermission = false,
+              updatesTopicEnabled = true,
+              tipsTopicEnabled = false
+            ),
+            onRequestOrOpenSettings = { enableClicked = true },
+            onToggleUpdatesTopic = { updatesToggledValue = it },
+            onToggleTipsTopic = { tipsToggledValue = it }
+          )
+          com.example.ui.components.NotificationRationaleDialog(
+            visible = true,
+            onAllow = { allowClicked = true },
+            onDismiss = {}
+          )
+        }
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("notification_rationale_allow_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(true, allowClicked)
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("tools_notification_enable_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(true, enableClicked)
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("tools_notif_updates_switch")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(false, updatesToggledValue)
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("tools_notif_tips_switch")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(true, tipsToggledValue)
+  }
+
+  @Test
   fun `fileListScreen category bar auto-hides when idle and re-appears on touch`() {
     val selectedTabState = androidx.compose.runtime.mutableStateOf(
       com.example.ui.viewmodel.FileListTab.ALL

@@ -417,13 +417,16 @@ fun AppUpdateToolsCard(
     onUpdateNow: (AppReleaseConfig) -> Unit,
     modifier: Modifier = Modifier,
     onInstallReady: (UpdateCheckState.ReadyToInstall) -> Unit = {},
-    onOpenDownloadingDialog: () -> Unit = {}
+    onOpenDownloadingDialog: () -> Unit = {},
+    onOpenPlayStore: () -> Unit = {},
+    onOpenFallbackUrl: (String) -> Unit = {}
 ) {
     val isChecking = state is UpdateCheckState.Checking
     val isDownloading = state is UpdateCheckState.Downloading
     val availableRelease = (state as? UpdateCheckState.UpdateAvailable)?.release
     val readyToInstall = state as? UpdateCheckState.ReadyToInstall
-    val isError = state is UpdateCheckState.Error
+    val errorState = state as? UpdateCheckState.Error
+    val isError = errorState != null
 
     val subtitleText = when (state) {
         is UpdateCheckState.UpdateAvailable -> "New update v${state.release.latestVersionName} available!"
@@ -441,7 +444,13 @@ fun AppUpdateToolsCard(
                 "Update v${state.release.latestVersionName} ready to install"
             }
         }
-        is UpdateCheckState.UpToDate -> "You are on the latest version"
+        is UpdateCheckState.UpToDate -> {
+            if (state.hasRemoteRelease) {
+                "You are on the latest version"
+            } else {
+                "No newer update published yet"
+            }
+        }
         is UpdateCheckState.Checking -> "Checking for updates..."
         is UpdateCheckState.Error -> state.message
         UpdateCheckState.Idle -> "Check for latest app updates"
@@ -556,6 +565,53 @@ fun AppUpdateToolsCard(
                         )
                     }
                 }
+                errorState != null -> {
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onCheckUpdate,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("tools_check_update_button")
+                        ) {
+                            Text(
+                                text = "Retry",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        val fallbackUrl = errorState.fallbackApkUrl
+                        if (!fallbackUrl.isNullOrBlank()) {
+                            TextButton(
+                                onClick = { onOpenFallbackUrl(fallbackUrl) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("tools_fallback_url_button")
+                            ) {
+                                Text(
+                                    text = "Open Link",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        } else {
+                            TextButton(
+                                onClick = onOpenPlayStore,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("tools_play_store_button")
+                            ) {
+                                Text(
+                                    text = "Play Store",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
                 else -> {
                     OutlinedButton(
                         onClick = onCheckUpdate,
@@ -572,7 +628,7 @@ fun AppUpdateToolsCard(
                             )
                         } else {
                             Text(
-                                text = if (isError) "Retry" else "Check Update",
+                                text = "Check Update",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )

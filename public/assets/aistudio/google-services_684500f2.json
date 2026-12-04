@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "137746816003",
+    "project_id": "gen-lang-client-0091278717",
+    "storage_bucket": "gen-lang-client-0091278717.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:137746816003:android:813d3bfc706e0a3df0c236",
+        "android_client_info": {
+          "package_name": "com.narayani.pdfreader"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "137746816003-ub14kk6kt0mhlb0a66g7lmvnkil8f4al.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDESzwxnNDwEvJVri0CuUO7gDEZiNorniY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "137746816003-ub14kk6kt0mhlb0a66g7lmvnkil8f4al.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

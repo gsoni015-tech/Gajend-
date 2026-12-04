@@ -358,4 +358,63 @@ class ExampleUnitTest {
         .contains("internet connection", ignoreCase = true)
     )
   }
+
+  @Test
+  fun appAnalytics_sanitizesParamsAndNormalizesDocumentTypes() {
+    assertEquals(
+      "pdf_to_jpg",
+      com.example.analytics.AppAnalytics.sanitizeParamValue("  PDF to JPG! ")
+    )
+    assertEquals(
+      "unknown",
+      com.example.analytics.AppAnalytics.sanitizeParamValue("   ///  ")
+    )
+    assertEquals(
+      40,
+      com.example.analytics.AppAnalytics.sanitizeParamValue("a".repeat(60)).length
+    )
+
+    assertEquals(
+      "pdf",
+      com.example.analytics.AppAnalytics.normalizeDocTypeLabel(com.example.data.local.DocumentType.PDF)
+    )
+    assertEquals(
+      "word",
+      com.example.analytics.AppAnalytics.normalizeDocTypeLabel(com.example.data.local.DocumentType.WORD)
+    )
+    assertEquals(
+      "excel",
+      com.example.analytics.AppAnalytics.normalizeDocTypeLabel(com.example.data.local.DocumentType.EXCEL)
+    )
+    assertEquals(
+      "other",
+      com.example.analytics.AppAnalytics.normalizeDocTypeLabel(com.example.data.local.DocumentType.OTHER)
+    )
+  }
+
+  @Test
+  fun pushNotificationManager_parsesNotificationTargetsAndTopics() {
+    assertEquals(
+      com.example.notifications.NotificationTarget.UPDATE_CHECK,
+      com.example.notifications.PushNotificationManager.parseNotificationTarget("update_check", null)
+    )
+    assertEquals(
+      com.example.notifications.NotificationTarget.UPDATE_CHECK,
+      com.example.notifications.PushNotificationManager.parseNotificationTarget(null, "app_update")
+    )
+    assertEquals(
+      com.example.notifications.NotificationTarget.TOOLS,
+      com.example.notifications.PushNotificationManager.parseNotificationTarget("TOOLS", null)
+    )
+    assertEquals(
+      com.example.notifications.NotificationTarget.RECENT,
+      com.example.notifications.PushNotificationManager.parseNotificationTarget("recent", null)
+    )
+    assertEquals(
+      com.example.notifications.NotificationTarget.DOCUMENTS,
+      com.example.notifications.PushNotificationManager.parseNotificationTarget(null, null)
+    )
+    assertEquals("app_updates", com.example.notifications.PushNotificationManager.TOPIC_APP_UPDATES)
+    assertEquals("feature_tips", com.example.notifications.PushNotificationManager.TOPIC_FEATURE_TIPS)
+  }
 }

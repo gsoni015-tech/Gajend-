@@ -12,6 +12,7 @@ import androidx.annotation.Keep
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.R
+import com.example.analytics.AppAnalytics
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -86,12 +87,13 @@ object AppUpdateManager {
     private const val DOC_LATEST_RELEASE = "latest_release"
     private const val UPDATES_SUBDIR = "app_updates"
     private const val UPDATE_APK_FILENAME = "narayani_update.apk"
-    private const val UPDATE_CHECK_TIMEOUT_MS = 12_000L
+    private const val UPDATE_CHECK_TIMEOUT_MS = 8_000L
 
     private val managerScope by lazy {
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
     private var checkJob: Job? = null
+    private var activeCheckIsManual = false
     private var downloadJob: Job? = null
     private var activityRef: WeakReference<Activity>? = null
 
@@ -105,8 +107,8 @@ object AppUpdateManager {
 
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -204,6 +206,29 @@ object AppUpdateManager {
         )
     }
 
+    fun parseFirestoreRestReleaseJson(jsonBody: String): AppReleaseConfig? {
+        val root = try {
+            org.json.JSONObject(jsonBody)
+        } catch (_: Exception) {
+            return null
+        }
+        val fields = root.optJSONObject("fields") ?: return null
+        val map = mutableMapOf<String, Any?>()
+        val keys = fields.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val valueObj = fields.optJSONObject(key) ?: continue
+            map[key] = when {
+                valueObj.has("integerValue") -> valueObj.optString("integerValue")
+                valueObj.has("doubleValue") -> valueObj.optDouble("doubleValue").toLong()
+                valueObj.has("stringValue") -> valueObj.optString("stringValue")
+                valueObj.has("booleanValue") -> valueObj.optBoolean("booleanValue")
+                else -> null
+            }
+        }
+        return parseReleaseMap(map)
+    }
+
     fun buildPlayStoreWebUrl(packageName: String): String {
         return "https://play.google.com/store/apps/details?id=${packageName.trim()}"
     }
@@ -234,6 +259,18 @@ object AppUpdateManager {
         }
     }
 
+    private fun isNetworkConnected(context: Context): Boolean {
+        return try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return true
+            val network = cm.activeNetwork ?: return false
+            val capabilities = cm.getNetworkCapabilities(network) ?: return false
+            capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     fun startCheckForUpdates(
         context: Context,
         isManual: Boolean,
@@ -246,17 +283,33 @@ object AppUpdateManager {
             return
         }
         if (checkJob?.isActive == true) {
-            if (isManual) _dialogVisible.value = true
-            return
+            if (isManual && !activeCheckIsManual) {
+                checkJob?.cancel()
+            } else {
+                if (isManual) {
+                    _state.value = UpdateCheckState.Checking
+                    _dialogVisible.value = true
+                }
+                return
+            }
         }
+        if (isManual) {
+            _state.value = UpdateCheckState.Checking
+            _dialogVisible.value = true
+        }
+        activeCheckIsManual = isManual
         val appContext = context.applicationContext
         checkJob = managerScope.launch {
-            checkForUpdates(
-                context = appContext,
-                isManual = isManual,
-                currentVersionCode = currentVersionCode,
-                currentVersionName = currentVersionName
-            )
+            try {
+                checkForUpdates(
+                    context = appContext,
+                    isManual = isManual,
+                    currentVersionCode = currentVersionCode,
+                    currentVersionName = currentVersionName
+                )
+            } finally {
+                activeCheckIsManual = false
+            }
         }
     }
 
@@ -269,6 +322,110 @@ object AppUpdateManager {
         val appContext = context.applicationContext
         downloadJob = managerScope.launch {
             downloadAndInstallApk(appContext, release)
+        }
+    }
+
+    private sealed class RemoteReleaseLookup {
+        data class Found(val release: AppReleaseConfig?) : RemoteReleaseLookup()
+        object MissingDocument : RemoteReleaseLookup()
+        data class Failed(val error: Throwable) : RemoteReleaseLookup()
+        object NotConfigured : RemoteReleaseLookup()
+    }
+
+    private suspend fun fetchLatestReleaseViaRest(appContext: Context): RemoteReleaseLookup {
+        return withContext(Dispatchers.IO) {
+            try {
+                val options = FirebaseApp.getApps(appContext).firstOrNull()?.options
+                    ?: com.google.firebase.FirebaseOptions.fromResource(appContext)
+                    ?: return@withContext RemoteReleaseLookup.NotConfigured
+                val projectId = options.projectId?.trim().orEmpty()
+                val apiKey = options.apiKey.trim()
+                val dbId = appContext.getString(R.string.firestore_database_id).trim()
+                if (projectId.isEmpty() || apiKey.isEmpty() || dbId.isEmpty()) {
+                    return@withContext RemoteReleaseLookup.NotConfigured
+                }
+
+                val url = "https://firestore.googleapis.com/v1/projects/$projectId/databases/$dbId/documents/$COLLECTION_APP_CONFIG/$DOC_LATEST_RELEASE?key=$apiKey"
+                val request = Request.Builder()
+                    .url(url)
+                    .get()
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    when (response.code) {
+                        in 200..299 -> {
+                            RemoteReleaseLookup.Found(parseFirestoreRestReleaseJson(body))
+                        }
+                        404 -> {
+                            // 404 for the document path means no release doc has been published yet.
+                            // Only treat as failure if the database itself doesn't exist.
+                            if (body.contains("Database", ignoreCase = true) && body.contains("does not exist", ignoreCase = true)) {
+                                RemoteReleaseLookup.Failed(IllegalStateException("Update database is not configured yet."))
+                            } else {
+                                RemoteReleaseLookup.MissingDocument
+                            }
+                        }
+                        403 -> {
+                            RemoteReleaseLookup.Failed(
+                                FirebaseFirestoreException(
+                                    "Permission denied from update REST endpoint",
+                                    FirebaseFirestoreException.Code.PERMISSION_DENIED
+                                )
+                            )
+                        }
+                        else -> {
+                            RemoteReleaseLookup.Failed(IllegalStateException("Update server returned HTTP ${response.code}"))
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                RemoteReleaseLookup.Failed(e)
+            }
+        }
+    }
+
+    private fun applyLookupSuccess(
+        appContext: Context,
+        release: AppReleaseConfig?,
+        hasRemoteDoc: Boolean,
+        isManual: Boolean,
+        currentVersionCode: Long,
+        currentVersionName: String
+    ) {
+        if (!hasRemoteDoc || release == null) {
+            _state.value = UpdateCheckState.UpToDate(
+                currentVersionCode = currentVersionCode,
+                currentVersionName = currentVersionName,
+                hasRemoteRelease = false
+            )
+            AppAnalytics.logAppUpdateCheckResult(appContext, "no_remote_release")
+            if (!isManual) {
+                _dialogVisible.value = false
+            }
+            return
+        }
+
+        if (isUpdateAvailable(currentVersionCode, release.latestVersionCode)) {
+            _state.value = UpdateCheckState.UpdateAvailable(
+                release = release,
+                currentVersionCode = currentVersionCode,
+                currentVersionName = currentVersionName
+            )
+            _dialogVisible.value = true
+            AppAnalytics.logAppUpdateCheckResult(appContext, "update_available")
+        } else {
+            _state.value = UpdateCheckState.UpToDate(
+                currentVersionCode = currentVersionCode,
+                currentVersionName = currentVersionName,
+                hasRemoteRelease = true
+            )
+            AppAnalytics.logAppUpdateCheckResult(appContext, "up_to_date")
+            if (!isManual) {
+                _dialogVisible.value = false
+            }
         }
     }
 
@@ -288,6 +445,7 @@ object AppUpdateManager {
         }
 
         val appContext = context.applicationContext
+        var sdkError: Throwable? = null
 
         try {
             if (FirebaseApp.getApps(appContext).isEmpty() && FirebaseApp.initializeApp(appContext) == null) {
@@ -304,71 +462,91 @@ object AppUpdateManager {
             }
 
             if (!snapshot.exists()) {
-                val upToDate = UpdateCheckState.UpToDate(
+                applyLookupSuccess(
+                    appContext = appContext,
+                    release = null,
+                    hasRemoteDoc = false,
+                    isManual = isManual,
                     currentVersionCode = currentVersionCode,
-                    currentVersionName = currentVersionName,
-                    hasRemoteRelease = false
+                    currentVersionName = currentVersionName
                 )
-                _state.value = upToDate
-                if (!isManual) {
-                    _dialogVisible.value = false
-                }
                 return
             }
 
             val release = parseReleaseMap(snapshot.data)
-            if (release == null) {
-                val upToDate = UpdateCheckState.UpToDate(
-                    currentVersionCode = currentVersionCode,
-                    currentVersionName = currentVersionName,
-                    hasRemoteRelease = false
-                )
-                _state.value = upToDate
-                if (!isManual) {
-                    _dialogVisible.value = false
-                }
-                return
-            }
-
-            if (isUpdateAvailable(currentVersionCode, release.latestVersionCode)) {
-                _state.value = UpdateCheckState.UpdateAvailable(
-                    release = release,
-                    currentVersionCode = currentVersionCode,
-                    currentVersionName = currentVersionName
-                )
-                _dialogVisible.value = true
-            } else {
-                _state.value = UpdateCheckState.UpToDate(
-                    currentVersionCode = currentVersionCode,
-                    currentVersionName = currentVersionName,
-                    hasRemoteRelease = true
-                )
-                if (!isManual) {
-                    _dialogVisible.value = false
-                }
-            }
+            applyLookupSuccess(
+                appContext = appContext,
+                release = release,
+                hasRemoteDoc = release != null,
+                isManual = isManual,
+                currentVersionCode = currentVersionCode,
+                currentVersionName = currentVersionName
+            )
+            return
         } catch (te: TimeoutCancellationException) {
-            Log.w(TAG, "Update check timed out", te)
-            if (isManual) {
-                _state.value = UpdateCheckState.Error(message = formatUpdateErrorMessage(te))
-                _dialogVisible.value = true
-            } else if (_state.value is UpdateCheckState.Checking) {
-                _state.value = UpdateCheckState.Idle
-            }
+            Log.w(TAG, "Firestore SDK update check timed out, trying HTTPS REST fallback", te)
+            sdkError = te
         } catch (ce: CancellationException) {
             if (_state.value is UpdateCheckState.Checking) {
                 _state.value = UpdateCheckState.Idle
             }
             throw ce
         } catch (e: Exception) {
-            Log.w(TAG, "Update check failed: ${e.message}", e)
-            if (isManual) {
-                _state.value = UpdateCheckState.Error(
-                    message = formatUpdateErrorMessage(e)
+            Log.w(TAG, "Firestore SDK update check failed (${e.message}), trying HTTPS REST fallback", e)
+            sdkError = e
+        }
+
+        // Fallback to HTTPS Firestore REST API so gRPC / Play Services issues don't trap the user on Retry
+        when (val restResult = fetchLatestReleaseViaRest(appContext)) {
+            is RemoteReleaseLookup.Found -> {
+                applyLookupSuccess(
+                    appContext = appContext,
+                    release = restResult.release,
+                    hasRemoteDoc = restResult.release != null,
+                    isManual = isManual,
+                    currentVersionCode = currentVersionCode,
+                    currentVersionName = currentVersionName
                 )
-                _dialogVisible.value = true
-            } else if (_state.value is UpdateCheckState.Checking) {
-                _state.value = UpdateCheckState.Idle
+                return
+            }
+            RemoteReleaseLookup.MissingDocument -> {
+                applyLookupSuccess(
+                    appContext = appContext,
+                    release = null,
+                    hasRemoteDoc = false,
+                    isManual = isManual,
+                    currentVersionCode = currentVersionCode,
+                    currentVersionName = currentVersionName
+                )
+                return
+            }
+            RemoteReleaseLookup.NotConfigured -> {
+                AppAnalytics.logAppUpdateCheckResult(appContext, "not_configured")
+                if (isManual) {
+                    _state.value = UpdateCheckState.Error(
+                        message = "Direct update service is not configured. Check Google Play Store."
+                    )
+                    _dialogVisible.value = true
+                } else if (_state.value is UpdateCheckState.Checking) {
+                    _state.value = UpdateCheckState.Idle
+                }
+                return
+            }
+            is RemoteReleaseLookup.Failed -> {
+                val finalError = restResult.error
+                Log.w(TAG, "Update REST fallback also failed: ${finalError.message}", finalError)
+                AppAnalytics.logAppUpdateCheckResult(appContext, "error")
+                if (isManual) {
+                    val errorMsg = if (!isNetworkConnected(appContext)) {
+                        "No internet connection. Please connect to the internet and retry, or check Play Store."
+                    } else {
+                        formatUpdateErrorMessage(sdkError ?: finalError)
+                    }
+                    _state.value = UpdateCheckState.Error(message = errorMsg)
+                    _dialogVisible.value = true
+                } else if (_state.value is UpdateCheckState.Checking) {
+                    _state.value = UpdateCheckState.Idle
+                }
             }
         }
     }
@@ -382,6 +560,7 @@ object AppUpdateManager {
         }
 
         val appContext = context.applicationContext
+        AppAnalytics.logAppUpdateDownloadStarted(appContext, release.latestVersionCode)
         _state.value = UpdateCheckState.Downloading(progressPercent = 0, release = release)
         _dialogVisible.value = true
 
@@ -661,6 +840,7 @@ object AppUpdateManager {
         checkJob?.cancel()
         downloadJob?.cancel()
         checkJob = null
+        activeCheckIsManual = false
         downloadJob = null
         activityRef = null
         hasRunLaunchCheck = false

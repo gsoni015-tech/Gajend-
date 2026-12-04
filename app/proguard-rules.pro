@@ -56,6 +56,9 @@
 -keep class com.example.pdf.render.PdfPageRenderState { *; }
 -keep class com.example.pdf.render.PdfRenderConfig { *; }
 -keep class com.example.ads.BannerAdState { *; }
+-keep class com.example.notifications.NarayaniFirebaseMessagingService { *; }
+-keep class com.example.notifications.NotificationUiState { *; }
+-keep class com.example.analytics.AppAnalytics { *; }
 
 # Google Sign-In / Credential Manager / Play Services Auth
 -keep class androidx.credentials.** { *; }

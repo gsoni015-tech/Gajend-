@@ -14,4 +14,18 @@
     <string name="recent_empty_filtered_subtitle">Try clearing your search or switching the document filter.</string>
     <string name="recent_browse_documents">Browse Documents</string>
     <string name="recent_reset_filters">Show All Recent</string>
+    <string name="default_notification_channel_id" translatable="false">narayani_general_updates</string>
+    <string name="default_notification_channel_name">App Updates &amp; Tips</string>
+    <string name="default_notification_channel_description">Notifications for Narayani PDF Reader app updates and helpful PDF tips.</string>
+    <string name="notif_rationale_title">Stay Updated with Alerts</string>
+    <string name="notif_rationale_message">Allow notifications to receive timely app update alerts and helpful PDF tool tips. You can customize or turn them off anytime in the Tools tab.</string>
+    <string name="notif_rationale_allow">Allow</string>
+    <string name="notif_rationale_not_now">Not Now</string>
+    <string name="notif_card_title">Push Notifications</string>
+    <string name="notif_status_enabled">Enabled for updates &amp; tips</string>
+    <string name="notif_status_disabled">Notifications are turned off</string>
+    <string name="notif_enable_button">Enable</string>
+    <string name="notif_settings_button">Settings</string>
+    <string name="notif_topic_updates_label">App update alerts</string>
+    <string name="notif_topic_tips_label">PDF tips &amp; new tools</string>
 </resources>
