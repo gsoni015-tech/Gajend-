@@ -50,6 +50,13 @@ object AppAnalytics {
         return if (cleaned.isEmpty()) "unknown" else cleaned.take(MAX_PARAM_LEN)
     }
 
+    fun normalizeToolName(rawToolId: String): String {
+        return when (sanitizeParamValue(rawToolId)) {
+            "lock_pdf", "unlock_pdf", "lock_unlock" -> "lock_unlock"
+            else -> sanitizeParamValue(rawToolId)
+        }
+    }
+
     fun normalizeDocTypeLabel(docType: DocumentType): String {
         return when (docType) {
             DocumentType.PDF -> "pdf"
@@ -88,12 +95,16 @@ object AppAnalytics {
         )
     }
 
-    fun logToolStarted(context: Context, toolId: String) {
+    fun logToolOpened(context: Context, toolId: String) {
         logEvent(
             context = context,
-            eventName = "pdf_tool_started",
-            params = mapOf("tool_id" to toolId)
+            eventName = "tool_opened",
+            params = mapOf("tool_name" to normalizeToolName(toolId))
         )
+    }
+
+    fun logToolStarted(context: Context, toolId: String) {
+        logToolOpened(context, toolId)
     }
 
     fun logToolCompleted(context: Context, toolId: String, success: Boolean = true) {
@@ -101,9 +112,17 @@ object AppAnalytics {
             context = context,
             eventName = "pdf_tool_completed",
             params = mapOf(
-                "tool_id" to toolId,
+                "tool_name" to normalizeToolName(toolId),
                 "status" to if (success) "success" else "failed"
             )
+        )
+    }
+
+    fun logCheckUpdateClicked(context: Context) {
+        logEvent(
+            context = context,
+            eventName = "check_update_clicked",
+            params = emptyMap()
         )
     }
 

@@ -51,6 +51,7 @@ data class NotificationUiState(
     val notificationsEnabled: Boolean = true,
     val shouldShowSystemSettingsHint: Boolean = false,
     val hasAskedPermission: Boolean = false,
+    val hasLaunchedSystemPrompt: Boolean = false,
     val updatesTopicEnabled: Boolean = true,
     val tipsTopicEnabled: Boolean = true,
     val fcmTokenAvailable: Boolean = false
@@ -64,6 +65,7 @@ object PushNotificationManager {
     const val EXTRA_NOTIFICATION_TARGET = "extra_notification_target"
 
     private val KEY_HAS_ASKED_PERMISSION = booleanPreferencesKey("has_asked_notification_permission")
+    private val KEY_HAS_LAUNCHED_SYSTEM_PROMPT = booleanPreferencesKey("has_launched_notification_system_prompt")
     private val KEY_UPDATES_TOPIC = booleanPreferencesKey("topic_app_updates")
     private val KEY_TIPS_TOPIC = booleanPreferencesKey("topic_feature_tips")
     private val KEY_FCM_TOKEN = stringPreferencesKey("fcm_token")
@@ -132,16 +134,19 @@ object PushNotificationManager {
             try {
                 val prefs = appContext.notificationDataStore.data.first()
                 val asked = prefs[KEY_HAS_ASKED_PERMISSION] ?: false
+                val launchedSystem = prefs[KEY_HAS_LAUNCHED_SYSTEM_PROMPT] ?: false
                 val updatesEnabled = prefs[KEY_UPDATES_TOPIC] ?: true
                 val tipsEnabled = prefs[KEY_TIPS_TOPIC] ?: true
                 val cachedToken = prefs[KEY_FCM_TOKEN].orEmpty()
 
                 _uiState.value = _uiState.value.copy(
                     hasAskedPermission = asked,
+                    hasLaunchedSystemPrompt = launchedSystem,
                     updatesTopicEnabled = updatesEnabled,
                     tipsTopicEnabled = tipsEnabled,
                     fcmTokenAvailable = cachedToken.isNotBlank()
                 )
+                refreshPermissionState(appContext)
                 syncTopicSubscriptions(appContext, updatesEnabled, tipsEnabled)
                 fetchAndStoreToken(appContext)
             } catch (t: Throwable) {
@@ -154,7 +159,7 @@ object PushNotificationManager {
         val appContext = context.applicationContext
         val granted = hasNotificationPermission(appContext)
         val systemHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !granted && activity != null) {
-            _uiState.value.hasAskedPermission &&
+            _uiState.value.hasLaunchedSystemPrompt &&
                 !ActivityCompat.shouldShowRequestPermissionRationale(
                     activity,
                     Manifest.permission.POST_NOTIFICATIONS
@@ -197,7 +202,20 @@ object PushNotificationManager {
 
     fun onPermissionResult(context: Context, granted: Boolean, activity: Activity? = null) {
         val appContext = context.applicationContext
-        markPermissionAsked(appContext)
+        _uiState.value = _uiState.value.copy(
+            hasAskedPermission = true,
+            hasLaunchedSystemPrompt = true
+        )
+        managerScope.launch {
+            try {
+                appContext.notificationDataStore.edit { prefs ->
+                    prefs[KEY_HAS_ASKED_PERMISSION] = true
+                    prefs[KEY_HAS_LAUNCHED_SYSTEM_PROMPT] = true
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to persist system permission prompt state", t)
+            }
+        }
         refreshPermissionState(appContext, activity)
         AppAnalytics.logNotificationPermissionResult(appContext, granted)
         if (granted) {

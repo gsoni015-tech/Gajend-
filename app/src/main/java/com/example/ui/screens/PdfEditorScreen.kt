@@ -101,6 +101,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.analytics.AppAnalytics
 import com.example.data.local.PdfEntity
 import com.example.pdf.DrawingPoint
 import com.example.pdf.DrawingStroke
@@ -424,6 +425,7 @@ fun PdfEditorScreen(
                                         outputFile = outFile
                                     )
                                     isSaving = false
+                                    AppAnalytics.logToolCompleted(context, "edit_pdf", success = success)
                                     if (success) {
                                         Toast.makeText(context, "Saved successfully: ${outFile.name}", Toast.LENGTH_LONG).show()
                                         viewModel.refreshDocuments(force = true)

@@ -375,6 +375,27 @@ class ExampleUnitTest {
     )
 
     assertEquals(
+      "lock_unlock",
+      com.example.analytics.AppAnalytics.normalizeToolName("lock_pdf")
+    )
+    assertEquals(
+      "lock_unlock",
+      com.example.analytics.AppAnalytics.normalizeToolName("unlock_pdf")
+    )
+    assertEquals(
+      "image_to_pdf",
+      com.example.analytics.AppAnalytics.normalizeToolName("image_to_pdf")
+    )
+    assertEquals(
+      "compress_pdf",
+      com.example.analytics.AppAnalytics.normalizeToolName("compress_pdf")
+    )
+    assertEquals(
+      "split_pdf",
+      com.example.analytics.AppAnalytics.normalizeToolName("split_pdf")
+    )
+
+    assertEquals(
       "pdf",
       com.example.analytics.AppAnalytics.normalizeDocTypeLabel(com.example.data.local.DocumentType.PDF)
     )

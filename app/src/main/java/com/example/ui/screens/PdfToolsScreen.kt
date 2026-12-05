@@ -458,7 +458,7 @@ fun PdfToolsScreen(
                     ToolGridCard(
                         tool = tool,
                         onClick = {
-                            AppAnalytics.logToolStarted(context, tool.id)
+                            AppAnalytics.logToolOpened(context, tool.id)
                             when (tool.id) {
                                 "pdf_to_jpg" -> pdfPickerForJpg.launch(arrayOf("application/pdf"))
                                 "edit_pdf" -> pdfPickerForEdit.launch(arrayOf("application/pdf"))
@@ -476,6 +476,7 @@ fun PdfToolsScreen(
                     AppUpdateToolsCard(
                         state = updateState,
                         onCheckUpdate = {
+                            AppAnalytics.logCheckUpdateClicked(context)
                             AppUpdateManager.startCheckForUpdates(
                                 context = activity ?: context,
                                 isManual = true
@@ -608,9 +609,9 @@ fun PdfToolsScreen(
                             qualityPercent = quality
                         ) { result ->
                             jpgConversionResult = result
-                            AppAnalytics.logToolCompleted(context, "pdf_to_jpg", success = true)
+                            AppAnalytics.logToolCompleted(context, "pdf_to_jpg", success = result != null)
                             // Interstitial on task completion
-                            if (activity != null) {
+                            if (result != null && activity != null) {
                                 AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
                         }
@@ -693,9 +694,9 @@ fun PdfToolsScreen(
                 Button(
                     onClick = {
                         showImageToPdfDialog = false
-                        viewModel.executeImagesToPdf(context, selectedImageUris, pdfTitle) {
-                            AppAnalytics.logToolCompleted(context, "image_to_pdf", success = true)
-                            if (activity != null) {
+                        viewModel.executeImagesToPdf(context, selectedImageUris, pdfTitle) { success ->
+                            AppAnalytics.logToolCompleted(context, "image_to_pdf", success = success)
+                            if (success && activity != null) {
                                 AdMobManager.showTaskCompletionInterstitial(activity) {}
                             }
                         }
@@ -763,8 +764,8 @@ fun PdfToolsScreen(
                                     isProUnlocked = true
                                     AppAnalytics.logProToolsUnlocked(context, "high_compress_reward")
                                     showCompressDialog = false
-                                    viewModel.executeCompressPdf(file, selectedLevel) {
-                                        AppAnalytics.logToolCompleted(context, "compress_pdf", success = true)
+                                    viewModel.executeCompressPdf(file, selectedLevel) { result ->
+                                        AppAnalytics.logToolCompleted(context, "compress_pdf", success = result != null)
                                     }
                                 },
                                 onClosed = {
@@ -775,17 +776,19 @@ fun PdfToolsScreen(
                                             "Ad unavailable — running High Compression...",
                                             Toast.LENGTH_SHORT
                                         ).show()
-                                        viewModel.executeCompressPdf(file, selectedLevel) {
-                                            AppAnalytics.logToolCompleted(context, "compress_pdf", success = true)
+                                        viewModel.executeCompressPdf(file, selectedLevel) { result ->
+                                            AppAnalytics.logToolCompleted(context, "compress_pdf", success = result != null)
                                         }
                                     }
                                 }
                             )
                         } else {
                             showCompressDialog = false
-                            viewModel.executeCompressPdf(file, selectedLevel) {
-                                AppAnalytics.logToolCompleted(context, "compress_pdf", success = true)
-                                AdMobManager.showTaskCompletionInterstitial(activity) {}
+                            viewModel.executeCompressPdf(file, selectedLevel) { result ->
+                                AppAnalytics.logToolCompleted(context, "compress_pdf", success = result != null)
+                                if (result != null) {
+                                    AdMobManager.showTaskCompletionInterstitial(activity) {}
+                                }
                             }
                         }
                     },
@@ -1014,8 +1017,9 @@ fun PdfToolsScreen(
                         TextButton(
                             onClick = {
                                 if (lockPinInput == currentPinForDoc || currentPinForDoc.isBlank()) {
-                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, "")
-                                    AppAnalytics.logToolCompleted(context, "unlock_pdf", success = true)
+                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, "") { success ->
+                                        AppAnalytics.logToolCompleted(context, "lock_unlock", success = success)
+                                    }
                                     showLockDialog = false
                                     if (activity != null) {
                                         AdMobManager.showTaskCompletionInterstitial(activity) {}
@@ -1036,8 +1040,9 @@ fun PdfToolsScreen(
                                 } else if (lockPinInput != lockPinConfirmInput) {
                                     lockPinError = "PINs do not match"
                                 } else {
-                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput)
-                                    AppAnalytics.logToolCompleted(context, "lock_pdf", success = true)
+                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput) { success ->
+                                        AppAnalytics.logToolCompleted(context, "lock_unlock", success = success)
+                                    }
                                     showLockDialog = false
                                     if (activity != null) {
                                         AdMobManager.showTaskCompletionInterstitial(activity) {}
@@ -1047,8 +1052,9 @@ fun PdfToolsScreen(
                                 if (lockPinInput.length < 4) {
                                     lockPinError = "New PIN must be at least 4 digits"
                                 } else {
-                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput)
-                                    AppAnalytics.logToolCompleted(context, "lock_pdf", success = true)
+                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput) { success ->
+                                        AppAnalytics.logToolCompleted(context, "lock_unlock", success = success)
+                                    }
                                     showLockDialog = false
                                     if (activity != null) {
                                         AdMobManager.showTaskCompletionInterstitial(activity) {}

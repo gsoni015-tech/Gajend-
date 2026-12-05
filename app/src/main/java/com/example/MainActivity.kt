@@ -545,6 +545,7 @@ fun MainAppContent(
         },
         onRetryCheck = {
             try {
+                AppAnalytics.logCheckUpdateClicked(context)
                 AppUpdateManager.startCheckForUpdates(activity ?: context, isManual = true)
             } catch (t: Throwable) {
                 Log.w(MAIN_ACTIVITY_TAG, "Manual update check failed", t)
