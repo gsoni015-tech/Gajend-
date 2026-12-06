@@ -59,10 +59,7 @@ import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
-import androidx.compose.material.icons.filled.Translate
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.CircularProgressIndicator
@@ -77,9 +74,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -128,20 +123,15 @@ import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
 import com.example.pdf.text.DocumentSearchUtils
-import com.example.reader.DocumentTranslator
 import com.example.reader.OfficeDocumentHelper
-import com.example.reader.TextToSpeechHelper
 import com.example.reader.WordDocument
 import com.example.reader.WordParagraph
 import com.example.ui.components.DocumentLongPressSheet
 import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.components.LongPressActionItem
-import com.example.ui.components.TranslationOverlayCard
-import com.example.ui.components.TtsFloatingMiniPlayer
 import com.example.ui.components.copyToClipboard
 import com.example.ui.components.readFromClipboard
 import com.example.ui.components.sharePlainText
-import com.google.mlkit.nl.translate.TranslateLanguage
 import com.example.ui.theme.AppFonts
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -202,21 +192,8 @@ fun WordViewerScreen(
     var searchQuery by remember(entity.path) { mutableStateOf("") }
     var currentMatchPos by remember(entity.path) { mutableIntStateOf(0) }
 
-    var showTranslationOverlay by remember(entity.path) { mutableStateOf(false) }
-    var translateSourceLang by remember(entity.path) { mutableStateOf(DocumentTranslator.AUTO_DETECT_CODE) }
-    var translateTargetLang by remember(entity.path) { mutableStateOf(TranslateLanguage.HINDI) }
-    var translateDetectedSource by remember(entity.path) { mutableStateOf<String?>(null) }
-    var translateSourceText by remember(entity.path) { mutableStateOf("") }
-    var translatedText by remember(entity.path) { mutableStateOf("") }
-    var translateStatusMsg by remember(entity.path) { mutableStateOf("") }
-    var translateErrorMsg by remember(entity.path) { mutableStateOf<String?>(null) }
-    var isTranslating by remember(entity.path) { mutableStateOf(false) }
-    var translateJob by remember { mutableStateOf<Job?>(null) }
-
     BackHandler {
-        if (showTranslationOverlay) {
-            showTranslationOverlay = false
-        } else if (isSearchActive) {
+        if (isSearchActive) {
             isSearchActive = false
             searchQuery = ""
             currentMatchPos = 0
@@ -309,46 +286,6 @@ fun WordViewerScreen(
             AppFonts.SupportedFont.ENGLISH_MONO,
             AppFonts.SupportedFont.SYSTEM_DEFAULT
         )
-    }
-
-    val ttsHelper = remember { TextToSpeechHelper(context) }
-    val ttsState by ttsHelper.state.collectAsState()
-    val isTtsActive = ttsState.isSpeaking
-    DisposableEffect(Unit) {
-        onDispose { ttsHelper.shutdown() }
-    }
-
-    val triggerWordTranslation: (String, String, String) -> Unit = { rawText, srcCode, tgtCode ->
-        translateJob?.cancel()
-        translateSourceText = rawText
-        translatedText = ""
-        translateErrorMsg = null
-        translateDetectedSource = null
-        if (rawText.isBlank()) {
-            isTranslating = false
-            translateStatusMsg = ""
-        } else {
-            isTranslating = true
-            translateStatusMsg = "Detecting language & translating..."
-            translateJob = coroutineScope.launch {
-                try {
-                    val res = DocumentTranslator.translateText(
-                        text = rawText,
-                        sourceLanguageCode = srcCode,
-                        targetLanguageCode = tgtCode,
-                        onStatus = { status -> translateStatusMsg = status }
-                    )
-                    translateDetectedSource = res.detectedSourceCode
-                    translatedText = res.translatedText
-                } catch (e: Exception) {
-                    translateErrorMsg = e.localizedMessage
-                        ?: "Translation failed. Check internet if model needs first-time download."
-                } finally {
-                    isTranslating = false
-                    translateStatusMsg = ""
-                }
-            }
-        }
     }
 
     LaunchedEffect(entity.path, entity.uriString) {
@@ -631,36 +568,6 @@ fun WordViewerScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
-
-                        // Read aloud / Text to Speech
-                        IconButton(
-                            onClick = {
-                                if (isTtsActive) {
-                                    ttsHelper.stop()
-                                } else {
-                                    doc?.let { d ->
-                                        val fullText = d.paragraphs
-                                            .map { it.text.trim() }
-                                            .filter { it.isNotEmpty() }
-                                            .joinToString("\n")
-                                        ttsHelper.speak(
-                                            text = fullText,
-                                            label = "Reading ${entity.title}"
-                                        )
-                                    }
-                                }
-                            },
-                            modifier = Modifier
-                                .size(32.dp)
-                                .testTag("word_tts_button")
-                        ) {
-                            Icon(
-                                imageVector = if (isTtsActive) Icons.Default.Stop else Icons.Default.VolumeUp,
-                                contentDescription = "TTS Read Aloud",
-                                tint = if (isTtsActive) BrandCrimson else BrandPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
                     }
                     }
 
@@ -842,49 +749,6 @@ fun WordViewerScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (isKrutiActive) Color.White else TextSecondary,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(6.dp))
-
-                        // Translate Overlay Button
-                        Surface(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    if (showTranslationOverlay) {
-                                        showTranslationOverlay = false
-                                    } else {
-                                        showTranslationOverlay = true
-                                        val loaded = doc
-                                        if (loaded != null) {
-                                            val startIdx = wordListState.firstVisibleItemIndex.coerceIn(0, loaded.paragraphs.lastIndex.coerceAtLeast(0))
-                                            val sample = loaded.paragraphs
-                                                .drop(startIdx)
-                                                .map { it.text.trim() }
-                                                .filter { it.isNotEmpty() }
-                                                .take(25)
-                                                .joinToString("\n\n")
-                                                .take(3500)
-                                            triggerWordTranslation(sample, translateSourceLang, translateTargetLang)
-                                        }
-                                    }
-                                }
-                                .testTag("word_translate_button"),
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (showTranslationOverlay) BrandPrimary else Color(0xFFF3F6FC),
-                            border = BorderStroke(
-                                1.dp,
-                                if (showTranslationOverlay) BrandPrimary else BrandPrimary.copy(alpha = 0.28f)
-                            )
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Translate,
-                                contentDescription = "Translate Document",
-                                tint = if (showTranslationOverlay) Color.White else BrandPrimary,
-                                modifier = Modifier
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                                    .size(16.dp)
                             )
                         }
 
@@ -1405,110 +1269,29 @@ fun WordViewerScreen(
                         )
                     }
 
-                    // Floating Overlays (Zoom pill, Translation Overlay & TTS Mini-Player)
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        TtsFloatingMiniPlayer(
-                            ttsState = ttsState,
-                            onCycleRate = {
-                                val rates = listOf(0.85f, 1.0f, 1.25f, 1.5f)
-                                val idx = rates.indexOfFirst { kotlin.math.abs(it - ttsState.speechRate) < 0.08f }
-                                val nextRate = rates[(idx + 1) % rates.size]
-                                ttsHelper.setSpeechRate(nextRate)
-                            },
-                            onStop = { ttsHelper.stop() },
-                            onDismissError = { ttsHelper.clearError() }
-                        )
-
-                        if (kotlin.math.abs(zoomScale - 1.0f) > 0.05f) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(20.dp))
-                                    .clickable {
-                                        animateWordZoomTo(1.0f)
-                                    },
-                                shape = RoundedCornerShape(20.dp),
-                                color = Color.Black.copy(alpha = 0.8f),
-                                shadowElevation = 4.dp
-                            ) {
-                                Text(
-                                    text = "${(zoomScale * 100).roundToInt()}% • Tap to Reset",
-                                    color = Color.White,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                )
-                            }
+                    // Floating Zoom Pill
+                    if (kotlin.math.abs(zoomScale - 1.0f) > 0.05f) {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp)
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable {
+                                    animateWordZoomTo(1.0f)
+                                },
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color.Black.copy(alpha = 0.8f),
+                            shadowElevation = 4.dp
+                        ) {
+                            Text(
+                                text = "${(zoomScale * 100).roundToInt()}% • Tap to Reset",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                            )
                         }
                     }
-
-                    TranslationOverlayCard(
-                        visible = showTranslationOverlay,
-                        sourceLanguageCode = translateSourceLang,
-                        targetLanguageCode = translateTargetLang,
-                        detectedSourceCode = translateDetectedSource,
-                        sourceText = translateSourceText,
-                        translatedText = translatedText,
-                        statusMessage = translateStatusMsg,
-                        isTranslating = isTranslating,
-                        errorMessage = translateErrorMsg,
-                        pageLabel = "Paragraph ${wordListState.firstVisibleItemIndex + 1}",
-                        onSelectSourceLanguage = { code ->
-                            translateSourceLang = code
-                            triggerWordTranslation(translateSourceText, code, translateTargetLang)
-                        },
-                        onSelectTargetLanguage = { code ->
-                            translateTargetLang = code
-                            triggerWordTranslation(translateSourceText, translateSourceLang, code)
-                        },
-                        onSwapLanguages = {
-                            if (translateSourceLang == DocumentTranslator.AUTO_DETECT_CODE) {
-                                val guessedSrc = translateDetectedSource ?: TranslateLanguage.ENGLISH
-                                translateSourceLang = translateTargetLang
-                                translateTargetLang = guessedSrc
-                            } else {
-                                val prevSrc = translateSourceLang
-                                translateSourceLang = translateTargetLang
-                                translateTargetLang = prevSrc
-                            }
-                            triggerWordTranslation(translateSourceText, translateSourceLang, translateTargetLang)
-                        },
-                        onTranslatePage = {
-                            val startIdx = wordListState.firstVisibleItemIndex.coerceIn(0, wordDoc.paragraphs.lastIndex.coerceAtLeast(0))
-                            val sample = wordDoc.paragraphs
-                                .drop(startIdx)
-                                .map { it.text.trim() }
-                                .filter { it.isNotEmpty() }
-                                .take(25)
-                                .joinToString("\n\n")
-                                .take(3500)
-                            triggerWordTranslation(sample, translateSourceLang, translateTargetLang)
-                        },
-                        onTranslateCustomText = { custom ->
-                            triggerWordTranslation(custom, translateSourceLang, translateTargetLang)
-                        },
-                        onSpeakTranslation = { textToRead, langCode ->
-                            ttsHelper.speak(
-                                text = textToRead,
-                                preferredLocale = TextToSpeechHelper.localeForLanguageCode(langCode),
-                                label = "Translated (${DocumentTranslator.displayNameForCode(langCode)})"
-                            )
-                        },
-                        onCopyTranslation = { textToCopy ->
-                            copyToClipboard(context, "Translated Word Text", textToCopy)
-                        },
-                        onDismiss = {
-                            translateJob?.cancel()
-                            showTranslationOverlay = false
-                        },
-                        modifier = Modifier.align(Alignment.TopCenter)
-                    )
                 }
             }
         }
@@ -1555,41 +1338,6 @@ fun WordViewerScreen(
                 }
             ),
             otherActions = listOf(
-                LongPressActionItem(
-                    id = "word_tts",
-                    label = if (isTtsActive) "Stop Reading" else "Read Aloud",
-                    subtitle = if (isTtsActive) "Stop audio" else "Speak paragraph",
-                    icon = if (isTtsActive) Icons.Default.Stop else Icons.Default.VolumeUp,
-                    tint = if (isTtsActive) BrandCrimson else Color(0xFF16A34A),
-                    enabled = isTtsActive || activePara.text.isNotBlank(),
-                    testTag = "word_long_press_tts"
-                ) {
-                    if (isTtsActive) {
-                        ttsHelper.stop()
-                    } else {
-                        ttsHelper.speak(
-                            text = activePara.text,
-                            label = "Paragraph #${paraIndex + 1}"
-                        )
-                    }
-                    longPressedParagraph = null
-                    longPressedParagraphIndex = null
-                },
-                LongPressActionItem(
-                    id = "word_translate",
-                    label = "Translate",
-                    subtitle = "ML Kit overlay",
-                    icon = Icons.Default.Translate,
-                    tint = Color(0xFF7C3AED),
-                    enabled = activePara.text.isNotBlank(),
-                    testTag = "word_long_press_translate"
-                ) {
-                    val textToTranslate = activePara.text
-                    longPressedParagraph = null
-                    longPressedParagraphIndex = null
-                    showTranslationOverlay = true
-                    triggerWordTranslation(textToTranslate, translateSourceLang, translateTargetLang)
-                },
                 LongPressActionItem(
                     id = "word_search",
                     label = "Search in Word",

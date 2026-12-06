@@ -35,13 +35,10 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
-import androidx.compose.material.icons.filled.VolumeUp
 import com.example.pdf.text.PageTextContent
 import com.example.pdf.text.PdfTextExtractor
 import com.example.pdf.text.TextSearchMatch
-import com.example.reader.TextToSpeechHelper
 import com.example.ui.components.DocumentLongPressSheet
 import com.example.ui.components.LongPressActionItem
 import com.example.ui.components.copyToClipboard
@@ -62,7 +59,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewSidebar
 import androidx.compose.material.icons.filled.WbSunny
@@ -83,7 +79,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -112,13 +107,10 @@ import com.example.data.local.PdfEntity
 import com.example.pdf.PdfPrintHelper
 import com.example.pdf.PdfToolsHelper
 import com.example.pdf.text.DocumentSearchUtils
-import com.example.reader.DocumentTranslator
 import com.example.ui.components.ComposePdfViewer
 import com.example.ui.components.PdfBookmarksSheet
 import com.example.ui.components.PdfSearchResultsListOverlay
 import com.example.ui.components.PdfViewerScrollMode
-import com.example.ui.components.TranslationOverlayCard
-import com.example.ui.components.TtsFloatingMiniPlayer
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -127,8 +119,6 @@ import com.example.ui.theme.WhiteMixBackground
 import com.example.ui.theme.WhiteMixSurface
 import com.example.ui.viewmodel.PdfViewModel
 import com.example.ui.viewmodel.ReaderThemeMode
-import com.google.mlkit.nl.translate.TranslateLanguage
-import kotlinx.coroutines.Job
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -185,34 +175,16 @@ fun PdfViewerScreen(
     var searchMatches by remember { mutableStateOf<List<TextSearchMatch>>(emptyList()) }
     var currentMatchIndex by remember { mutableIntStateOf(0) }
 
-    // Text Extraction, Native TTS & ML Kit Translation State
+    // Text Extraction State
     val haptic = LocalHapticFeedback.current
-    val ttsHelper = remember { TextToSpeechHelper(context) }
-    val ttsState by ttsHelper.state.collectAsState()
-    val isTtsActive = ttsState.isSpeaking
-    DisposableEffect(Unit) {
-        onDispose { ttsHelper.shutdown() }
-    }
-
     var showExtractDialog by remember { mutableStateOf(false) }
     var extractedTextContent by remember { mutableStateOf<PageTextContent?>(null) }
     var isExtractingPage by remember { mutableStateOf(false) }
 
-    var showTranslationOverlay by remember { mutableStateOf(false) }
-    var translateSourceLang by remember { mutableStateOf(DocumentTranslator.AUTO_DETECT_CODE) }
-    var translateTargetLang by remember { mutableStateOf(TranslateLanguage.HINDI) }
-    var translateDetectedSource by remember { mutableStateOf<String?>(null) }
-    var translateSourceText by remember { mutableStateOf("") }
-    var translatedText by remember { mutableStateOf("") }
-    var translateStatusMsg by remember { mutableStateOf("") }
-    var translateErrorMsg by remember { mutableStateOf<String?>(null) }
-    var isTranslating by remember { mutableStateOf(false) }
-    var translateJob by remember { mutableStateOf<Job?>(null) }
-
     var showBookmarksSheet by remember { mutableStateOf(false) }
 
-    LaunchedEffect(file.absolutePath, isSearchActive, showExtractDialog, showTranslationOverlay) {
-        if ((isSearchActive || showExtractDialog || showTranslationOverlay) && allPdfTextMap.isEmpty()) {
+    LaunchedEffect(file.absolutePath, isSearchActive, showExtractDialog) {
+        if ((isSearchActive || showExtractDialog) && allPdfTextMap.isEmpty()) {
             isIndexingPdfText = true
             try {
                 allPdfTextMap = PdfTextExtractor.extractAllText(file, context, entity.uriString)
@@ -239,86 +211,6 @@ fun PdfViewerScreen(
         }
     }
 
-    val startReadCurrentPageAloud: (Int) -> Unit = { pageNum ->
-        if (isTtsActive) {
-            ttsHelper.stop()
-        } else {
-            coroutineScope.launch {
-                val pageContent = PdfTextExtractor.extractPageText(
-                    file = file,
-                    pageIndex = pageNum - 1,
-                    totalPages = totalPages,
-                    context = context,
-                    uriString = entity.uriString
-                )
-                val fullText = if (pageContent.text.isNotBlank()) {
-                    pageContent.text
-                } else {
-                    allPdfTextMap.ifEmpty {
-                        PdfTextExtractor.extractAllText(file, context, entity.uriString).also {
-                            allPdfTextMap = it
-                        }
-                    }.entries.sortedBy { it.key }.joinToString("\n\n") { it.value }
-                }
-                if (fullText.isBlank()) {
-                    Toast.makeText(
-                        context,
-                        "No readable embedded text found on Page $pageNum (scanned PDF).",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    val label = if (pageContent.text.isNotBlank()) "Page $pageNum" else entity.title
-                    ttsHelper.speak(fullText, label = label)
-                }
-            }
-        }
-    }
-
-    val runTranslationForText: (String, String, String) -> Unit = { rawInput, srcLang, dstLang ->
-        translateJob?.cancel()
-        translateJob = coroutineScope.launch {
-            isTranslating = true
-            translateErrorMsg = null
-            translateStatusMsg = "Preparing translator..."
-            try {
-                val res = DocumentTranslator.translateText(
-                    text = rawInput,
-                    sourceLanguageCode = srcLang,
-                    targetLanguageCode = dstLang,
-                    onStatus = { status -> translateStatusMsg = status }
-                )
-                translatedText = res.translatedText
-                translateDetectedSource = res.detectedSourceCode
-            } catch (e: Exception) {
-                translateErrorMsg = e.localizedMessage ?: "Translation failed. Check internet if model needs first-time download."
-            } finally {
-                isTranslating = false
-            }
-        }
-    }
-
-    val openTranslationForPage: (Int) -> Unit = { pageNum ->
-        showTranslationOverlay = true
-        coroutineScope.launch {
-            val content = PdfTextExtractor.extractPageText(
-                file = file,
-                pageIndex = pageNum - 1,
-                totalPages = totalPages,
-                context = context,
-                uriString = entity.uriString
-            )
-            translateSourceText = content.text
-            if (content.text.isBlank()) {
-                translatedText = ""
-                translateDetectedSource = null
-                translateErrorMsg = null
-                isTranslating = false
-            } else {
-                runTranslationForText(content.text, translateSourceLang, translateTargetLang)
-            }
-        }
-    }
-
     val openExtractTextDialog: (Int) -> Unit = { pageNumber ->
         coroutineScope.launch {
             isExtractingPage = true
@@ -341,10 +233,7 @@ fun PdfViewerScreen(
     }
 
     BackHandler {
-        if (showTranslationOverlay) {
-            showTranslationOverlay = false
-            translateJob?.cancel()
-        } else if (showBookmarksSheet) {
+        if (showBookmarksSheet) {
             showBookmarksSheet = false
         } else if (isSearchActive) {
             isSearchActive = false
@@ -570,43 +459,6 @@ fun PdfViewerScreen(
                                 imageVector = Icons.Default.Search,
                                 contentDescription = "Search in PDF",
                                 tint = BrandPrimary,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-
-                        // Translate Overlay Button
-                        IconButton(
-                            onClick = {
-                                if (showTranslationOverlay) {
-                                    showTranslationOverlay = false
-                                    translateJob?.cancel()
-                                } else {
-                                    openTranslationForPage(currentPage)
-                                }
-                            },
-                            modifier = Modifier
-                                .size(34.dp)
-                                .testTag("viewer_translate_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Translate,
-                                contentDescription = "Translate Page Overlay",
-                                tint = if (showTranslationOverlay) BrandCrimson else BrandPrimary,
-                                modifier = Modifier.size(19.dp)
-                            )
-                        }
-
-                        // Native Text-to-Speech Button
-                        IconButton(
-                            onClick = { startReadCurrentPageAloud(currentPage) },
-                            modifier = Modifier
-                                .size(34.dp)
-                                .testTag("viewer_tts_button")
-                        ) {
-                            Icon(
-                                imageVector = if (isTtsActive) Icons.Default.Stop else Icons.Default.VolumeUp,
-                                contentDescription = if (isTtsActive) "Stop Reading" else "Read Aloud",
-                                tint = if (isTtsActive) BrandCrimson else Color(0xFF16A34A),
                                 modifier = Modifier.size(19.dp)
                             )
                         }
@@ -843,86 +695,6 @@ fun PdfViewerScreen(
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
             }
-
-            // ML Kit Live Translation Overlay
-            TranslationOverlayCard(
-                visible = showTranslationOverlay,
-                sourceLanguageCode = translateSourceLang,
-                targetLanguageCode = translateTargetLang,
-                detectedSourceCode = translateDetectedSource,
-                sourceText = translateSourceText,
-                translatedText = translatedText,
-                statusMessage = translateStatusMsg,
-                isTranslating = isTranslating,
-                errorMessage = translateErrorMsg,
-                pageLabel = "Page $currentPage",
-                onSelectSourceLanguage = { newSrc ->
-                    translateSourceLang = newSrc
-                    if (translateSourceText.isNotBlank()) {
-                        runTranslationForText(translateSourceText, newSrc, translateTargetLang)
-                    }
-                },
-                onSelectTargetLanguage = { newTarget ->
-                    translateTargetLang = newTarget
-                    if (translateSourceText.isNotBlank()) {
-                        runTranslationForText(translateSourceText, translateSourceLang, newTarget)
-                    }
-                },
-                onSwapLanguages = {
-                    val prevSource = if (translateSourceLang == DocumentTranslator.AUTO_DETECT_CODE) {
-                        translateDetectedSource ?: TranslateLanguage.ENGLISH
-                    } else {
-                        translateSourceLang
-                    }
-                    val prevTarget = translateTargetLang
-                    translateSourceLang = prevTarget
-                    translateTargetLang = prevSource
-                    val textToTranslate = translatedText.ifBlank { translateSourceText }
-                    if (textToTranslate.isNotBlank()) {
-                        translateSourceText = textToTranslate
-                        runTranslationForText(textToTranslate, translateSourceLang, translateTargetLang)
-                    }
-                },
-                onTranslatePage = { openTranslationForPage(currentPage) },
-                onTranslateCustomText = { custom ->
-                    translateSourceText = custom
-                    if (custom.isNotBlank()) {
-                        runTranslationForText(custom, translateSourceLang, translateTargetLang)
-                    }
-                },
-                onSpeakTranslation = { textToSpeak, langCode ->
-                    ttsHelper.speak(
-                        text = textToSpeak,
-                        preferredLocale = TextToSpeechHelper.localeForLanguageCode(langCode),
-                        label = "Translated Page $currentPage"
-                    )
-                },
-                onCopyTranslation = { textToCopy ->
-                    copyToClipboard(context, "Translated Page $currentPage", textToCopy)
-                },
-                onDismiss = {
-                    showTranslationOverlay = false
-                    translateJob?.cancel()
-                },
-                modifier = Modifier.align(Alignment.TopCenter)
-            )
-
-            // Native Text-to-Speech Mini Player
-            TtsFloatingMiniPlayer(
-                ttsState = ttsState,
-                onCycleRate = {
-                    val nextRate = when {
-                        ttsState.speechRate < 0.95f -> 1.0f
-                        ttsState.speechRate < 1.20f -> 1.25f
-                        ttsState.speechRate < 1.45f -> 1.5f
-                        else -> 0.85f
-                    }
-                    ttsHelper.setSpeechRate(nextRate)
-                },
-                onStop = { ttsHelper.stop() },
-                onDismissError = { ttsHelper.clearError() },
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
         }
     }
 
@@ -1150,36 +922,6 @@ fun PdfViewerScreen(
                 }
             ),
             otherActions = listOf(
-                LongPressActionItem(
-                    id = "pdf_tts",
-                    label = if (isTtsActive) "Stop Reading" else "Read Page Aloud",
-                    subtitle = if (isTtsActive) "Stop voice" else "Listen page",
-                    icon = if (isTtsActive) Icons.Default.Stop else Icons.Default.VolumeUp,
-                    tint = if (isTtsActive) BrandCrimson else Color(0xFF16A34A),
-                    enabled = isTtsActive || content.text.isNotBlank(),
-                    testTag = "pdf_long_press_tts"
-                ) {
-                    if (isTtsActive) {
-                        ttsHelper.stop()
-                    } else {
-                        ttsHelper.speak(content.text, label = "Page ${content.pageNumber}")
-                    }
-                    showExtractDialog = false
-                },
-                LongPressActionItem(
-                    id = "pdf_translate_overlay",
-                    label = "Translate Overlay",
-                    subtitle = "ML Kit translator",
-                    icon = Icons.Default.Translate,
-                    tint = Color(0xFF0284C7),
-                    enabled = content.text.isNotBlank(),
-                    testTag = "pdf_long_press_translate"
-                ) {
-                    showExtractDialog = false
-                    translateSourceText = content.text
-                    showTranslationOverlay = true
-                    runTranslationForText(content.text, translateSourceLang, translateTargetLang)
-                },
                 LongPressActionItem(
                     id = "pdf_bookmark_page",
                     label = if (isBookmarked) "Remove Bookmark" else "Bookmark Page",

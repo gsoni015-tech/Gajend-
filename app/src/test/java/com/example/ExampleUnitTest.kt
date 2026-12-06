@@ -535,60 +535,6 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun textToSpeechHelper_detectsMultilingualLocalesAndChunksLongText() {
-    assertEquals(
-      "hi",
-      com.example.reader.TextToSpeechHelper.detectLocaleForText("भारत एक महान देश है और हिंदी भाषा सुंदर है।").language
-    )
-    assertEquals(
-      "en",
-      com.example.reader.TextToSpeechHelper.detectLocaleForText("Quarterly PDF analytics report overview.").language
-    )
-    assertEquals(
-      "bn",
-      com.example.reader.TextToSpeechHelper.detectLocaleForText("বাংলা লেখা সুন্দর").language
-    )
-    assertEquals("hi", com.example.reader.TextToSpeechHelper.localeForLanguageCode("hi").language)
-    assertEquals("mr", com.example.reader.TextToSpeechHelper.localeForLanguageCode("mr").language)
-    assertEquals("en", com.example.reader.TextToSpeechHelper.localeForLanguageCode("en").language)
-
-    val longDoc = buildString {
-      repeat(20) { idx ->
-        append("Sentence number $idx in English and हिन्दी भाषा। ")
-      }
-    }
-    val chunks = com.example.reader.TextToSpeechHelper.splitTextIntoChunks(longDoc, maxChunkLength = 150)
-    assertTrue(chunks.size >= 4)
-    assertTrue(chunks.all { it.isNotBlank() && it.length <= 150 })
-    assertTrue(chunks.joinToString(" ").contains("Sentence number 19"))
-  }
-
-  @Test
-  fun documentTranslator_detectsHeuristicsAndSplitsChunksSafely() {
-    assertEquals(
-      com.google.mlkit.nl.translate.TranslateLanguage.HINDI,
-      com.example.reader.DocumentTranslator.detectLanguageHeuristic("यह एक हिन्दी दस्तावेज़ है।")
-    )
-    assertEquals(
-      com.google.mlkit.nl.translate.TranslateLanguage.ENGLISH,
-      com.example.reader.DocumentTranslator.detectLanguageHeuristic("Welcome to Narayani PDF Reader.")
-    )
-    assertEquals(
-      "Auto Detect",
-      com.example.reader.DocumentTranslator.displayNameForCode(com.example.reader.DocumentTranslator.AUTO_DETECT_CODE)
-    )
-    assertEquals(
-      "Hindi",
-      com.example.reader.DocumentTranslator.displayNameForCode(com.google.mlkit.nl.translate.TranslateLanguage.HINDI)
-    )
-
-    val longBody = "First paragraph.\n\nSecond paragraph.\n\n" + "Word ".repeat(300)
-    val batches = com.example.reader.DocumentTranslator.splitForTranslation(longBody, maxChars = 400)
-    assertTrue(batches.size >= 3)
-    assertTrue(batches.all { it.isNotBlank() && it.length <= 400 })
-  }
-
-  @Test
   fun documentSearchUtils_matchesHindiEnglishNfcAndDiacritics() {
     // Query length rules: single Devanagari char searchable, single ASCII skipped
     assertTrue(com.example.pdf.text.DocumentSearchUtils.isSearchableQuery("अ"))

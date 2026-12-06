@@ -867,10 +867,8 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `translationOverlayCard and pdfBookmarksSheet render and trigger actions`() {
+  fun `pdfBookmarksSheet renders and triggers jump to bookmarked page`() {
     var jumpedToPage = -1
-    var copyCaptured = ""
-    var speakCaptured = ""
     val sampleBookmarks = listOf(
       com.example.data.local.BookmarkEntity(
         id = 1,
@@ -883,56 +881,19 @@ class ExampleRobolectricTest {
 
     composeTestRule.setContent {
       com.example.ui.theme.MyApplicationTheme {
-        androidx.compose.foundation.layout.Column {
-          com.example.ui.components.TranslationOverlayCard(
-            visible = true,
-            sourceLanguageCode = com.example.reader.DocumentTranslator.AUTO_DETECT_CODE,
-            targetLanguageCode = com.google.mlkit.nl.translate.TranslateLanguage.HINDI,
-            detectedSourceCode = com.google.mlkit.nl.translate.TranslateLanguage.ENGLISH,
-            sourceText = "Quarterly summary",
-            translatedText = "त्रैमासिक सारांश",
-            statusMessage = "",
-            isTranslating = false,
-            errorMessage = null,
-            pageLabel = "Page 1",
-            onSelectSourceLanguage = {},
-            onSelectTargetLanguage = {},
-            onSwapLanguages = {},
-            onTranslatePage = {},
-            onTranslateCustomText = {},
-            onSpeakTranslation = { text, lang -> speakCaptured = "$lang:$text" },
-            onCopyTranslation = { copyCaptured = it },
-            onDismiss = {}
-          )
-          com.example.ui.components.PdfBookmarksSheet(
-            visible = true,
-            documentTitle = "Sample.pdf",
-            currentPage = 3,
-            bookmarks = sampleBookmarks,
-            onSaveOrUpdateBookmark = { _, _ -> },
-            onDeleteBookmark = {},
-            onJumpToPage = { jumpedToPage = it },
-            onDismiss = {}
-          )
-        }
+        com.example.ui.components.PdfBookmarksSheet(
+          visible = true,
+          documentTitle = "Sample.pdf",
+          currentPage = 3,
+          bookmarks = sampleBookmarks,
+          onSaveOrUpdateBookmark = { _, _ -> },
+          onDeleteBookmark = {},
+          onJumpToPage = { jumpedToPage = it },
+          onDismiss = {}
+        )
       }
     }
     composeTestRule.waitForIdle()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("translation_overlay"),
-      useUnmergedTree = true
-    ).fetchSemanticsNode()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("translation_listen_button")
-    ).performClick()
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("translation_copy_button")
-    ).performClick()
-    composeTestRule.waitForIdle()
-    assertEquals("hi:त्रैमासिक सारांश", speakCaptured)
-    assertEquals("त्रैमासिक सारांश", copyCaptured)
 
     composeTestRule.onNode(
       androidx.compose.ui.test.hasTestTag("bookmark_item_page_7")
