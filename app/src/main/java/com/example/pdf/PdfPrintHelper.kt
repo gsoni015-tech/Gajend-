@@ -29,10 +29,17 @@ object PdfPrintHelper {
         val file = File(entity.path)
         when (entity.documentType) {
             DocumentType.PDF -> printPdf(context, file, entity.uriString, entity.title)
-            DocumentType.WORD -> OfficePrintHelper.printWordFile(context, file, entity.uriString, entity.title)
+            DocumentType.WORD, DocumentType.PPT, DocumentType.TEXT ->
+                OfficePrintHelper.printWordFile(
+                    context = context,
+                    file = file,
+                    uriString = entity.uriString,
+                    documentTitle = entity.title,
+                    documentType = entity.documentType
+                )
             DocumentType.EXCEL -> OfficePrintHelper.printExcelFile(context, file, entity.uriString, entity.title)
             DocumentType.OTHER -> {
-                Toast.makeText(context, "Printing is supported for PDF, Word, and Excel files", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Printing is supported for PDF, Word, Excel, PowerPoint, and Text files", Toast.LENGTH_SHORT).show()
             }
         }
     }

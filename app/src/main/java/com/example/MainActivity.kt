@@ -317,6 +317,8 @@ fun MainAppContent(
                 DocumentType.PDF -> AppAnalytics.SCREEN_PDF_VIEWER
                 DocumentType.WORD -> AppAnalytics.SCREEN_WORD_VIEWER
                 DocumentType.EXCEL -> AppAnalytics.SCREEN_EXCEL_VIEWER
+                DocumentType.PPT -> AppAnalytics.SCREEN_PPT_VIEWER
+                DocumentType.TEXT -> AppAnalytics.SCREEN_TEXT_VIEWER
                 DocumentType.OTHER -> AppAnalytics.SCREEN_PDF_VIEWER
             }
             is AppScreen.Editor -> AppAnalytics.SCREEN_PDF_EDITOR
@@ -379,7 +381,7 @@ fun MainAppContent(
                             initialPage = screen.initialPage
                         )
                     }
-                    DocumentType.WORD -> {
+                    DocumentType.WORD, DocumentType.PPT, DocumentType.TEXT -> {
                         WordViewerScreen(
                             entity = screen.entity,
                             onBack = { currentScreen = AppScreen.Main }

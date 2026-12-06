@@ -268,6 +268,288 @@ object OfficeDocumentHelper {
         )
     }
 
+    suspend fun parsePowerPointDocument(
+        file: File,
+        context: Context? = null,
+        uriString: String? = null
+    ): WordDocument = withContext(Dispatchers.IO) {
+        val paragraphs = mutableListOf<WordParagraph>()
+        val fileName = file.name.ifBlank { uriString?.substringAfterLast('/') ?: "Presentation" }
+        val isPptx = fileName.endsWith(".pptx", ignoreCase = true) ||
+            fileName.endsWith(".ppsx", ignoreCase = true) ||
+            (uriString != null && (uriString.contains("pptx", ignoreCase = true) || uriString.contains("ppsx", ignoreCase = true)))
+
+        val resolvedFile = getFileOrCopyToTemp(context, file, uriString, "ppt_temp")
+        if (isPptx && resolvedFile != null) {
+            try {
+                ZipFile(resolvedFile).use { zip ->
+                    val slideNumberRegex = Regex("^ppt/slides/slide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+                    val slideEntries = zip.entries().asSequence()
+                        .mapNotNull { entry ->
+                            val match = slideNumberRegex.matchEntire(entry.name) ?: return@mapNotNull null
+                            val slideNum = match.groupValues[1].toIntOrNull() ?: Int.MAX_VALUE
+                            slideNum to entry
+                        }
+                        .sortedBy { it.first }
+                        .toList()
+
+                    for ((slideNum, entry) in slideEntries) {
+                        val slideParagraphs = zip.getInputStream(entry).use { input ->
+                            parsePptxSlideXml(input)
+                        }
+                        if (slideParagraphs.isNotEmpty()) {
+                            paragraphs.add(
+                                WordParagraph(
+                                    text = "Slide $slideNum",
+                                    isHeading = true,
+                                    isBold = true,
+                                    detectedFont = AppFonts.SupportedFont.ENGLISH_OPEN_SANS
+                                )
+                            )
+                            paragraphs.addAll(slideParagraphs)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall back to ZipInputStream / binary extraction
+                try {
+                    val slideXmlMap = sortedMapOf<Int, ByteArray>()
+                    val slideNumberRegex = Regex("^ppt/slides/slide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+                    getInputStream(context, file, uriString)?.use { stream ->
+                        ZipInputStream(stream).use { zis ->
+                            var entry = zis.nextEntry
+                            while (entry != null) {
+                                val match = slideNumberRegex.matchEntire(entry.name)
+                                if (match != null) {
+                                    val slideNum = match.groupValues[1].toIntOrNull() ?: (slideXmlMap.size + 1)
+                                    slideXmlMap[slideNum] = zis.readBytes()
+                                }
+                                entry = zis.nextEntry
+                            }
+                        }
+                    }
+                    for ((slideNum, xmlBytes) in slideXmlMap) {
+                        val slideParagraphs = parsePptxSlideXml(ByteArrayInputStream(xmlBytes))
+                        if (slideParagraphs.isNotEmpty()) {
+                            paragraphs.add(
+                                WordParagraph(
+                                    text = "Slide $slideNum",
+                                    isHeading = true,
+                                    isBold = true,
+                                    detectedFont = AppFonts.SupportedFont.ENGLISH_OPEN_SANS
+                                )
+                            )
+                            paragraphs.addAll(slideParagraphs)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        var binaryDetectedFonts = emptyList<String>()
+        if (paragraphs.isEmpty()) {
+            try {
+                val bytes = resolvedFile?.readBytes() ?: getInputStream(context, file, uriString)?.readBytes()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    val extracted = extractCleanTextFromDocBytes(bytes)
+                    paragraphs.addAll(extracted.first)
+                    binaryDetectedFonts = extracted.second
+                }
+            } catch (e: Exception) {
+                paragraphs.add(WordParagraph("Error reading presentation: ${e.message}"))
+            }
+        }
+
+        if (paragraphs.isEmpty()) {
+            paragraphs.add(
+                WordParagraph("प्रेजेंटेशन में कोई पाठ्य सामग्री नहीं मिली (No slide text found). Use 'Open with' to view in PowerPoint or Slides.")
+            )
+        }
+
+        finalizeWordDocument(
+            title = file.nameWithoutExtension.ifBlank { "Presentation" },
+            paragraphs = paragraphs,
+            defaultFontName = null,
+            extraFontNames = binaryDetectedFonts
+        )
+    }
+
+    private fun parsePptxSlideXml(inputStream: InputStream): List<WordParagraph> {
+        val result = mutableListOf<WordParagraph>()
+        try {
+            val parser = Xml.newPullParser()
+            parser.setInput(inputStream, "UTF-8")
+
+            var eventType = parser.eventType
+            var insideParagraph = false
+            val currentParaText = StringBuilder()
+
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                when (eventType) {
+                    XmlPullParser.START_TAG -> {
+                        val localName = parser.name.substringAfter(':')
+                        when (localName) {
+                            "p" -> {
+                                insideParagraph = true
+                                currentParaText.clear()
+                            }
+                            "t" -> {
+                                if (insideParagraph) {
+                                    currentParaText.append(parser.nextText())
+                                }
+                            }
+                            "br" -> {
+                                if (insideParagraph) currentParaText.append("\n")
+                            }
+                            "tab" -> {
+                                if (insideParagraph) currentParaText.append("    ")
+                            }
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        val localName = parser.name.substringAfter(':')
+                        if (localName == "p" && insideParagraph) {
+                            val clean = currentParaText.toString().trim()
+                            if (clean.isNotEmpty()) {
+                                val detected = AppFonts.detectFontForText(
+                                    text = clean,
+                                    isKrutiLikely = KrutiDevConverter.isLikelyKrutiDev(clean)
+                                )
+                                result.add(
+                                    WordParagraph(
+                                        text = clean,
+                                        isHeading = false,
+                                        isBold = false,
+                                        detectedFont = detected
+                                    )
+                                )
+                            }
+                            insideParagraph = false
+                        }
+                    }
+                }
+                eventType = parser.next()
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
+    suspend fun parseTextDocument(
+        file: File,
+        context: Context? = null,
+        uriString: String? = null
+    ): WordDocument = withContext(Dispatchers.IO) {
+        val paragraphs = mutableListOf<WordParagraph>()
+        try {
+            val rawBytes = if (file.exists() && file.canRead()) {
+                file.readBytes()
+            } else {
+                getInputStream(context, file, uriString)?.use { it.readBytes() }
+            }
+
+            if (rawBytes != null && rawBytes.isNotEmpty()) {
+                val decoded = decodePlainTextBytes(rawBytes)
+                val lines = decoded.replace("\r\n", "\n").replace('\r', '\n').split('\n')
+                val buffer = StringBuilder()
+
+                fun flushBuffer() {
+                    val block = buffer.toString().trimEnd()
+                    buffer.clear()
+                    if (block.isNotBlank()) {
+                        val isMarkdownHeading = block.startsWith("#")
+                        val cleanText = if (isMarkdownHeading) block.trimStart('#').trim() else block
+                        if (cleanText.isNotEmpty()) {
+                            val detected = AppFonts.detectFontForText(
+                                text = cleanText,
+                                isKrutiLikely = KrutiDevConverter.isLikelyKrutiDev(cleanText)
+                            )
+                            paragraphs.add(
+                                WordParagraph(
+                                    text = cleanText,
+                                    isHeading = isMarkdownHeading,
+                                    isBold = isMarkdownHeading,
+                                    detectedFont = detected
+                                )
+                            )
+                        }
+                    }
+                }
+
+                for (line in lines) {
+                    if (line.isBlank()) {
+                        flushBuffer()
+                    } else if (line.trimStart().startsWith("#")) {
+                        flushBuffer()
+                        buffer.append(line.trim())
+                        flushBuffer()
+                    } else {
+                        if (buffer.isNotEmpty()) buffer.append('\n')
+                        buffer.append(line)
+                        if (buffer.length > 1400) {
+                            flushBuffer()
+                        }
+                    }
+                }
+                flushBuffer()
+            }
+        } catch (e: Exception) {
+            paragraphs.add(WordParagraph("Error reading text file: ${e.message}"))
+        }
+
+        if (paragraphs.isEmpty()) {
+            paragraphs.add(WordParagraph("(Empty text file)"))
+        }
+
+        finalizeWordDocument(
+            title = file.nameWithoutExtension.ifBlank { "Text Document" },
+            paragraphs = paragraphs,
+            defaultFontName = null,
+            extraFontNames = emptyList()
+        )
+    }
+
+    private fun decodePlainTextBytes(bytes: ByteArray): String {
+        return when {
+            bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() ->
+                String(bytes, 3, bytes.size - 3, StandardCharsets.UTF_8)
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() ->
+                String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16BE)
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() ->
+                String(bytes, 2, bytes.size - 2, StandardCharsets.UTF_16LE)
+            else -> String(bytes, StandardCharsets.UTF_8)
+        }
+    }
+
+    private fun finalizeWordDocument(
+        title: String,
+        paragraphs: List<WordParagraph>,
+        defaultFontName: String?,
+        extraFontNames: List<String>
+    ): WordDocument {
+        val fontFrequency = mutableMapOf<AppFonts.SupportedFont, Int>()
+        val rawFontNames = linkedSetOf<String>()
+        defaultFontName?.let { rawFontNames.add(it) }
+        rawFontNames.addAll(extraFontNames)
+
+        for (para in paragraphs) {
+            para.fontName?.let { rawFontNames.add(it) }
+            val weight = para.text.length.coerceAtLeast(1)
+            fontFrequency[para.detectedFont] = (fontFrequency[para.detectedFont] ?: 0) + weight
+        }
+
+        val combinedSample = paragraphs.take(12).joinToString(" ") { it.text }
+        val primaryFont = fontFrequency.maxByOrNull { it.value }?.key
+            ?: AppFonts.detectFontForText(combinedSample, rawFontNames.firstOrNull())
+
+        return WordDocument(
+            title = title,
+            paragraphs = paragraphs,
+            primaryDetectedFont = primaryFont,
+            detectedFontNames = rawFontNames.toList()
+        )
+    }
+
     private fun parseDocxStylesXml(inputStream: InputStream): DocxStyleInfo {
         var defaultFont: String? = null
         val styleFonts = mutableMapOf<String, String>()

@@ -124,6 +124,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.example.ads.AdMobBannerView
 import com.example.ads.AdMobManager
+import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
 import com.example.pdf.text.DocumentSearchUtils
@@ -352,7 +353,11 @@ fun WordViewerScreen(
 
     LaunchedEffect(entity.path, entity.uriString) {
         isLoading = true
-        doc = OfficeDocumentHelper.parseWordDocument(File(entity.path), context, entity.uriString)
+        doc = when (entity.documentType) {
+            DocumentType.PPT -> OfficeDocumentHelper.parsePowerPointDocument(File(entity.path), context, entity.uriString)
+            DocumentType.TEXT -> OfficeDocumentHelper.parseTextDocument(File(entity.path), context, entity.uriString)
+            else -> OfficeDocumentHelper.parseWordDocument(File(entity.path), context, entity.uriString)
+        }
         isLoading = false
     }
 
@@ -419,7 +424,14 @@ fun WordViewerScreen(
                             OutlinedTextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
-                                placeholder = { Text("Search in Word...", fontSize = 12.sp) },
+                                placeholder = {
+                                    val targetLabel = when (entity.documentType) {
+                                        DocumentType.PPT -> "Search in slides..."
+                                        DocumentType.TEXT -> "Search in text..."
+                                        else -> "Search in Word..."
+                                    }
+                                    Text(targetLabel, fontSize = 12.sp)
+                                },
                                 singleLine = true,
                                 textStyle = TextStyle(fontSize = 12.5.sp, color = TextPrimary),
                                 shape = RoundedCornerShape(14.dp),
@@ -588,7 +600,8 @@ fun WordViewerScreen(
                                         file = File(entity.path),
                                         uriString = entity.uriString,
                                         documentTitle = entity.title,
-                                        fontOverride = selectedFontOverride
+                                        fontOverride = selectedFontOverride,
+                                        documentType = entity.documentType
                                     )
                                 }
                             },
@@ -1661,10 +1674,16 @@ private fun openWordInExternalApp(context: Context, entity: PdfEntity) {
             return
         }
 
-        val mime = if (entity.title.endsWith(".doc", ignoreCase = true)) {
-            "application/msword"
-        } else {
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        val lowerTitle = entity.title.lowercase()
+        val mime = when {
+            lowerTitle.endsWith(".doc") -> "application/msword"
+            lowerTitle.endsWith(".rtf") -> "application/rtf"
+            lowerTitle.endsWith(".pptx") -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            lowerTitle.endsWith(".ppsx") -> "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+            lowerTitle.endsWith(".ppt") || lowerTitle.endsWith(".pps") -> "application/vnd.ms-powerpoint"
+            lowerTitle.endsWith(".md") -> "text/markdown"
+            lowerTitle.endsWith(".txt") || lowerTitle.endsWith(".log") -> "text/plain"
+            else -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         }
 
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -1672,7 +1691,7 @@ private fun openWordInExternalApp(context: Context, entity: PdfEntity) {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(Intent.createChooser(intent, "Open with Word or Docs"))
+        context.startActivity(Intent.createChooser(intent, "Open with external app"))
     } catch (e: Exception) {
         Toast.makeText(context, "Unable to open external app: ${e.message}", Toast.LENGTH_SHORT).show()
     }

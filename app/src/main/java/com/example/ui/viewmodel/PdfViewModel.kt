@@ -12,6 +12,7 @@ import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
 import com.example.data.local.SortPreferences
 import com.example.data.repository.PdfRepository
+import com.example.data.sync.StorageContentObserver
 import com.example.pdf.PdfToolsHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -34,6 +35,8 @@ enum class FileListTab(val title: String) {
     PDF("PDF"),
     WORD("Word"),
     EXCEL("Excel"),
+    PPT("PPT"),
+    TEXT("Text"),
     RECENT("Recent"),
     FAVORITES("Favorites")
 }
@@ -42,7 +45,9 @@ enum class RecentFilterMode(val title: String) {
     ALL("All"),
     PDF("PDFs"),
     WORD("Word"),
-    EXCEL("Excel")
+    EXCEL("Excel"),
+    PPT("PPT"),
+    TEXT("Text")
 }
 
 enum class SortGroup(val label: String) {
@@ -137,6 +142,15 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     val allBookmarks: StateFlow<List<BookmarkEntity>> = repository.allBookmarks
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val storageContentObserver = StorageContentObserver(
+        context = application,
+        onSyncRequested = { reason -> syncDocumentsFromObserver(reason) }
+    )
+
+    val isAutoSyncActive: StateFlow<Boolean> = storageContentObserver.isObserving
+    val autoSyncCount: StateFlow<Int> = storageContentObserver.syncEventsCount
+    val lastAutoSyncTimestamp: StateFlow<Long> = storageContentObserver.lastSyncTimestamp
+
     val isScanning = MutableStateFlow(false)
     val isProcessing = MutableStateFlow(false)
     val progressMessage = MutableStateFlow("")
@@ -188,6 +202,8 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             FileListTab.PDF -> pdfs.filter { it.documentType == DocumentType.PDF }
             FileListTab.WORD -> pdfs.filter { it.documentType == DocumentType.WORD }
             FileListTab.EXCEL -> pdfs.filter { it.documentType == DocumentType.EXCEL }
+            FileListTab.PPT -> pdfs.filter { it.documentType == DocumentType.PPT }
+            FileListTab.TEXT -> pdfs.filter { it.documentType == DocumentType.TEXT }
             FileListTab.RECENT -> pdfs.filter { it.lastOpenedTimestamp > 0 }
             FileListTab.FAVORITES -> pdfs.filter { it.isFavorite }
         }
@@ -207,6 +223,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             sortMode.value = sortPreferences.sortModeFlow.first()
         }
+        try {
+            storageContentObserver.register()
+        } catch (_: Throwable) {}
         viewModelScope.launch {
             isScanning.value = true
             try {
@@ -216,6 +235,18 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 isScanning.value = false
             }
         }
+    }
+
+    private suspend fun syncDocumentsFromObserver(@Suppress("UNUSED_PARAMETER") reason: String) {
+        try {
+            repository.autoFetchDeviceDocuments()
+            lastScanCompletedAtMs = System.currentTimeMillis()
+        } catch (_: Exception) {}
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        storageContentObserver.release()
     }
 
     fun setSortMode(mode: SortMode) {
@@ -230,7 +261,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshDocuments(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && (isScanning.value || (now - lastScanCompletedAtMs) < 15_000L)) {
+        if (!force && (isScanning.value || (now - lastScanCompletedAtMs) < 3_000L)) {
             return
         }
         viewModelScope.launch {
@@ -345,6 +376,8 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                         RecentFilterMode.PDF -> entity.documentType == DocumentType.PDF
                         RecentFilterMode.WORD -> entity.documentType == DocumentType.WORD
                         RecentFilterMode.EXCEL -> entity.documentType == DocumentType.EXCEL
+                        RecentFilterMode.PPT -> entity.documentType == DocumentType.PPT
+                        RecentFilterMode.TEXT -> entity.documentType == DocumentType.TEXT
                     }
                 }
                 .filter { entity ->

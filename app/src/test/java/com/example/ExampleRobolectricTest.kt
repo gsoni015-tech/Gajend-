@@ -933,4 +933,122 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     assertEquals(7, jumpedToPage)
   }
+
+  @Test
+  fun `repository scans all 5 document formats and StorageContentObserver syncs additions and deletions`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val dao = PdfDatabase.getInstance(context).pdfDao()
+    val repo = PdfRepository(context)
+
+    val docsDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
+    val pdfFile = File(docsDir, "Scan_Doc.pdf").apply { writeBytes("%PDF-1.4\n%%EOF".toByteArray()) }
+    val wordFile = File(docsDir, "Scan_Letter.docx").apply { writeBytes(ByteArray(256) { 2 }) }
+    val excelFile = File(docsDir, "Scan_Sheet.csv").apply { writeText("Name,Amount\nNarayani,100") }
+    val pptFile = File(docsDir, "Scan_Deck.pptx").apply { writeBytes(ByteArray(256) { 3 }) }
+    val txtFile = File(docsDir, "Scan_Notes.txt").apply { writeText("नमस्ते\nFirst plain text note.") }
+
+    var observerSyncCalls = 0
+    val observer = com.example.data.sync.StorageContentObserver(
+      context = context,
+      debounceMs = 0L,
+      onSyncRequested = {
+        observerSyncCalls += 1
+        repo.autoFetchDeviceDocuments()
+      }
+    )
+    observer.register()
+    assertEquals(true, observer.isObserving.value)
+    assertEquals(true, com.example.data.sync.StorageContentObserver.buildObservedUris().isNotEmpty())
+
+    // Trigger ContentObserver change when files are present
+    observer.dispatchContentChange(android.provider.MediaStore.Files.getContentUri("external"))
+    val deadlineMs = System.currentTimeMillis() + 3_000L
+    while (observer.syncEventsCount.value < 1 && System.currentTimeMillis() < deadlineMs) {
+      kotlinx.coroutines.delay(25L)
+    }
+    assertEquals(true, observerSyncCalls >= 1)
+
+    val indexed = dao.getAllPdfsList()
+    val indexedTitles = indexed.map { it.title }.toSet()
+    assertEquals(true, "Scan_Doc.pdf" in indexedTitles)
+    assertEquals(true, "Scan_Letter.docx" in indexedTitles)
+    assertEquals(true, "Scan_Sheet.csv" in indexedTitles)
+    assertEquals(true, "Scan_Deck.pptx" in indexedTitles)
+    assertEquals(true, "Scan_Notes.txt" in indexedTitles)
+
+    val pptByDao = dao.getDocumentsByType(com.example.data.local.DocumentType.PPT.name).first()
+    assertEquals(true, pptByDao.any { it.title == "Scan_Deck.pptx" })
+    val txtByDao = dao.getDocumentsByType(com.example.data.local.DocumentType.TEXT.name).first()
+    assertEquals(true, txtByDao.any { it.title == "Scan_Notes.txt" })
+
+    // Verify deletion on disk is synced automatically when ContentObserver fires
+    assertEquals(true, pptFile.delete())
+    observer.dispatchContentChange(android.provider.MediaStore.Files.getContentUri("external"))
+    val deleteDeadlineMs = System.currentTimeMillis() + 3_000L
+    while (observer.syncEventsCount.value < 2 && System.currentTimeMillis() < deleteDeadlineMs) {
+      kotlinx.coroutines.delay(25L)
+    }
+
+    val afterDeleteTitles = dao.getAllPdfsList().map { it.title }.toSet()
+    assertEquals(false, "Scan_Deck.pptx" in afterDeleteTitles)
+    assertEquals(true, "Scan_Notes.txt" in afterDeleteTitles)
+
+    observer.release()
+    assertEquals(false, observer.isObserving.value)
+    pdfFile.delete()
+    wordFile.delete()
+    excelFile.delete()
+    txtFile.delete()
+  }
+
+  @Test
+  fun `officeDocumentHelper parses PowerPoint slides and Unicode Text files`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val tempDir = File(context.cacheDir, "PptTextTest").apply { mkdirs() }
+
+    // 1. Create a valid minimal .pptx ZIP archive with 2 slides
+    val pptxFile = File(tempDir, "AnnualMeet.pptx")
+    java.util.zip.ZipOutputStream(pptxFile.outputStream()).use { zos ->
+      zos.putNextEntry(java.util.zip.ZipEntry("ppt/slides/slide1.xml"))
+      zos.write(
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <p:cSld><p:spTree><p:sp><p:txBody>
+            <a:p><a:r><a:t>Narayani Quarterly Review</a:t></a:r></a:p>
+          </p:txBody></p:sp></p:spTree></p:cSld>
+        </p:sld>""".trimIndent().toByteArray(Charsets.UTF_8)
+      )
+      zos.closeEntry()
+
+      zos.putNextEntry(java.util.zip.ZipEntry("ppt/slides/slide2.xml"))
+      zos.write(
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <p:cSld><p:spTree><p:sp><p:txBody>
+            <a:p><a:r><a:t>मुख्य बिंदु और लक्ष्य</a:t></a:r></a:p>
+          </p:txBody></p:sp></p:spTree></p:cSld>
+        </p:sld>""".trimIndent().toByteArray(Charsets.UTF_8)
+      )
+      zos.closeEntry()
+    }
+
+    val pptDoc = com.example.reader.OfficeDocumentHelper.parsePowerPointDocument(pptxFile, context, null)
+    val pptCombined = pptDoc.paragraphs.joinToString("\n") { it.text }
+    assertEquals(true, pptCombined.contains("Slide 1"))
+    assertEquals(true, pptCombined.contains("Narayani Quarterly Review"))
+    assertEquals(true, pptCombined.contains("Slide 2"))
+    assertEquals(true, pptCombined.contains("मुख्य बिंदु और लक्ष्य"))
+
+    // 2. Parse UTF-8 + BOM Hindi/Markdown text file
+    val txtFile = File(tempDir, "Guide.md")
+    val bomAndText = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+      "# अध्याय सारांश\nयह एक प्लेन टेक्स्ट फ़ाइल है।".toByteArray(Charsets.UTF_8)
+    txtFile.writeBytes(bomAndText)
+
+    val textDoc = com.example.reader.OfficeDocumentHelper.parseTextDocument(txtFile, context, null)
+    assertEquals(2, textDoc.paragraphs.size)
+    assertEquals(true, textDoc.paragraphs[0].isHeading)
+    assertEquals("अध्याय सारांश", textDoc.paragraphs[0].text)
+    assertEquals("यह एक प्लेन टेक्स्ट फ़ाइल है।", textDoc.paragraphs[1].text)
+  }
 }

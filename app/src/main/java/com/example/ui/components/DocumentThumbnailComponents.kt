@@ -38,6 +38,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Close
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Slideshow
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -139,6 +141,8 @@ fun DocumentThumbnailView(
         DocumentType.PDF -> BrandCrimson
         DocumentType.WORD -> BrandPrimary
         DocumentType.EXCEL -> Color(0xFF16A34A)
+        DocumentType.PPT -> Color(0xFFEA580C)
+        DocumentType.TEXT -> Color(0xFF0D9488)
         DocumentType.OTHER -> Color(0xFF6B7280)
     }
 
@@ -146,6 +150,8 @@ fun DocumentThumbnailView(
         DocumentType.PDF -> Icons.Default.PictureAsPdf
         DocumentType.WORD -> Icons.Default.Description
         DocumentType.EXCEL -> Icons.Default.TableChart
+        DocumentType.PPT -> Icons.Default.Slideshow
+        DocumentType.TEXT -> Icons.Default.Article
         DocumentType.OTHER -> Icons.Default.Description
     }
 
@@ -257,6 +263,8 @@ fun DocumentQuickPreviewBottomSheet(
         DocumentType.PDF -> BrandCrimson
         DocumentType.WORD -> BrandPrimary
         DocumentType.EXCEL -> Color(0xFF16A34A)
+        DocumentType.PPT -> Color(0xFFEA580C)
+        DocumentType.TEXT -> Color(0xFF0D9488)
         DocumentType.OTHER -> Color(0xFF6B7280)
     }
 
@@ -446,7 +454,9 @@ fun DocumentQuickPreviewBottomSheet(
                                             DocumentType.PDF -> Icons.Default.PictureAsPdf
                                             DocumentType.WORD -> Icons.Default.Description
                                             DocumentType.EXCEL -> Icons.Default.TableChart
-                                            else -> Icons.Default.Description
+                                            DocumentType.PPT -> Icons.Default.Slideshow
+                                            DocumentType.TEXT -> Icons.Default.Article
+                                            DocumentType.OTHER -> Icons.Default.Description
                                         },
                                         contentDescription = null,
                                         tint = iconColor,

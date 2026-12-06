@@ -22,6 +22,8 @@ object AppAnalytics {
     const val SCREEN_PDF_VIEWER = "pdf_viewer"
     const val SCREEN_WORD_VIEWER = "word_viewer"
     const val SCREEN_EXCEL_VIEWER = "excel_viewer"
+    const val SCREEN_PPT_VIEWER = "ppt_viewer"
+    const val SCREEN_TEXT_VIEWER = "text_viewer"
     const val SCREEN_PDF_EDITOR = "pdf_editor"
 
     private fun getAnalytics(context: Context): FirebaseAnalytics? {
@@ -62,6 +64,8 @@ object AppAnalytics {
             DocumentType.PDF -> "pdf"
             DocumentType.WORD -> "word"
             DocumentType.EXCEL -> "excel"
+            DocumentType.PPT -> "ppt"
+            DocumentType.TEXT -> "text"
             DocumentType.OTHER -> "other"
         }
     }

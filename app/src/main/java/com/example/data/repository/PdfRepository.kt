@@ -223,14 +223,18 @@ class PdfRepository(private val context: Context) {
             deduplicateDatabaseInternal()
 
             val currentEntities = dao.getAllPdfsList()
+            val existingByPath = HashMap<String, PdfEntity>(currentEntities.size * 2)
             val existingPaths = HashSet<String>(currentEntities.size * 2)
             val existingUris = HashSet<String>(currentEntities.size * 2)
             val existingBySignature = HashMap<String, PdfEntity>(currentEntities.size * 2)
 
             for (entity in currentEntities) {
+                existingByPath[entity.path] = entity
                 existingPaths.add(entity.path)
                 if (!entity.path.startsWith("content://")) {
-                    existingPaths.add(canonicalPathSafe(File(entity.path)))
+                    val canonical = canonicalPathSafe(File(entity.path))
+                    existingPaths.add(canonical)
+                    existingByPath.putIfAbsent(canonical, entity)
                 }
                 if (entity.uriString.isNotBlank()) {
                     existingUris.add(entity.uriString)
@@ -241,13 +245,37 @@ class PdfRepository(private val context: Context) {
             }
 
             val newEntities = LinkedHashMap<String, PdfEntity>()
+            val updatedEntities = LinkedHashMap<String, PdfEntity>()
             val pathsToDelete = linkedSetOf<String>()
+
+            fun isFileMetadataChanged(existing: PdfEntity, candidate: PdfEntity): Boolean {
+                return existing.sizeBytes != candidate.sizeBytes ||
+                    kotlin.math.abs(existing.lastModifiedTimestamp - candidate.lastModifiedTimestamp) > 1000L ||
+                    existing.fileType != candidate.fileType
+            }
 
             fun registerDiscoveredEntity(candidate: PdfEntity, isExternalFile: Boolean) {
                 val sig = fileSignature(candidate.title, candidate.sizeBytes)
                 val existingSigMatch = sig?.let { existingBySignature[it] }
+                val existingExact = existingByPath[candidate.path]
 
-                if (existingPaths.contains(candidate.path) || existingUris.contains(candidate.uriString)) {
+                if (existingExact != null) {
+                    if (isFileMetadataChanged(existingExact, candidate)) {
+                        val merged = mergeEntityMetadata(candidate, existingExact).copy(
+                            isFavorite = existingExact.isFavorite,
+                            lastOpenedTimestamp = existingExact.lastOpenedTimestamp,
+                            isLocked = existingExact.isLocked,
+                            password = existingExact.password
+                        )
+                        updatedEntities[merged.path] = merged
+                        PdfFastCacheManager.evictByEntity(context, existingExact)
+                    }
+                    return
+                }
+
+                if (existingPaths.contains(candidate.path) ||
+                    (candidate.uriString.isNotBlank() && existingUris.contains(candidate.uriString))
+                ) {
                     return
                 }
 
@@ -263,6 +291,7 @@ class PdfRepository(private val context: Context) {
                     newEntities.remove(existingSigMatch.path)
                     newEntities[upgraded.path] = upgraded
                     existingPaths.add(upgraded.path)
+                    existingByPath[upgraded.path] = upgraded
                     if (upgraded.uriString.isNotBlank()) existingUris.add(upgraded.uriString)
                     if (sig != null) existingBySignature[sig] = upgraded
                     return
@@ -275,11 +304,12 @@ class PdfRepository(private val context: Context) {
 
                 newEntities[candidate.path] = candidate
                 existingPaths.add(candidate.path)
+                existingByPath[candidate.path] = candidate
                 if (candidate.uriString.isNotBlank()) existingUris.add(candidate.uriString)
                 if (sig != null) existingBySignature.putIfAbsent(sig, candidate)
             }
 
-            // 1. Query Android MediaStore for all document types (PDF, Word, Excel, CSV)
+            // 1. Query Android MediaStore for all document types (PDF, Word, Excel, PowerPoint, Text)
             try {
                 val collectionUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -287,30 +317,44 @@ class PdfRepository(private val context: Context) {
                     MediaStore.Files.getContentUri("external")
                 }
 
-                val projection = arrayOf(
-                    MediaStore.Files.FileColumns._ID,
-                    MediaStore.Files.FileColumns.DATA,
-                    MediaStore.Files.FileColumns.DISPLAY_NAME,
-                    MediaStore.Files.FileColumns.SIZE,
-                    MediaStore.Files.FileColumns.DATE_MODIFIED,
-                    MediaStore.Files.FileColumns.MIME_TYPE
-                )
+                val projection = buildList {
+                    add(MediaStore.Files.FileColumns._ID)
+                    add(MediaStore.Files.FileColumns.DATA)
+                    add(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                    add(MediaStore.Files.FileColumns.SIZE)
+                    add(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                    add(MediaStore.Files.FileColumns.MIME_TYPE)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        add(MediaStore.MediaColumns.RELATIVE_PATH)
+                    }
+                }.toTypedArray()
 
-                val selection = "(${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.pdf' OR " +
-                        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.docx' OR " +
-                        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.doc' OR " +
-                        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.xlsx' OR " +
-                        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.xls' OR " +
-                        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.csv' OR " +
-                        "${MediaStore.Files.FileColumns.MIME_TYPE} = 'application/pdf' OR " +
-                        "${MediaStore.Files.FileColumns.MIME_TYPE} = 'application/msword' OR " +
-                        "${MediaStore.Files.FileColumns.MIME_TYPE} = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' OR " +
-                        "${MediaStore.Files.FileColumns.MIME_TYPE} = 'application/vnd.ms-excel' OR " +
-                        "${MediaStore.Files.FileColumns.MIME_TYPE} = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' OR " +
-                        "${MediaStore.Files.FileColumns.MIME_TYPE} = 'text/csv' OR " +
-                        "${MediaStore.Files.FileColumns.DATA} LIKE '%.pdf' OR " +
-                        "${MediaStore.Files.FileColumns.DATA} LIKE '%.docx' OR " +
-                        "${MediaStore.Files.FileColumns.DATA} LIKE '%.xlsx')"
+                val nameColSql = MediaStore.Files.FileColumns.DISPLAY_NAME
+                val dataColSql = MediaStore.Files.FileColumns.DATA
+                val mimeColSql = MediaStore.Files.FileColumns.MIME_TYPE
+
+                val selection = "(" +
+                    "$nameColSql LIKE '%.pdf' OR " +
+                    "$nameColSql LIKE '%.docx' OR $nameColSql LIKE '%.doc' OR $nameColSql LIKE '%.rtf' OR " +
+                    "$nameColSql LIKE '%.xlsx' OR $nameColSql LIKE '%.xls' OR $nameColSql LIKE '%.csv' OR " +
+                    "$nameColSql LIKE '%.pptx' OR $nameColSql LIKE '%.ppt' OR $nameColSql LIKE '%.ppsx' OR $nameColSql LIKE '%.pps' OR " +
+                    "$nameColSql LIKE '%.txt' OR $nameColSql LIKE '%.md' OR $nameColSql LIKE '%.log' OR " +
+                    "$mimeColSql = 'application/pdf' OR " +
+                    "$mimeColSql = 'application/msword' OR " +
+                    "$mimeColSql = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' OR " +
+                    "$mimeColSql = 'application/rtf' OR $mimeColSql = 'text/rtf' OR " +
+                    "$mimeColSql = 'application/vnd.ms-excel' OR " +
+                    "$mimeColSql = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' OR " +
+                    "$mimeColSql = 'text/csv' OR $mimeColSql = 'application/csv' OR " +
+                    "$mimeColSql = 'application/vnd.ms-powerpoint' OR " +
+                    "$mimeColSql = 'application/vnd.openxmlformats-officedocument.presentationml.presentation' OR " +
+                    "$mimeColSql = 'application/vnd.openxmlformats-officedocument.presentationml.slideshow' OR " +
+                    "$mimeColSql = 'text/plain' OR $mimeColSql = 'text/markdown' OR " +
+                    "$dataColSql LIKE '%.pdf' OR $dataColSql LIKE '%.docx' OR $dataColSql LIKE '%.doc' OR " +
+                    "$dataColSql LIKE '%.xlsx' OR $dataColSql LIKE '%.xls' OR $dataColSql LIKE '%.csv' OR " +
+                    "$dataColSql LIKE '%.pptx' OR $dataColSql LIKE '%.ppt' OR " +
+                    "$dataColSql LIKE '%.txt' OR $dataColSql LIKE '%.md'" +
+                    ")"
 
                 val sortOrder = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
 
@@ -326,6 +370,10 @@ class PdfRepository(private val context: Context) {
                     val nameCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
                     val sizeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
                     val modCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                    val mimeCol = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+                    val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    } else -1
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
@@ -334,6 +382,8 @@ class PdfRepository(private val context: Context) {
                         val displayName = if (nameCol >= 0) cursor.getString(nameCol) else null
                         val cursorSize = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
                         val modified = if (modCol >= 0) cursor.getLong(modCol) * 1000L else 0L
+                        val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+                        val relPath = if (relPathCol >= 0) cursor.getString(relPathCol) else null
 
                         val file = if (filePath.isNotBlank()) File(filePath) else null
                         var canAccess = false
@@ -359,12 +409,20 @@ class PdfRepository(private val context: Context) {
 
                         if (!canAccess) continue
 
-                        val resolvedTitle = displayName ?: file?.name ?: "Document_$id"
+                        var resolvedTitle = displayName ?: file?.name ?: "Document_$id"
                         if (resolvedTitle.startsWith(".")) continue // Skip trashed/pending hidden files
+                        if (!hasKnownDocumentExtension(resolvedTitle)) {
+                            extensionFromMimeType(mimeType)?.let { ext -> resolvedTitle += ext }
+                        }
+                        if (!hasKnownDocumentExtension(resolvedTitle)) continue
 
                         val hasRealFile = file != null && file.exists()
                         val effectivePath = if (hasRealFile) canonicalPathSafe(file!!) else contentUri.toString()
-                        val folderName = file?.parentFile?.name ?: "Storage"
+                        val folderFromRel = relPath
+                            ?.trimEnd('/')
+                            ?.substringAfterLast('/')
+                            ?.takeIf { it.isNotBlank() }
+                        val folderName = file?.parentFile?.name ?: folderFromRel ?: "Storage"
 
                         val entity = PdfEntity(
                             path = effectivePath,
@@ -381,20 +439,25 @@ class PdfRepository(private val context: Context) {
                 e.printStackTrace()
             }
 
-            // 2. Scan app-owned storage always; scan shared public directories directly only on pre-Q (Android 9 and below)
+            // 2. Scan app-owned storage always; scan shared public internal storage directories when readable
             val scanRoots = mutableListOf<File>()
             try {
                 scanRoots.add(File(context.filesDir, "NarayaniDocuments"))
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                val extRoot = try { Environment.getExternalStorageDirectory() } catch (_: Exception) { null }
+                val canReadExt = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                    (extRoot != null && extRoot.exists() && extRoot.canRead())
+                if (canReadExt) {
                     scanRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS))
                     scanRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS))
-                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "Download"))
-                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "Documents"))
-                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "DCIM"))
-                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Documents"))
-                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents"))
-                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "Telegram/Telegram Documents"))
-                    scanRoots.add(Environment.getExternalStorageDirectory())
+                    if (extRoot != null) {
+                        scanRoots.add(File(extRoot, "Download"))
+                        scanRoots.add(File(extRoot, "Documents"))
+                        scanRoots.add(File(extRoot, "DCIM"))
+                        scanRoots.add(File(extRoot, "WhatsApp/Media/WhatsApp Documents"))
+                        scanRoots.add(File(extRoot, "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents"))
+                        scanRoots.add(File(extRoot, "Telegram/Telegram Documents"))
+                        scanRoots.add(extRoot)
+                    }
                 }
             } catch (_: Exception) {}
 
@@ -403,7 +466,7 @@ class PdfRepository(private val context: Context) {
                 scanDirectoryRecursively(
                     dir = dir,
                     currentDepth = 0,
-                    maxDepth = 3,
+                    maxDepth = 4,
                     visitedDirs = visitedDirs,
                     onFileFound = { entity, isExternal ->
                         registerDiscoveredEntity(entity, isExternalFile = isExternal)
@@ -415,6 +478,9 @@ class PdfRepository(private val context: Context) {
                 pathsToDelete.chunked(500).forEach { chunk ->
                     dao.deletePdfsByPaths(chunk)
                 }
+            }
+            if (updatedEntities.isNotEmpty()) {
+                dao.insertPdfs(updatedEntities.values.toList())
             }
             if (newEntities.isNotEmpty()) {
                 dao.insertPdfs(newEntities.values.toList())
@@ -472,24 +538,25 @@ class PdfRepository(private val context: Context) {
         for (f in files) {
             if (f.name.startsWith(".")) continue
             if (f.isDirectory) {
-                scanDirectoryRecursively(f, currentDepth + 1, maxDepth, visitedDirs, onFileFound)
-            } else if (f.isFile && f.length() > 0) {
-                val nameLower = f.name.lowercase()
-                if (nameLower.endsWith(".pdf") || nameLower.endsWith(".docx") ||
-                    nameLower.endsWith(".doc") || nameLower.endsWith(".xlsx") ||
-                    nameLower.endsWith(".xls") || nameLower.endsWith(".csv")
-                ) {
-                    val fCanonical = canonicalPathSafe(f)
-                    val entity = PdfEntity(
-                        path = fCanonical,
-                        title = f.name,
-                        uriString = Uri.fromFile(f).toString(),
-                        sizeBytes = f.length(),
-                        lastModifiedTimestamp = f.lastModified(),
-                        folderName = dir.name
-                    )
-                    onFileFound(entity, !isNarayaniDir)
+                if (f.name.equals("Android", ignoreCase = true) && currentDepth == 0) {
+                    val waDocs = File(f, "media/com.whatsapp/WhatsApp/Media/WhatsApp Documents")
+                    if (waDocs.exists()) {
+                        scanDirectoryRecursively(waDocs, currentDepth + 1, maxDepth, visitedDirs, onFileFound)
+                    }
+                    continue
                 }
+                scanDirectoryRecursively(f, currentDepth + 1, maxDepth, visitedDirs, onFileFound)
+            } else if (f.isFile && f.length() > 0 && hasKnownDocumentExtension(f.name)) {
+                val fCanonical = canonicalPathSafe(f)
+                val entity = PdfEntity(
+                    path = fCanonical,
+                    title = f.name,
+                    uriString = Uri.fromFile(f).toString(),
+                    sizeBytes = f.length(),
+                    lastModifiedTimestamp = f.lastModified(),
+                    folderName = dir.name
+                )
+                onFileFound(entity, !isNarayaniDir)
             }
         }
     }
@@ -538,9 +605,11 @@ class PdfRepository(private val context: Context) {
 
     private fun hasKnownDocumentExtension(name: String): Boolean {
         val lower = name.lowercase()
-        return lower.endsWith(".pdf") || lower.endsWith(".docx") ||
-            lower.endsWith(".doc") || lower.endsWith(".xlsx") ||
-            lower.endsWith(".xls") || lower.endsWith(".csv")
+        return lower.endsWith(".pdf") ||
+            lower.endsWith(".docx") || lower.endsWith(".doc") || lower.endsWith(".rtf") ||
+            lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".csv") ||
+            lower.endsWith(".pptx") || lower.endsWith(".ppt") || lower.endsWith(".ppsx") || lower.endsWith(".pps") ||
+            lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".log")
     }
 
     private fun extensionFromMimeType(mimeType: String?): String? {
@@ -551,11 +620,17 @@ class PdfRepository(private val context: Context) {
                 mime == "text/pdf" || mime == "text/x-pdf" -> ".pdf"
             mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> ".docx"
             mime == "application/msword" || mime == "application/vnd.ms-word" -> ".doc"
+            mime == "application/rtf" || mime == "text/rtf" -> ".rtf"
             mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ||
                 mime == "application/vnd.ms-excel.sheet.macroenabled.12" -> ".xlsx"
             mime == "application/vnd.ms-excel" || mime == "application/msexcel" -> ".xls"
             mime == "text/csv" || mime == "text/comma-separated-values" ||
                 mime == "application/csv" -> ".csv"
+            mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> ".pptx"
+            mime == "application/vnd.openxmlformats-officedocument.presentationml.slideshow" -> ".ppsx"
+            mime == "application/vnd.ms-powerpoint" -> ".ppt"
+            mime == "text/markdown" || mime == "text/x-markdown" -> ".md"
+            mime == "text/plain" -> ".txt"
             else -> null
         }
     }
@@ -577,6 +652,7 @@ class PdfRepository(private val context: Context) {
                 java.util.zip.ZipFile(file).use { zip ->
                     if (zip.getEntry("word/document.xml") != null) return ".docx"
                     if (zip.getEntry("xl/workbook.xml") != null) return ".xlsx"
+                    if (zip.getEntry("ppt/presentation.xml") != null) return ".pptx"
                 }
             }
             if (read >= 4 &&
@@ -586,10 +662,10 @@ class PdfRepository(private val context: Context) {
                 val sample = ByteArray(minOf(file.length(), 65536L).toInt())
                 java.io.FileInputStream(file).use { it.read(sample) }
                 val textUtf16 = String(sample, Charsets.UTF_16LE)
-                return if (textUtf16.contains("Workbook") || textUtf16.contains("Worksheet")) {
-                    ".xls"
-                } else {
-                    ".doc"
+                return when {
+                    textUtf16.contains("Workbook") || textUtf16.contains("Worksheet") -> ".xls"
+                    textUtf16.contains("PowerPoint Document") -> ".ppt"
+                    else -> ".doc"
                 }
             }
         } catch (_: Exception) {}

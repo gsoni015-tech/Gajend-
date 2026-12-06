@@ -24,6 +24,7 @@ import android.text.TextPaint
 import android.text.style.ForegroundColorSpan
 import android.text.style.MetricAffectingSpan
 import android.widget.Toast
+import com.example.data.local.DocumentType
 import com.example.reader.ExcelDocument
 import com.example.reader.ExcelTableData
 import com.example.reader.OfficeDocumentHelper
@@ -85,7 +86,8 @@ object OfficePrintHelper {
         file: File,
         uriString: String? = null,
         documentTitle: String? = null,
-        fontOverride: AppFonts.SupportedFont? = null
+        fontOverride: AppFonts.SupportedFont? = null,
+        documentType: DocumentType = DocumentType.WORD
     ) {
         val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
         if (printManager == null) {
@@ -93,14 +95,15 @@ object OfficePrintHelper {
             return
         }
 
-        val printJobName = (documentTitle ?: file.nameWithoutExtension).ifBlank { "Word_Document" }
+        val printJobName = (documentTitle ?: file.nameWithoutExtension).ifBlank { "Document" }
         val adapter = WordPrintDocumentAdapter(
             context = context,
             preloadedDoc = null,
             file = file,
             uriString = uriString,
             documentName = printJobName,
-            fontOverride = fontOverride
+            fontOverride = fontOverride,
+            documentType = documentType
         )
 
         val printAttributes = PrintAttributes.Builder()
@@ -293,7 +296,8 @@ private class WordPrintDocumentAdapter(
     private val file: File?,
     private val uriString: String?,
     private val documentName: String,
-    private val fontOverride: AppFonts.SupportedFont?
+    private val fontOverride: AppFonts.SupportedFont?,
+    private val documentType: DocumentType = DocumentType.WORD
 ) : PrintDocumentAdapter() {
 
     private data class WordChunk(
@@ -339,7 +343,11 @@ private class WordPrintDocumentAdapter(
 
                 val doc = preloadedDoc ?: run {
                     val sourceFile = file ?: File("")
-                    OfficeDocumentHelper.parseWordDocument(sourceFile, context, uriString).also {
+                    when (documentType) {
+                        DocumentType.PPT -> OfficeDocumentHelper.parsePowerPointDocument(sourceFile, context, uriString)
+                        DocumentType.TEXT -> OfficeDocumentHelper.parseTextDocument(sourceFile, context, uriString)
+                        else -> OfficeDocumentHelper.parseWordDocument(sourceFile, context, uriString)
+                    }.also {
                         preloadedDoc = it
                     }
                 }

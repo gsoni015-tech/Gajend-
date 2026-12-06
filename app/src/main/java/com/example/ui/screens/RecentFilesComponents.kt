@@ -230,10 +230,7 @@ internal fun RecentDocumentCard(
                         },
                         leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) }
                     )
-                    if (entity.documentType == DocumentType.PDF ||
-                        entity.documentType == DocumentType.WORD ||
-                        entity.documentType == DocumentType.EXCEL
-                    ) {
+                    if (entity.documentType != DocumentType.OTHER) {
                         DropdownMenuItem(
                             text = { Text("Print") },
                             onClick = {
@@ -465,7 +462,9 @@ internal fun shareRecentDocument(context: Context, entity: PdfEntity) {
                 DocumentType.PDF -> "application/pdf"
                 DocumentType.WORD -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 DocumentType.EXCEL -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                else -> "*/*"
+                DocumentType.PPT -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                DocumentType.TEXT -> "text/plain"
+                DocumentType.OTHER -> "*/*"
             }
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

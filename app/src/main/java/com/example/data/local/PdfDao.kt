@@ -12,6 +12,12 @@ interface PdfDao {
     @Query("SELECT * FROM pdf_files ORDER BY lastModifiedTimestamp DESC")
     fun getAllPdfs(): Flow<List<PdfEntity>>
 
+    @Query("SELECT * FROM pdf_files WHERE fileType = :fileType ORDER BY lastModifiedTimestamp DESC")
+    fun getDocumentsByType(fileType: String): Flow<List<PdfEntity>>
+
+    @Query("SELECT COUNT(*) FROM pdf_files")
+    fun getTotalDocumentCount(): Flow<Int>
+
     @Query("SELECT * FROM pdf_files WHERE isFavorite = 1 ORDER BY lastModifiedTimestamp DESC")
     fun getFavoritePdfs(): Flow<List<PdfEntity>>
 

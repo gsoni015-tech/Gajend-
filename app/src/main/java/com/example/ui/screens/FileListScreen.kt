@@ -85,6 +85,7 @@ import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TableChart
 import android.os.Build
 import androidx.compose.material3.AlertDialog
@@ -277,6 +278,8 @@ fun FileListScreen(
     val sortScrollTrigger by viewModel.sortScrollTrigger.collectAsState()
 
     val isScanning by viewModel.isScanning.collectAsState()
+    val isAutoSyncActive by viewModel.isAutoSyncActive.collectAsState()
+    val autoSyncCount by viewModel.autoSyncCount.collectAsState()
     val isMultiSelectMode by viewModel.isMultiSelectMode.collectAsState()
     val selectedPaths by viewModel.selectedPaths.collectAsState()
     var hasPermission by remember { mutableStateOf(PermissionUtils.hasStoragePermission(context)) }
@@ -301,9 +304,7 @@ fun FileListScreen(
                 if (isNowGranted != wasGranted) {
                     hasPermission = isNowGranted
                 }
-                if (isNowGranted) {
-                    viewModel.refreshDocuments(force = !wasGranted)
-                }
+                viewModel.refreshDocuments(force = isNowGranted && !wasGranted)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -524,14 +525,42 @@ fun FileListScreen(
                                             contentScale = ContentScale.Crop
                                         )
                                         Spacer(modifier = Modifier.width(10.dp))
-                                        Text(
-                                            text = "Narayani PDF",
-                                            style = TextStyle(
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 17.sp,
-                                                color = TextPrimary
+                                        Column {
+                                            Text(
+                                                text = "Narayani PDF",
+                                                style = TextStyle(
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 16.sp,
+                                                    color = TextPrimary
+                                                )
                                             )
-                                        )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.testTag("auto_sync_status_badge")
+                                            ) {
+                                                Text(
+                                                    text = "${displayedItems.size} docs",
+                                                    fontSize = 10.sp,
+                                                    color = TextSecondary
+                                                )
+                                                if (isAutoSyncActive) {
+                                                    Spacer(modifier = Modifier.width(5.dp))
+                                                    Icon(
+                                                        imageVector = Icons.Default.Sync,
+                                                        contentDescription = "Background storage sync active",
+                                                        tint = Color(0xFF16A34A),
+                                                        modifier = Modifier.size(11.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(2.dp))
+                                                    Text(
+                                                        text = if (autoSyncCount > 0) "Synced" else "Auto-Sync",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = Color(0xFF16A34A)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
 
                                     // Right actions (Bookmarks, Refresh, Sort, Grid/List, Open Document)
@@ -624,16 +653,7 @@ fun FileListScreen(
 
                                         IconButton(
                                             onClick = {
-                                                filePicker.launch(
-                                                    arrayOf(
-                                                        "application/pdf",
-                                                        "application/msword",
-                                                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                                        "application/vnd.ms-excel",
-                                                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                                        "text/csv"
-                                                    )
-                                                )
+                                                filePicker.launch(SUPPORTED_DOCUMENT_MIME_TYPES)
                                             },
                                             modifier = Modifier
                                                 .size(36.dp)
@@ -819,16 +839,7 @@ fun FileListScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
                                         onClick = {
-                                            filePicker.launch(
-                                                arrayOf(
-                                                    "application/pdf",
-                                                    "application/msword",
-                                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                                    "application/vnd.ms-excel",
-                                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                                    "text/csv"
-                                                )
-                                            )
+                                            filePicker.launch(SUPPORTED_DOCUMENT_MIME_TYPES)
                                         },
                                         colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
                                         shape = RoundedCornerShape(8.dp)
@@ -1536,10 +1547,7 @@ fun DocumentItemCard(
                                 },
                                 leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) }
                             )
-                            if (entity.documentType == DocumentType.PDF ||
-                                entity.documentType == DocumentType.WORD ||
-                                entity.documentType == DocumentType.EXCEL
-                            ) {
+                            if (entity.documentType != DocumentType.OTHER) {
                                 DropdownMenuItem(
                                     text = { Text("Print") },
                                     onClick = {
@@ -1802,6 +1810,21 @@ fun DocumentGridItemCard(
     }
 }
 
+private val SUPPORTED_DOCUMENT_MIME_TYPES = arrayOf(
+    "application/pdf",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/rtf",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "text/csv",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+    "text/plain",
+    "text/markdown"
+)
+
 private fun shareDocument(context: Context, entity: PdfEntity) {
     try {
         val file = File(entity.path)
@@ -1811,7 +1834,9 @@ private fun shareDocument(context: Context, entity: PdfEntity) {
                 DocumentType.PDF -> "application/pdf"
                 DocumentType.WORD -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
                 DocumentType.EXCEL -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                else -> "*/*"
+                DocumentType.PPT -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                DocumentType.TEXT -> "text/plain"
+                DocumentType.OTHER -> "*/*"
             }
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

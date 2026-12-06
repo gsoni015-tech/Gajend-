@@ -659,4 +659,77 @@ class ExampleUnitTest {
     assertEquals(1, englishMatches.size)
     assertEquals(1, englishMatches.first().pageNumber)
   }
+
+  @Test
+  fun documentType_resolvesPdfWordExcelPowerPointAndTextExtensions() {
+    assertEquals(
+      com.example.data.local.DocumentType.PDF,
+      com.example.data.local.DocumentType.resolve("/storage/emulated/0/Download/bill.PDF", "bill.PDF")
+    )
+    assertEquals(
+      com.example.data.local.DocumentType.WORD,
+      com.example.data.local.DocumentType.resolve("/docs/letter.docx", "letter.docx")
+    )
+    assertEquals(
+      com.example.data.local.DocumentType.WORD,
+      com.example.data.local.DocumentType.resolve("/docs/memo.rtf", "memo.rtf")
+    )
+    assertEquals(
+      com.example.data.local.DocumentType.EXCEL,
+      com.example.data.local.DocumentType.resolve("/docs/budget.xlsx", "budget.xlsx")
+    )
+    assertEquals(
+      com.example.data.local.DocumentType.EXCEL,
+      com.example.data.local.DocumentType.resolve("/docs/data.csv", "data.csv")
+    )
+    assertEquals(
+      com.example.data.local.DocumentType.PPT,
+      com.example.data.local.DocumentType.resolve("/docs/deck.pptx", "deck.pptx")
+    )
+    assertEquals(
+      com.example.data.local.DocumentType.PPT,
+      com.example.data.local.DocumentType.resolve("/docs/slides.ppsx", "slides.ppsx")
+    )
+    assertEquals(
+      com.example.data.local.DocumentType.TEXT,
+      com.example.data.local.DocumentType.resolve("/docs/notes.txt", "notes.txt")
+    )
+    assertEquals(
+      com.example.data.local.DocumentType.TEXT,
+      com.example.data.local.DocumentType.resolve("/docs/readme.md", "readme.md")
+    )
+    assertEquals("ppt", com.example.analytics.AppAnalytics.normalizeDocTypeLabel(com.example.data.local.DocumentType.PPT))
+    assertEquals("text", com.example.analytics.AppAnalytics.normalizeDocTypeLabel(com.example.data.local.DocumentType.TEXT))
+
+    val recentPpt = com.example.data.local.PdfEntity(
+      path = "/docs/pitch.pptx",
+      title = "pitch.pptx",
+      uriString = "file:///docs/pitch.pptx",
+      sizeBytes = 500L,
+      lastModifiedTimestamp = 1_000L,
+      lastOpenedTimestamp = 6_000L
+    )
+    val recentTxt = com.example.data.local.PdfEntity(
+      path = "/docs/todo.txt",
+      title = "todo.txt",
+      uriString = "file:///docs/todo.txt",
+      sizeBytes = 120L,
+      lastModifiedTimestamp = 1_000L,
+      lastOpenedTimestamp = 8_000L
+    )
+    assertEquals(
+      listOf("pitch.pptx"),
+      com.example.ui.viewmodel.PdfViewModel.filterRecentEntities(
+        listOf(recentPpt, recentTxt),
+        com.example.ui.viewmodel.RecentFilterMode.PPT
+      ).map { it.title }
+    )
+    assertEquals(
+      listOf("todo.txt"),
+      com.example.ui.viewmodel.PdfViewModel.filterRecentEntities(
+        listOf(recentPpt, recentTxt),
+        com.example.ui.viewmodel.RecentFilterMode.TEXT
+      ).map { it.title }
+    )
+  }
 }
