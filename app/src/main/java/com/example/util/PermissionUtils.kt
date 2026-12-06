@@ -2,27 +2,23 @@ package com.example.util
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.Settings
-import androidx.core.content.ContextCompat
 
 object PermissionUtils {
     /**
-     * On Android 13+ (API 33+), documents are accessed via MediaStore / SAF without broad storage permissions
-     * and images use the zero-permission Android Photo Picker.
-     * On Android 7-12 (API 24-32), READ_EXTERNAL_STORAGE enables optional MediaStore document discovery.
+     * Document-only storage access check (no media/photo runtime permissions):
+     * - On Android 11+ (API 30+), checks All Files Access (Environment.isExternalStorageManager()).
+     * - On Android 7-10 (API 24-29), avoids media runtime popups and relies on app/SAF document access.
      */
     fun hasStoragePermission(context: Context): Boolean {
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
             } else {
-                ContextCompat.checkSelfPermission(
-                    context,
-                    android.Manifest.permission.READ_EXTERNAL_STORAGE
-                ) == PackageManager.PERMISSION_GRANTED
+                true
             }
         } catch (_: Throwable) {
             false
@@ -30,32 +26,56 @@ object PermissionUtils {
     }
 
     /**
-     * Returns true only when direct java.io.File reads across shared external storage are available
-     * (Android 9 / API 28 and below with READ_EXTERNAL_STORAGE granted).
+     * Returns true when direct java.io.File reads across shared external storage are permitted
+     * via Android 11+ All Files / Document Access (MANAGE_EXTERNAL_STORAGE).
      */
     fun hasLegacyDirectFileAccess(context: Context): Boolean {
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
             } else {
-                ContextCompat.checkSelfPermission(
-                    context,
-                    android.Manifest.permission.READ_EXTERNAL_STORAGE
-                ) == PackageManager.PERMISSION_GRANTED
+                false
             }
         } catch (_: Throwable) {
             false
         }
     }
 
-    fun requestStoragePermission(context: Context, onRequestStandard: (Array<String>) -> Unit) {
-        val perms = getStandardPermissions()
-        if (perms.isNotEmpty()) {
-            onRequestStandard(perms)
+    fun requiresDocumentAccessGrant(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    }
+
+    fun requestStoragePermission(context: Context, onRequestStandard: (Array<String>) -> Unit = {}) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            openStorageAccessSettings(context)
+        } else {
+            val perms = getStandardPermissions()
+            if (perms.isNotEmpty()) {
+                onRequestStandard(perms)
+            }
         }
     }
 
     fun openStorageAccessSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {
+                try {
+                    val fallbackIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(fallbackIntent)
+                    return
+                } catch (_: Exception) {
+                }
+            }
+        }
         openAppDetailsSettings(context)
     }
 
@@ -71,15 +91,9 @@ object PermissionUtils {
         }
     }
 
-    fun getStandardPermissions(): Array<String> {
-        val permissions = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
-            permissions.add(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            permissions.add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-        }
-        return permissions.toTypedArray()
-    }
+    /**
+     * Returns empty array — legacy media permissions (READ_EXTERNAL_STORAGE / WRITE_EXTERNAL_STORAGE)
+     * are completely removed so the OS never prompts for photos/media access.
+     */
+    fun getStandardPermissions(): Array<String> = emptyArray()
 }
-

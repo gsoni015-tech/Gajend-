@@ -220,13 +220,11 @@ class PdfRepository(private val context: Context) {
 
     suspend fun autoFetchDeviceDocuments() = withContext(Dispatchers.IO) {
         scanMutex.withLock {
-            deduplicateDatabaseInternal()
-
             val currentEntities = dao.getAllPdfsList()
-            val existingByPath = HashMap<String, PdfEntity>(currentEntities.size * 2)
-            val existingPaths = HashSet<String>(currentEntities.size * 2)
-            val existingUris = HashSet<String>(currentEntities.size * 2)
-            val existingBySignature = HashMap<String, PdfEntity>(currentEntities.size * 2)
+            val existingByPath = HashMap<String, PdfEntity>(currentEntities.size * 2 + 16)
+            val existingPaths = HashSet<String>(currentEntities.size * 2 + 16)
+            val existingUris = HashSet<String>(currentEntities.size * 2 + 16)
+            val existingBySignature = HashMap<String, PdfEntity>(currentEntities.size * 2 + 16)
 
             for (entity in currentEntities) {
                 existingByPath[entity.path] = entity
@@ -244,9 +242,44 @@ class PdfRepository(private val context: Context) {
                 }
             }
 
-            val newEntities = LinkedHashMap<String, PdfEntity>()
-            val updatedEntities = LinkedHashMap<String, PdfEntity>()
+            val pendingNew = LinkedHashMap<String, PdfEntity>()
+            val pendingUpdated = LinkedHashMap<String, PdfEntity>()
             val pathsToDelete = linkedSetOf<String>()
+            val alreadyDeletedPaths = HashSet<String>()
+            val firstWarmCandidates = ArrayList<PdfEntity>(5)
+            var didInitialFlush = false
+
+            suspend fun flushDiscoveredBatches(force: Boolean = false) {
+                val threshold = if (!didInitialFlush) 20 else 80
+                if (!force && pendingNew.size < threshold && pendingUpdated.size < threshold) {
+                    return
+                }
+                if (pathsToDelete.isNotEmpty()) {
+                    val deleteCopy = pathsToDelete.toList()
+                    alreadyDeletedPaths.addAll(deleteCopy)
+                    pathsToDelete.clear()
+                    deleteCopy.chunked(500).forEach { chunk ->
+                        dao.deletePdfsByPaths(chunk)
+                    }
+                }
+                if (pendingUpdated.isNotEmpty()) {
+                    val updatedCopy = pendingUpdated.values.toList()
+                    pendingUpdated.clear()
+                    dao.insertPdfs(updatedCopy)
+                }
+                if (pendingNew.isNotEmpty()) {
+                    val newCopy = pendingNew.values.toList()
+                    pendingNew.clear()
+                    dao.insertPdfs(newCopy)
+                    didInitialFlush = true
+                    if (firstWarmCandidates.size < 5) {
+                        for (item in newCopy) {
+                            if (firstWarmCandidates.size >= 5) break
+                            firstWarmCandidates.add(item)
+                        }
+                    }
+                }
+            }
 
             fun isFileMetadataChanged(existing: PdfEntity, candidate: PdfEntity): Boolean {
                 return existing.sizeBytes != candidate.sizeBytes ||
@@ -267,7 +300,7 @@ class PdfRepository(private val context: Context) {
                             isLocked = existingExact.isLocked,
                             password = existingExact.password
                         )
-                        updatedEntities[merged.path] = merged
+                        pendingUpdated[merged.path] = merged
                         PdfFastCacheManager.evictByEntity(context, existingExact)
                     }
                     return
@@ -288,8 +321,8 @@ class PdfRepository(private val context: Context) {
                     if (isPrivateStorageImport(existingSigMatch)) {
                         try { File(existingSigMatch.path).delete() } catch (_: Exception) {}
                     }
-                    newEntities.remove(existingSigMatch.path)
-                    newEntities[upgraded.path] = upgraded
+                    pendingNew.remove(existingSigMatch.path)
+                    pendingNew[upgraded.path] = upgraded
                     existingPaths.add(upgraded.path)
                     existingByPath[upgraded.path] = upgraded
                     if (upgraded.uriString.isNotBlank()) existingUris.add(upgraded.uriString)
@@ -302,14 +335,50 @@ class PdfRepository(private val context: Context) {
                     return
                 }
 
-                newEntities[candidate.path] = candidate
+                pendingNew[candidate.path] = candidate
                 existingPaths.add(candidate.path)
                 existingByPath[candidate.path] = candidate
                 if (candidate.uriString.isNotBlank()) existingUris.add(candidate.uriString)
                 if (sig != null) existingBySignature.putIfAbsent(sig, candidate)
             }
 
-            // 1. Query Android MediaStore for all document types (PDF, Word, Excel, PowerPoint, Text)
+            // Stage 1 (Instant): Scan app documents and primary user document folders first, then flush immediately
+            val extRoot = try { Environment.getExternalStorageDirectory() } catch (_: Exception) { null }
+            val canReadExt = PermissionUtils.hasLegacyDirectFileAccess(context) ||
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                (extRoot != null && extRoot.exists() && extRoot.canRead())
+
+            val priorityRoots = mutableListOf<File>()
+            try {
+                priorityRoots.add(File(context.filesDir, "NarayaniDocuments"))
+                if (canReadExt) {
+                    priorityRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS))
+                    priorityRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS))
+                    if (extRoot != null) {
+                        priorityRoots.add(File(extRoot, "Download"))
+                        priorityRoots.add(File(extRoot, "Documents"))
+                        priorityRoots.add(File(extRoot, "WhatsApp/Media/WhatsApp Documents"))
+                        priorityRoots.add(File(extRoot, "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents"))
+                        priorityRoots.add(File(extRoot, "Telegram/Telegram Documents"))
+                    }
+                }
+            } catch (_: Exception) {}
+
+            val visitedDirs = HashSet<String>()
+            for (dir in priorityRoots) {
+                scanDirectoryRecursively(
+                    dir = dir,
+                    currentDepth = 0,
+                    maxDepth = 4,
+                    visitedDirs = visitedDirs,
+                    onFileFound = { entity, isExternal ->
+                        registerDiscoveredEntity(entity, isExternalFile = isExternal)
+                    }
+                )
+            }
+            flushDiscoveredBatches(force = true)
+
+            // Stage 2 (Fast MediaStore Document Query): Avoid per-row Binder openAssetFileDescriptor IPC
             try {
                 val collectionUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -377,7 +446,6 @@ class PdfRepository(private val context: Context) {
 
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(idCol)
-                        val contentUri = ContentUris.withAppendedId(collectionUri, id)
                         val filePath = if (dataCol >= 0) cursor.getString(dataCol) ?: "" else ""
                         val displayName = if (nameCol >= 0) cursor.getString(nameCol) else null
                         val cursorSize = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
@@ -386,38 +454,27 @@ class PdfRepository(private val context: Context) {
                         val relPath = if (relPathCol >= 0) cursor.getString(relPathCol) else null
 
                         val file = if (filePath.isNotBlank()) File(filePath) else null
-                        var canAccess = false
-                        var sizeBytes = cursorSize
-
-                        if (file != null && file.exists() && file.canRead()) {
-                            canAccess = true
-                            if (sizeBytes <= 0L) sizeBytes = file.length()
-                        } else {
-                            try {
-                                context.contentResolver.openAssetFileDescriptor(contentUri, "r")?.use { afd ->
-                                    canAccess = true
-                                    if (sizeBytes <= 0L) sizeBytes = afd.length
-                                }
-                            } catch (e: Exception) {
-                                try {
-                                    context.contentResolver.openInputStream(contentUri)?.use {
-                                        canAccess = true
-                                    }
-                                } catch (_: Exception) {}
-                            }
+                        val hasRealReadableFile = file != null && file.exists() && file.canRead()
+                        val sizeBytes = when {
+                            cursorSize > 0L -> cursorSize
+                            hasRealReadableFile -> file!!.length()
+                            else -> 0L
                         }
-
-                        if (!canAccess) continue
+                        if (!hasRealReadableFile && sizeBytes <= 0L) continue
 
                         var resolvedTitle = displayName ?: file?.name ?: "Document_$id"
-                        if (resolvedTitle.startsWith(".")) continue // Skip trashed/pending hidden files
+                        if (resolvedTitle.startsWith(".")) continue
                         if (!hasKnownDocumentExtension(resolvedTitle)) {
                             extensionFromMimeType(mimeType)?.let { ext -> resolvedTitle += ext }
                         }
                         if (!hasKnownDocumentExtension(resolvedTitle)) continue
 
-                        val hasRealFile = file != null && file.exists()
-                        val effectivePath = if (hasRealFile) canonicalPathSafe(file!!) else contentUri.toString()
+                        val contentUri = ContentUris.withAppendedId(collectionUri, id)
+                        val effectivePath = if (hasRealReadableFile) {
+                            canonicalPathSafe(file!!)
+                        } else {
+                            contentUri.toString()
+                        }
                         val folderFromRel = relPath
                             ?.trimEnd('/')
                             ?.substringAfterLast('/')
@@ -432,39 +489,21 @@ class PdfRepository(private val context: Context) {
                             lastModifiedTimestamp = if (modified > 0) modified else (file?.lastModified() ?: System.currentTimeMillis()),
                             folderName = folderName
                         )
-                        registerDiscoveredEntity(entity, isExternalFile = hasRealFile)
+                        registerDiscoveredEntity(entity, isExternalFile = hasRealReadableFile)
+                        if (pendingNew.size >= 50) {
+                            flushDiscoveredBatches(force = false)
+                        }
                     }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
+            flushDiscoveredBatches(force = true)
 
-            // 2. Scan app-owned storage always; scan shared public internal storage directories when readable
-            val scanRoots = mutableListOf<File>()
-            try {
-                scanRoots.add(File(context.filesDir, "NarayaniDocuments"))
-                val extRoot = try { Environment.getExternalStorageDirectory() } catch (_: Exception) { null }
-                val canReadExt = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-                    (extRoot != null && extRoot.exists() && extRoot.canRead())
-                if (canReadExt) {
-                    scanRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS))
-                    scanRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS))
-                    if (extRoot != null) {
-                        scanRoots.add(File(extRoot, "Download"))
-                        scanRoots.add(File(extRoot, "Documents"))
-                        scanRoots.add(File(extRoot, "DCIM"))
-                        scanRoots.add(File(extRoot, "WhatsApp/Media/WhatsApp Documents"))
-                        scanRoots.add(File(extRoot, "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents"))
-                        scanRoots.add(File(extRoot, "Telegram/Telegram Documents"))
-                        scanRoots.add(extRoot)
-                    }
-                }
-            } catch (_: Exception) {}
-
-            val visitedDirs = HashSet<String>()
-            for (dir in scanRoots) {
+            // Stage 3: Remaining shared storage subdirectories (skipping DCIM/media folders)
+            if (canReadExt && extRoot != null) {
                 scanDirectoryRecursively(
-                    dir = dir,
+                    dir = extRoot,
                     currentDepth = 0,
                     maxDepth = 4,
                     visitedDirs = visitedDirs,
@@ -472,39 +511,27 @@ class PdfRepository(private val context: Context) {
                         registerDiscoveredEntity(entity, isExternalFile = isExternal)
                     }
                 )
+                flushDiscoveredBatches(force = true)
             }
 
-            if (pathsToDelete.isNotEmpty()) {
-                pathsToDelete.chunked(500).forEach { chunk ->
-                    dao.deletePdfsByPaths(chunk)
-                }
-            }
-            if (updatedEntities.isNotEmpty()) {
-                dao.insertPdfs(updatedEntities.values.toList())
-            }
-            if (newEntities.isNotEmpty()) {
-                dao.insertPdfs(newEntities.values.toList())
-                newEntities.values.take(10).forEach { entity ->
-                    PdfFastCacheManager.warmCacheAsync(context, entity)
-                }
-            }
+            // Stage 4: Background deduplication, deleted-file pruning, and cache warm-up
+            deduplicateDatabaseInternal()
 
-            // Detect files deleted externally from Device Gallery / File Manager / Downloads
             val hasMediaStoreReadAccess = PermissionUtils.hasStoragePermission(context)
-            val hasLegacyDirectFs = PermissionUtils.hasLegacyDirectFileAccess(context)
+            val hasDirectFs = PermissionUtils.hasLegacyDirectFileAccess(context)
             val appFilesCanonical = canonicalPathSafe(context.filesDir)
             val appCacheCanonical = canonicalPathSafe(context.cacheDir)
             val missingPaths = mutableListOf<String>()
 
             for (existing in currentEntities) {
-                if (existing.path in pathsToDelete) continue
+                if (existing.path in alreadyDeletedPaths || existing.path in pathsToDelete) continue
                 val canVerify = if (existing.path.startsWith("content://")) {
                     hasMediaStoreReadAccess
                 } else {
                     val canonical = canonicalPathSafe(File(existing.path))
                     canonical.startsWith(appFilesCanonical) ||
                         canonical.startsWith(appCacheCanonical) ||
-                        hasLegacyDirectFs ||
+                        hasDirectFs ||
                         (File(existing.path).parentFile?.let { it.exists() && it.canRead() } == true)
                 }
                 if (canVerify && !isEntityAccessible(existing)) {
@@ -517,6 +544,10 @@ class PdfRepository(private val context: Context) {
                 missingPaths.chunked(500).forEach { chunk ->
                     dao.deletePdfsByPaths(chunk)
                 }
+            }
+
+            firstWarmCandidates.forEach { entity ->
+                PdfFastCacheManager.warmCacheAsync(context, entity)
             }
         }
     }
@@ -536,21 +567,24 @@ class PdfRepository(private val context: Context) {
         val isNarayaniDir = dirCanonical.startsWith(narayaniDirCanonical)
 
         for (f in files) {
-            if (f.name.startsWith(".")) continue
+            val name = f.name
+            if (name.startsWith(".")) continue
             if (f.isDirectory) {
-                if (f.name.equals("Android", ignoreCase = true) && currentDepth == 0) {
+                val lowerName = name.lowercase()
+                if (lowerName == "android" && currentDepth == 0) {
                     val waDocs = File(f, "media/com.whatsapp/WhatsApp/Media/WhatsApp Documents")
                     if (waDocs.exists()) {
                         scanDirectoryRecursively(waDocs, currentDepth + 1, maxDepth, visitedDirs, onFileFound)
                     }
                     continue
                 }
+                if (lowerName in SKIPPED_MEDIA_AND_SYSTEM_DIRS) continue
                 scanDirectoryRecursively(f, currentDepth + 1, maxDepth, visitedDirs, onFileFound)
-            } else if (f.isFile && f.length() > 0 && hasKnownDocumentExtension(f.name)) {
+            } else if (f.isFile && f.length() > 0 && hasKnownDocumentExtension(name)) {
                 val fCanonical = canonicalPathSafe(f)
                 val entity = PdfEntity(
                     path = fCanonical,
-                    title = f.name,
+                    title = name,
                     uriString = Uri.fromFile(f).toString(),
                     sizeBytes = f.length(),
                     lastModifiedTimestamp = f.lastModified(),
@@ -559,6 +593,36 @@ class PdfRepository(private val context: Context) {
                 onFileFound(entity, !isNarayaniDir)
             }
         }
+    }
+
+    private companion object {
+        val SKIPPED_MEDIA_AND_SYSTEM_DIRS = setOf(
+            "dcim",
+            "pictures",
+            "movies",
+            "music",
+            "alarms",
+            "notifications",
+            "ringtones",
+            "podcasts",
+            "audiobooks",
+            "thumbnails",
+            "cache",
+            "temp",
+            "tmp",
+            "lost.dir",
+            "whatsapp images",
+            "whatsapp video",
+            "whatsapp audio",
+            "whatsapp voice notes",
+            "whatsapp video notes",
+            "whatsapp stickers",
+            "whatsapp animated gifs",
+            "whatsapp profile photos",
+            "telegram images",
+            "telegram video",
+            "telegram audio"
+        )
     }
 
     private fun resolveRealFilePathFromUri(uri: Uri): String? {

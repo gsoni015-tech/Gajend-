@@ -1,13 +1,22 @@
-# Add project specific ProGuard / R8 rules here.
+# R8 / ProGuard optimization rules for Narayani PDF Reader
+
 # Keep stacktrace metadata cleanly readable while shrinking and obfuscating release builds
 -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions,Deprecated
 -renamesourcefileattribute SourceFile
 
-# Preserve BuildConfig so BuildConfig.DEBUG remains accurate in release & debug
+# Strip verbose, debug, info, and warning Log calls in release builds to shrink DEX and avoid string allocations
+-assumenosideeffects class android.util.Log {
+    public static boolean isLoggable(java.lang.String, int);
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+    public static int w(...);
+}
+
+# Preserve BuildConfig flags (e.g. ENABLE_DIRECT_APK_UPDATE, VERSION_CODE, VERSION_NAME)
 -keep class com.example.BuildConfig { *; }
 
-# Keep Kotlin reflection metadata & enums intact
--keep class kotlin.Metadata { *; }
+# Keep Kotlin enums intact
 -keepclassmembers enum * {
     public static **[] values();
     public static ** valueOf(java.lang.String);
@@ -19,61 +28,23 @@
 -keepclassmembers class kotlinx.coroutines.android.AndroidExceptionPreHandler { *; }
 -dontwarn kotlinx.coroutines.**
 
-# Kotlin Serialization (if used directly or transitively)
--dontwarn kotlinx.serialization.**
--keepattributes *Annotation*,InnerClasses
--if @kotlinx.serialization.Serializable class **
--keepclassmembers class <1> {
-    static <1>$Companion Companion;
-    kotlinx.serialization.KSerializer serializer(...);
-}
--keep,includedescriptorclasses class com.example.**$$serializer { *; }
-
-# Google Mobile Ads (AdMob) - keep manager and banner state alongside bundled consumer rules
--keep class com.example.ads.AdMobManager { *; }
--keep class com.example.ads.BannerAdState { *; }
-
-# @Keep annotations (Firestore @IgnoreExtraProperties, CloudDocument, AppReleaseConfig, etc.)
+# @Keep annotations (covers AppReleaseConfig and any reflection-preserved types)
 -keep @androidx.annotation.Keep class * { *; }
 -keepclassmembers class * {
     @androidx.annotation.Keep *;
 }
 
-# App Data Models (Drive Sync, Room Entities, Update Config, PDF Editor/Render Models, Ads State)
--keep class com.example.data.cloud.** { *; }
--keep class com.example.data.local.** { *; }
--keep class com.example.update.AppReleaseConfig { *; }
--keep class com.example.update.UpdateCheckState { *; }
--keep class com.example.update.UpdateCheckState$* { *; }
--keep class com.example.pdf.DrawingPoint { *; }
--keep class com.example.pdf.DrawingStroke { *; }
--keep class com.example.pdf.TextAnnotation { *; }
--keep class com.example.pdf.SignatureAnnotation { *; }
--keep class com.example.pdf.StampType { *; }
--keep class com.example.pdf.StampAnnotation { *; }
--keep class com.example.pdf.WatermarkConfig { *; }
--keep class com.example.pdf.PageEditState { *; }
--keep class com.example.pdf.render.PdfPageRenderState { *; }
--keep class com.example.pdf.render.PdfRenderConfig { *; }
--keep class com.example.ads.BannerAdState { *; }
--keep class com.example.notifications.NarayaniFirebaseMessagingService { *; }
--keep class com.example.notifications.NotificationUiState { *; }
--keep class com.example.analytics.AppAnalytics { *; }
+# Room Database & Entities/DAOs (targeted instead of keeping entire data package)
+-keep class * extends androidx.room.RoomDatabase
+-keep @androidx.room.Entity class *
+-keep @androidx.room.Dao class *
+-dontwarn androidx.room.paging.**
 
-# Google Sign-In / Credential Manager / Play Services Auth
--keep class androidx.credentials.** { *; }
--keep class com.google.android.libraries.identity.googleid.** { *; }
+# Manifest-registered Firebase Messaging service
+-keep class com.example.notifications.NarayaniFirebaseMessagingService { *; }
+
+# Google Play Services / Ads / ML Kit / OkHttp benign warnings
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn javax.annotation.**
-
-# OkHttp / Okio / Retrofit / Moshi
 -dontwarn okhttp3.**
 -dontwarn okio.**
--dontwarn retrofit2.**
--keepclasseswithmembers class * {
-    @retrofit2.http.* <methods>;
-}
--keep class com.squareup.moshi.** { *; }
--keepclassmembers class * {
-    @com.squareup.moshi.Json *;
-}

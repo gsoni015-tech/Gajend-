@@ -759,11 +759,18 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `permissionUtils minimizes storage permissions on modern Android and Play Store update dialog routes to Play Store`() {
+  fun `permissionUtils uses document-only storage access without media permissions and Play Store update dialog routes to Play Store`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
-    assertEquals(true, com.example.util.PermissionUtils.hasStoragePermission(context))
-    assertEquals(false, com.example.util.PermissionUtils.hasLegacyDirectFileAccess(context))
     assertEquals(0, com.example.util.PermissionUtils.getStandardPermissions().size)
+    assertEquals(true, com.example.util.PermissionUtils.requiresDocumentAccessGrant())
+    assertEquals(
+      android.os.Environment.isExternalStorageManager(),
+      com.example.util.PermissionUtils.hasStoragePermission(context)
+    )
+    assertEquals(
+      android.os.Environment.isExternalStorageManager(),
+      com.example.util.PermissionUtils.hasLegacyDirectFileAccess(context)
+    )
 
     var playStoreOpened = false
     composeTestRule.setContent {

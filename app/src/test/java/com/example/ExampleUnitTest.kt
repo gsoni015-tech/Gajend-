@@ -732,4 +732,14 @@ class ExampleUnitTest {
       ).map { it.title }
     )
   }
+
+  @Test
+  fun permissionUtils_excludesMediaRuntimePermissions() {
+    val perms = com.example.util.PermissionUtils.getStandardPermissions().toList()
+    assertTrue(perms.isEmpty())
+    assertFalse(perms.contains("android.permission.READ_EXTERNAL_STORAGE"))
+    assertFalse(perms.contains("android.permission.WRITE_EXTERNAL_STORAGE"))
+    assertFalse(perms.contains("android.permission.READ_MEDIA_IMAGES"))
+    assertFalse(perms.contains("android.permission.READ_MEDIA_VIDEO"))
+  }
 }

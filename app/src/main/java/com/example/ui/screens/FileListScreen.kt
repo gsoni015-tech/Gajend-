@@ -87,7 +87,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TableChart
-import android.os.Build
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
@@ -283,7 +282,6 @@ fun FileListScreen(
     val isMultiSelectMode by viewModel.isMultiSelectMode.collectAsState()
     val selectedPaths by viewModel.selectedPaths.collectAsState()
     var hasPermission by remember { mutableStateOf(PermissionUtils.hasStoragePermission(context)) }
-    var hasRequestedLegacyPermission by remember { mutableStateOf(false) }
 
     BackHandler(enabled = isMultiSelectMode) {
         viewModel.exitMultiSelectMode()
@@ -311,28 +309,10 @@ fun FileListScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissionsMap ->
-        val anyGranted = permissionsMap.values.any { it }
-        val isGranted = anyGranted || PermissionUtils.hasStoragePermission(context)
-        hasPermission = isGranted
-        if (isGranted) {
-            viewModel.refreshDocuments(force = true)
-        }
-    }
-
     LaunchedEffect(Unit) {
         val granted = PermissionUtils.hasStoragePermission(context)
         hasPermission = granted
         viewModel.refreshDocuments(force = false)
-        if (!granted && !hasRequestedLegacyPermission) {
-            val perms = PermissionUtils.getStandardPermissions()
-            if (perms.isNotEmpty()) {
-                hasRequestedLegacyPermission = true
-                permissionLauncher.launch(perms)
-            }
-        }
     }
 
     var showRenameDialogFor by remember { mutableStateOf<PdfEntity?>(null) }
@@ -709,12 +689,13 @@ fun FileListScreen(
                     .fillMaxSize()
                     .widthIn(max = 860.dp)
             ) {
-                // Optional legacy scan banner (shown only on Android 12 and below if READ_EXTERNAL_STORAGE was denied)
-                if (!hasPermission && Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+                // Document access prompt on Android 11+ when All Files permission is not granted yet
+                if (!hasPermission && PermissionUtils.requiresDocumentAccessGrant()) {
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
+                            .testTag("document_access_banner"),
                         shape = RoundedCornerShape(10.dp),
                         color = Color(0xFFEFF6FF),
                         border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFBFDBFE))
@@ -732,13 +713,13 @@ fun FileListScreen(
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Auto-Scan Optional",
+                                    text = "Document Access Permission",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
                                     color = BrandPrimary
                                 )
                                 Text(
-                                    text = "Allow storage read to auto-scan Downloads, or use Browse Folder anytime.",
+                                    text = "Allow document access to fetch PDF, Word, Excel, PPT & Text files automatically.",
                                     fontSize = 11.sp,
                                     color = TextSecondary,
                                     lineHeight = 14.sp
@@ -746,16 +727,13 @@ fun FileListScreen(
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             Button(
-                                onClick = {
-                                    val perms = PermissionUtils.getStandardPermissions()
-                                    if (perms.isNotEmpty()) {
-                                        permissionLauncher.launch(perms)
-                                    }
-                                },
+                                onClick = { PermissionUtils.openStorageAccessSettings(context) },
                                 colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
                                 shape = RoundedCornerShape(8.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp)
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .testTag("grant_document_access_button")
                             ) {
                                 Text("Allow", fontSize = 11.sp)
                             }
@@ -837,21 +815,32 @@ fun FileListScreen(
                                 )
                                 Spacer(modifier = Modifier.height(14.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (!hasPermission && PermissionUtils.requiresDocumentAccessGrant()) {
+                                        Button(
+                                            onClick = { PermissionUtils.openStorageAccessSettings(context) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.testTag("empty_grant_document_access_button")
+                                        ) {
+                                            Text("Allow Access", fontSize = 13.sp)
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = { viewModel.refreshDocuments(force = true) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                                            shape = RoundedCornerShape(8.dp)
+                                        ) {
+                                            Text("Scan Storage", fontSize = 13.sp)
+                                        }
+                                    }
                                     Button(
                                         onClick = {
                                             filePicker.launch(SUPPORTED_DOCUMENT_MIME_TYPES)
                                         },
-                                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
-                                        shape = RoundedCornerShape(8.dp)
-                                    ) {
-                                        Text("Browse Folder", fontSize = 13.sp)
-                                    }
-                                    Button(
-                                        onClick = { viewModel.refreshDocuments(force = true) },
                                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4B5563)),
                                         shape = RoundedCornerShape(8.dp)
                                     ) {
-                                        Text("Scan Storage", fontSize = 13.sp)
+                                        Text("Browse Folder", fontSize = 13.sp)
                                     }
                                 }
                             }

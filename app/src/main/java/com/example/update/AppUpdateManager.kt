@@ -12,8 +12,6 @@ import androidx.annotation.Keep
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.analytics.AppAnalytics
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.IgnoreExtraProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,7 +33,6 @@ import java.net.URI
 import java.util.concurrent.TimeUnit
 
 @Keep
-@IgnoreExtraProperties
 data class AppReleaseConfig(
     val latestVersionCode: Long = 0L,
     val latestVersionName: String = "",
@@ -491,15 +488,6 @@ object AppUpdateManager {
         return when (error) {
             is TimeoutCancellationException ->
                 "Update check timed out. Please check your internet connection or check Google Play Store."
-            is FirebaseFirestoreException -> when (error.code) {
-                FirebaseFirestoreException.Code.PERMISSION_DENIED ->
-                    "Update server access denied. Please try updating from Google Play Store."
-                FirebaseFirestoreException.Code.UNAVAILABLE,
-                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
-                    "Unable to reach update server. Please check your internet connection."
-                else ->
-                    "Unable to check for updates right now (${error.code.name})."
-            }
             else ->
                 "Unable to check for updates right now. Please check your internet connection."
         }
