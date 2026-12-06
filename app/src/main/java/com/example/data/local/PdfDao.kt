@@ -67,6 +67,12 @@ interface PdfDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBookmark(bookmark: BookmarkEntity)
 
+    @Query("UPDATE pdf_bookmarks SET title = :title, timestamp = :timestamp WHERE pdfPath = :pdfPath AND pageNumber = :page")
+    suspend fun updateBookmarkTitle(pdfPath: String, page: Int, title: String, timestamp: Long = System.currentTimeMillis())
+
+    @Query("SELECT * FROM pdf_bookmarks WHERE pdfPath = :pdfPath AND pageNumber = :page LIMIT 1")
+    suspend fun getBookmark(pdfPath: String, page: Int): BookmarkEntity?
+
     @Query("DELETE FROM pdf_bookmarks WHERE pdfPath = :pdfPath AND pageNumber = :page")
     suspend fun deleteBookmark(pdfPath: String, page: Int)
 

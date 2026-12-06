@@ -757,4 +757,180 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     assertEquals(com.example.ui.viewmodel.FileListTab.PDF, selectedTabState.value)
   }
+
+  @Test
+  fun `permissionUtils minimizes storage permissions on modern Android and Play Store update dialog routes to Play Store`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    assertEquals(true, com.example.util.PermissionUtils.hasStoragePermission(context))
+    assertEquals(false, com.example.util.PermissionUtils.hasLegacyDirectFileAccess(context))
+    assertEquals(0, com.example.util.PermissionUtils.getStandardPermissions().size)
+
+    var playStoreOpened = false
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        com.example.ui.components.AppUpdateDialog(
+          state = com.example.update.UpdateCheckState.UpToDate(
+            currentVersionCode = 1L,
+            currentVersionName = "1.0",
+            isPlayStoreManaged = true
+          ),
+          visible = true,
+          onStartDownload = {},
+          onInstallApk = {},
+          onOpenInstallPermission = {},
+          onOpenInBrowser = {},
+          onDismiss = {},
+          onOpenPlayStore = { playStoreOpened = true }
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("app_update_play_store_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(true, playStoreOpened)
+  }
+
+  @Test
+  fun `drive JSON update shows release notes and triggers download action`() {
+    val parsedJson = com.example.update.AppUpdateManager.parseDriveUpdateText(
+      rawBody = """
+        {
+          "versionCode": 2,
+          "versionName": "1.1",
+          "downloadUrl": "https://example.com/narayani-v1.1.apk",
+          "releaseNotes": "- Smooth zoom scroll\n- Faster PDF loading",
+          "forceUpdate": false
+        }
+      """.trimIndent()
+    )
+    assertEquals(2L, parsedJson?.latestVersionCode)
+    assertEquals("1.1", parsedJson?.latestVersionName)
+
+    var downloadedRelease: com.example.update.AppReleaseConfig? = null
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        com.example.ui.components.AppUpdateDialog(
+          state = com.example.update.UpdateCheckState.UpdateAvailable(
+            release = parsedJson!!,
+            currentVersionCode = 1L,
+            currentVersionName = "1.0"
+          ),
+          visible = true,
+          onStartDownload = { downloadedRelease = it },
+          onInstallApk = {},
+          onOpenInstallPermission = {},
+          onOpenInBrowser = {},
+          onDismiss = {}
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("app_update_now_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals("https://example.com/narayani-v1.1.apk", downloadedRelease?.apkUrl)
+  }
+
+  @Test
+  fun `repository bookmark CRUD saves updates and removes PDF page bookmarks`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val dao = PdfDatabase.getInstance(context).pdfDao()
+    val repo = PdfRepository(context)
+    val pdfPath = "/storage/emulated/0/Download/HindiSample.pdf"
+
+    repo.saveOrUpdateBookmark(pdfPath, page = 4, title = "अध्याय 1: परिचय")
+    val saved = dao.getBookmark(pdfPath, 4)
+    assertNotNull(saved)
+    assertEquals("अध्याय 1: परिचय", saved!!.title)
+
+    repo.saveOrUpdateBookmark(pdfPath, page = 4, title = "महत्वपूर्ण पृष्ठ")
+    val updated = dao.getBookmark(pdfPath, 4)
+    assertEquals("महत्वपूर्ण पृष्ठ", updated?.title)
+
+    val pageBookmarks = repo.getBookmarksForPdf(pdfPath).first()
+    assertEquals(1, pageBookmarks.size)
+    assertEquals(4, pageBookmarks.first().pageNumber)
+
+    repo.removeBookmark(pdfPath, 4)
+    val afterRemove = repo.getBookmarksForPdf(pdfPath).first()
+    assertEquals(0, afterRemove.size)
+  }
+
+  @Test
+  fun `translationOverlayCard and pdfBookmarksSheet render and trigger actions`() {
+    var jumpedToPage = -1
+    var copyCaptured = ""
+    var speakCaptured = ""
+    val sampleBookmarks = listOf(
+      com.example.data.local.BookmarkEntity(
+        id = 1,
+        pdfPath = "/docs/sample.pdf",
+        pageNumber = 7,
+        title = "महत्वपूर्ण सारांश",
+        timestamp = 1_700_000_000_000L
+      )
+    )
+
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        androidx.compose.foundation.layout.Column {
+          com.example.ui.components.TranslationOverlayCard(
+            visible = true,
+            sourceLanguageCode = com.example.reader.DocumentTranslator.AUTO_DETECT_CODE,
+            targetLanguageCode = com.google.mlkit.nl.translate.TranslateLanguage.HINDI,
+            detectedSourceCode = com.google.mlkit.nl.translate.TranslateLanguage.ENGLISH,
+            sourceText = "Quarterly summary",
+            translatedText = "त्रैमासिक सारांश",
+            statusMessage = "",
+            isTranslating = false,
+            errorMessage = null,
+            pageLabel = "Page 1",
+            onSelectSourceLanguage = {},
+            onSelectTargetLanguage = {},
+            onSwapLanguages = {},
+            onTranslatePage = {},
+            onTranslateCustomText = {},
+            onSpeakTranslation = { text, lang -> speakCaptured = "$lang:$text" },
+            onCopyTranslation = { copyCaptured = it },
+            onDismiss = {}
+          )
+          com.example.ui.components.PdfBookmarksSheet(
+            visible = true,
+            documentTitle = "Sample.pdf",
+            currentPage = 3,
+            bookmarks = sampleBookmarks,
+            onSaveOrUpdateBookmark = { _, _ -> },
+            onDeleteBookmark = {},
+            onJumpToPage = { jumpedToPage = it },
+            onDismiss = {}
+          )
+        }
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("translation_overlay"),
+      useUnmergedTree = true
+    ).fetchSemanticsNode()
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("translation_listen_button")
+    ).performClick()
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("translation_copy_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals("hi:त्रैमासिक सारांश", speakCaptured)
+    assertEquals("त्रैमासिक सारांश", copyCaptured)
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("bookmark_item_page_7")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(7, jumpedToPage)
+  }
 }

@@ -59,6 +59,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckCircle
@@ -67,6 +68,7 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.SortByAlpha
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.ViewList
+import com.example.ui.components.AllSavedBookmarksDialog
 import com.example.ui.components.DocumentThumbnailView
 import com.example.ui.components.DocumentQuickPreviewBottomSheet
 import androidx.compose.material.icons.Icons
@@ -267,6 +269,8 @@ fun FileListScreen(
 ) {
     val context = LocalContext.current
     val displayedItems by viewModel.displayedItems.collectAsState()
+    val allPdfs by viewModel.allPdfs.collectAsState()
+    val allBookmarks by viewModel.allBookmarks.collectAsState()
     val selectedTab by viewModel.selectedTab.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val sortMode by viewModel.sortMode.collectAsState()
@@ -276,7 +280,7 @@ fun FileListScreen(
     val isMultiSelectMode by viewModel.isMultiSelectMode.collectAsState()
     val selectedPaths by viewModel.selectedPaths.collectAsState()
     var hasPermission by remember { mutableStateOf(PermissionUtils.hasStoragePermission(context)) }
-    var showPermissionRationaleDialog by remember { mutableStateOf(false) }
+    var hasRequestedLegacyPermission by remember { mutableStateOf(false) }
 
     BackHandler(enabled = isMultiSelectMode) {
         viewModel.exitMultiSelectMode()
@@ -320,13 +324,12 @@ fun FileListScreen(
     LaunchedEffect(Unit) {
         val granted = PermissionUtils.hasStoragePermission(context)
         hasPermission = granted
-        if (granted) {
-            viewModel.refreshDocuments(force = false)
-        } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                showPermissionRationaleDialog = true
-            } else {
-                permissionLauncher.launch(PermissionUtils.getStandardPermissions())
+        viewModel.refreshDocuments(force = false)
+        if (!granted && !hasRequestedLegacyPermission) {
+            val perms = PermissionUtils.getStandardPermissions()
+            if (perms.isNotEmpty()) {
+                hasRequestedLegacyPermission = true
+                permissionLauncher.launch(perms)
             }
         }
     }
@@ -336,6 +339,7 @@ fun FileListScreen(
     var showDeleteConfirmFor by remember { mutableStateOf<PdfEntity?>(null) }
     var showMultiDeleteConfirmDialog by remember { mutableStateOf(false) }
     var showSortSheet by remember { mutableStateOf(false) }
+    var showAllBookmarksDialog by remember { mutableStateOf(false) }
     var previewEntityForSheet by remember { mutableStateOf<PdfEntity?>(null) }
     var isGridView by remember { mutableStateOf(false) }
 
@@ -530,20 +534,46 @@ fun FileListScreen(
                                         )
                                     }
 
-                                    // Right actions (Refresh, Sort, Grid/List, Open Document)
+                                    // Right actions (Bookmarks, Refresh, Sort, Grid/List, Open Document)
                                     Row(verticalAlignment = Alignment.CenterVertically) {
+
+                                        Box(contentAlignment = Alignment.Center) {
+                                            IconButton(
+                                                onClick = { showAllBookmarksDialog = true },
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .testTag("library_bookmarks_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Bookmarks,
+                                                    contentDescription = "Saved Bookmarks",
+                                                    tint = if (allBookmarks.isNotEmpty()) BrandCrimson else BrandPrimary,
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                            if (allBookmarks.isNotEmpty()) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(top = 5.dp, end = 5.dp)
+                                                        .size(6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(BrandCrimson)
+                                                )
+                                            }
+                                        }
 
                                         IconButton(
                                             onClick = { viewModel.refreshDocuments(force = true) },
                                             modifier = Modifier
-                                                .size(36.dp)
+                                                .size(34.dp)
                                                 .testTag("refresh_documents_button")
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.Refresh,
                                                 contentDescription = "Scan Storage",
                                                 tint = BrandPrimary,
-                                                modifier = Modifier.size(20.dp)
+                                                modifier = Modifier.size(19.dp)
                                             )
                                         }
 
@@ -659,60 +689,59 @@ fun FileListScreen(
                     .fillMaxSize()
                     .widthIn(max = 860.dp)
             ) {
-                // Permission Banner (if not granted)
-                if (!hasPermission) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    color = Color(0xFFFEF2F2),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFFECACA))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                // Optional legacy scan banner (shown only on Android 12 and below if READ_EXTERNAL_STORAGE was denied)
+                if (!hasPermission && Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFEFF6FF),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFBFDBFE))
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.FolderOpen,
-                            contentDescription = null,
-                            tint = BrandCrimson,
-                            modifier = Modifier.size(26.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Storage Permission Needed",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                color = BrandCrimson
-                            )
-                            Text(
-                                text = "Allow storage permission to automatically scan all documents from memory.",
-                                fontSize = 11.sp,
-                                color = TextSecondary,
-                                lineHeight = 14.sp
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Button(
-                            onClick = {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                    PermissionUtils.openStorageAccessSettings(context)
-                                } else {
-                                    permissionLauncher.launch(PermissionUtils.getStandardPermissions())
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson),
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.height(32.dp)
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Grant", fontSize = 11.sp)
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = BrandPrimary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-Scan Optional",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = BrandPrimary
+                                )
+                                Text(
+                                    text = "Allow storage read to auto-scan Downloads, or use Browse Folder anytime.",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Button(
+                                onClick = {
+                                    val perms = PermissionUtils.getStandardPermissions()
+                                    if (perms.isNotEmpty()) {
+                                        permissionLauncher.launch(perms)
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("Allow", fontSize = 11.sp)
+                            }
                         }
                     }
                 }
-            }
 
             // Scanning indicator
             if (isScanning) {
@@ -764,46 +793,6 @@ fun FileListScreen(
                                     fontWeight = FontWeight.Medium
                                 )
                             }
-                        } else if (!hasPermission) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.padding(24.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.FolderOpen,
-                                    contentDescription = null,
-                                    tint = BrandCrimson,
-                                    modifier = Modifier.size(56.dp)
-                                )
-                                Spacer(modifier = Modifier.height(12.dp))
-                                Text(
-                                    text = "Permission Required to Auto-Scan",
-                                    fontWeight = FontWeight.Bold,
-                                    color = TextPrimary,
-                                    fontSize = 16.sp
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = "Please allow storage permission to automatically scan and load files from device memory.",
-                                    color = TextSecondary,
-                                    fontSize = 12.sp,
-                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                                )
-                                Spacer(modifier = Modifier.height(16.dp))
-                                Button(
-                                    onClick = {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                            PermissionUtils.openStorageAccessSettings(context)
-                                        } else {
-                                            permissionLauncher.launch(PermissionUtils.getStandardPermissions())
-                                        }
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Text("Grant Permission & Auto Scan", fontSize = 13.sp)
-                                }
-                            }
                         } else {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -817,19 +806,17 @@ fun FileListScreen(
                                 )
                                 Spacer(modifier = Modifier.height(12.dp))
                                 Text(
-                                    text = if (searchQuery.isNotBlank()) "No files match \"$searchQuery\"" else "No documents found on device",
+                                    text = if (searchQuery.isNotBlank()) {
+                                        "No files match \"$searchQuery\""
+                                    } else {
+                                        "No documents loaded yet — browse or scan device documents"
+                                    },
                                     color = TextSecondary,
-                                    fontSize = 14.sp
+                                    fontSize = 14.sp,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
                                 )
                                 Spacer(modifier = Modifier.height(14.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = { viewModel.refreshDocuments(force = true) },
-                                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
-                                        shape = RoundedCornerShape(8.dp)
-                                    ) {
-                                        Text("Scan Storage", fontSize = 13.sp)
-                                    }
                                     Button(
                                         onClick = {
                                             filePicker.launch(
@@ -843,10 +830,17 @@ fun FileListScreen(
                                                 )
                                             )
                                         },
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4B5563)),
+                                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
                                         shape = RoundedCornerShape(8.dp)
                                     ) {
                                         Text("Browse Folder", fontSize = 13.sp)
+                                    }
+                                    Button(
+                                        onClick = { viewModel.refreshDocuments(force = true) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4B5563)),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text("Scan Storage", fontSize = 13.sp)
                                     }
                                 }
                             }
@@ -930,44 +924,6 @@ fun FileListScreen(
             }
         }
     }
-    }
-
-    // Permission Rationale Dialog for Android 11+
-    if (showPermissionRationaleDialog) {
-        AlertDialog(
-            onDismissRequest = { showPermissionRationaleDialog = false },
-            title = {
-                Text(
-                    text = "Storage Permission Required",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
-                )
-            },
-            text = {
-                Text(
-                    text = "Narayani PDF Reader requires storage access to automatically scan and load all PDF, Word, and Excel documents saved on your device.",
-                    fontSize = 13.sp,
-                    color = TextSecondary,
-                    lineHeight = 18.sp
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showPermissionRationaleDialog = false
-                        PermissionUtils.openStorageAccessSettings(context)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)
-                ) {
-                    Text("Grant Permission")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPermissionRationaleDialog = false }) {
-                    Text("Later")
-                }
-            }
-        )
     }
 
     // Dialogs
@@ -1147,6 +1103,19 @@ fun FileListScreen(
             onDismissRequest = { showSortSheet = false }
         )
     }
+
+    AllSavedBookmarksDialog(
+        visible = showAllBookmarksDialog,
+        bookmarks = allBookmarks,
+        allDocuments = allPdfs,
+        onOpenBookmark = { doc, page ->
+            viewModel.requestOpenDocumentAtPage(doc, page)
+        },
+        onDeleteBookmark = { path, page ->
+            viewModel.removeBookmark(path, page)
+        },
+        onDismiss = { showAllBookmarksDialog = false }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

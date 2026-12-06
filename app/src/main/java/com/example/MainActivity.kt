@@ -113,7 +113,7 @@ enum class MainNavTab(val title: String, val icon: ImageVector) {
 
 sealed class AppScreen {
     object Main : AppScreen()
-    data class Viewer(val entity: PdfEntity) : AppScreen()
+    data class Viewer(val entity: PdfEntity, val initialPage: Int = 1) : AppScreen()
     data class Editor(val file: File) : AppScreen()
 }
 
@@ -186,7 +186,9 @@ class MainActivity : ComponentActivity() {
         }
         try {
             AppUpdateManager.bindActivity(this)
-            AppUpdateManager.refreshInstallPermissionState(this)
+            if (AppUpdateManager.isDirectApkUpdateEnabled()) {
+                AppUpdateManager.refreshInstallPermissionState(this)
+            }
         } catch (t: Throwable) {
             Log.w(MAIN_ACTIVITY_TAG, "AppUpdateManager resume failed", t)
         }
@@ -332,15 +334,16 @@ fun MainAppContent(
 
     fun openWithInterstitialCheck(entity: PdfEntity) {
         AppAnalytics.logDocumentOpened(context, entity.documentType)
+        val targetPage = viewModel.consumePendingInitialPage() ?: 1
         try {
             AdMobManager.showOpenDocumentInterstitial(activity) {
                 viewModel.openPdf(entity)
-                currentScreen = AppScreen.Viewer(entity)
+                currentScreen = AppScreen.Viewer(entity, initialPage = targetPage)
             }
         } catch (t: Throwable) {
             Log.w(MAIN_ACTIVITY_TAG, "AdMobManager interstitial failed, opening document directly", t)
             viewModel.openPdf(entity)
-            currentScreen = AppScreen.Viewer(entity)
+            currentScreen = AppScreen.Viewer(entity, initialPage = targetPage)
         }
     }
 
@@ -363,7 +366,7 @@ fun MainAppContent(
 
     when (val screen = currentScreen) {
         is AppScreen.Viewer -> {
-            key(screen.entity.path, screen.entity.lastModifiedTimestamp) {
+            key(screen.entity.path, screen.initialPage, screen.entity.lastModifiedTimestamp) {
                 when (screen.entity.documentType) {
                     DocumentType.PDF -> {
                         PdfViewerScreen(
@@ -372,7 +375,8 @@ fun MainAppContent(
                             onBack = { currentScreen = AppScreen.Main },
                             onNavigateToEdit = { entity ->
                                 currentScreen = AppScreen.Editor(File(entity.path))
-                            }
+                            },
+                            initialPage = screen.initialPage
                         )
                     }
                     DocumentType.WORD -> {
@@ -394,7 +398,8 @@ fun MainAppContent(
                             onBack = { currentScreen = AppScreen.Main },
                             onNavigateToEdit = { entity ->
                                 currentScreen = AppScreen.Editor(File(entity.path))
-                            }
+                            },
+                            initialPage = screen.initialPage
                         )
                     }
                 }

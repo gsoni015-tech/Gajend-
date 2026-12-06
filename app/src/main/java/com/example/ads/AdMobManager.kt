@@ -150,17 +150,22 @@ object AdMobManager {
             return
         }
         runOnMainThread {
-            if (interstitialAd == null && !isInterstitialLoading) {
-                if (interstitialRetryCount >= MAX_LOAD_RETRIES) {
+            val now = System.currentTimeMillis()
+            if (interstitialAd == null && !isInterstitialLoading && interstitialRetryRunnable == null) {
+                if (interstitialRetryCount < MAX_LOAD_RETRIES) {
+                    loadInterstitial(appContext)
+                } else if (now - lastInterstitialFailureMs >= INTERSTITIAL_COOLDOWN_MS) {
                     interstitialRetryCount = 0
+                    loadInterstitial(appContext)
                 }
-                loadInterstitial(appContext)
             }
-            if (rewardedInterstitialAd == null && !isRewardedLoading) {
-                if (rewardedRetryCount >= MAX_LOAD_RETRIES) {
+            if (rewardedInterstitialAd == null && !isRewardedLoading && rewardedRetryRunnable == null) {
+                if (rewardedRetryCount < MAX_LOAD_RETRIES) {
+                    loadRewardedInterstitial(appContext)
+                } else if (now - lastRewardedFailureMs >= INTERSTITIAL_COOLDOWN_MS) {
                     rewardedRetryCount = 0
+                    loadRewardedInterstitial(appContext)
                 }
-                loadRewardedInterstitial(appContext)
             }
         }
     }

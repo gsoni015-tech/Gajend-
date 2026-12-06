@@ -53,6 +53,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Edit
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewSidebar
 import androidx.compose.material.icons.filled.WbSunny
@@ -109,8 +111,14 @@ import com.example.data.cache.PdfFastCacheManager
 import com.example.data.local.PdfEntity
 import com.example.pdf.PdfPrintHelper
 import com.example.pdf.PdfToolsHelper
+import com.example.pdf.text.DocumentSearchUtils
+import com.example.reader.DocumentTranslator
 import com.example.ui.components.ComposePdfViewer
+import com.example.ui.components.PdfBookmarksSheet
+import com.example.ui.components.PdfSearchResultsListOverlay
 import com.example.ui.components.PdfViewerScrollMode
+import com.example.ui.components.TranslationOverlayCard
+import com.example.ui.components.TtsFloatingMiniPlayer
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -119,6 +127,8 @@ import com.example.ui.theme.WhiteMixBackground
 import com.example.ui.theme.WhiteMixSurface
 import com.example.ui.viewmodel.PdfViewModel
 import com.example.ui.viewmodel.ReaderThemeMode
+import com.google.mlkit.nl.translate.TranslateLanguage
+import kotlinx.coroutines.Job
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -128,7 +138,8 @@ fun PdfViewerScreen(
     viewModel: PdfViewModel,
     onBack: () -> Unit,
     onNavigateToEdit: (PdfEntity) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialPage: Int = 1
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -159,22 +170,26 @@ fun PdfViewerScreen(
     var showThumbnailStrip by remember { mutableStateOf(false) }
 
     var readerTheme by remember { mutableStateOf(ReaderThemeMode.LIGHT) }
-    var currentPage by remember { mutableIntStateOf(1) }
-    var totalPages by remember { mutableIntStateOf(1) }
+    var currentPage by remember(entity.path) { mutableIntStateOf(initialPage.coerceAtLeast(1)) }
+    var totalPages by remember(entity.path) { mutableIntStateOf(1) }
     var showGoToPageDialog by remember { mutableStateOf(false) }
-    var targetPageToJump by remember { mutableStateOf<Int?>(null) }
+    var targetPageToJump by remember(entity.path) {
+        mutableStateOf<Int?>(if (initialPage > 1) initialPage else null)
+    }
 
     val coroutineScope = rememberCoroutineScope()
     var isSearchActive by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
-    var allPdfTextMap by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var allPdfTextMap by remember(entity.path) { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var isIndexingPdfText by remember(entity.path) { mutableStateOf(false) }
     var searchMatches by remember { mutableStateOf<List<TextSearchMatch>>(emptyList()) }
     var currentMatchIndex by remember { mutableIntStateOf(0) }
 
-    // Text Extraction & Long-Press Menu State
+    // Text Extraction, Native TTS & ML Kit Translation State
     val haptic = LocalHapticFeedback.current
     val ttsHelper = remember { TextToSpeechHelper(context) }
-    var isTtsActive by remember { mutableStateOf(false) }
+    val ttsState by ttsHelper.state.collectAsState()
+    val isTtsActive = ttsState.isSpeaking
     DisposableEffect(Unit) {
         onDispose { ttsHelper.shutdown() }
     }
@@ -183,20 +198,34 @@ fun PdfViewerScreen(
     var extractedTextContent by remember { mutableStateOf<PageTextContent?>(null) }
     var isExtractingPage by remember { mutableStateOf(false) }
 
-    LaunchedEffect(file.absolutePath, isSearchActive, showExtractDialog) {
-        if ((isSearchActive || showExtractDialog) && allPdfTextMap.isEmpty()) {
+    var showTranslationOverlay by remember { mutableStateOf(false) }
+    var translateSourceLang by remember { mutableStateOf(DocumentTranslator.AUTO_DETECT_CODE) }
+    var translateTargetLang by remember { mutableStateOf(TranslateLanguage.HINDI) }
+    var translateDetectedSource by remember { mutableStateOf<String?>(null) }
+    var translateSourceText by remember { mutableStateOf("") }
+    var translatedText by remember { mutableStateOf("") }
+    var translateStatusMsg by remember { mutableStateOf("") }
+    var translateErrorMsg by remember { mutableStateOf<String?>(null) }
+    var isTranslating by remember { mutableStateOf(false) }
+    var translateJob by remember { mutableStateOf<Job?>(null) }
+
+    var showBookmarksSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(file.absolutePath, isSearchActive, showExtractDialog, showTranslationOverlay) {
+        if ((isSearchActive || showExtractDialog || showTranslationOverlay) && allPdfTextMap.isEmpty()) {
+            isIndexingPdfText = true
             try {
-                if (file.exists() && file.canRead()) {
-                    allPdfTextMap = PdfTextExtractor.extractAllText(file)
-                }
+                allPdfTextMap = PdfTextExtractor.extractAllText(file, context, entity.uriString)
             } catch (e: Exception) {
                 e.printStackTrace()
+            } finally {
+                isIndexingPdfText = false
             }
         }
     }
 
     LaunchedEffect(searchQuery, allPdfTextMap) {
-        if (searchQuery.trim().length >= 2) {
+        if (DocumentSearchUtils.isSearchableQuery(searchQuery)) {
             val matches = PdfTextExtractor.search(allPdfTextMap, searchQuery, totalPages)
             searchMatches = matches
             currentMatchIndex = 0
@@ -210,11 +239,97 @@ fun PdfViewerScreen(
         }
     }
 
+    val startReadCurrentPageAloud: (Int) -> Unit = { pageNum ->
+        if (isTtsActive) {
+            ttsHelper.stop()
+        } else {
+            coroutineScope.launch {
+                val pageContent = PdfTextExtractor.extractPageText(
+                    file = file,
+                    pageIndex = pageNum - 1,
+                    totalPages = totalPages,
+                    context = context,
+                    uriString = entity.uriString
+                )
+                val fullText = if (pageContent.text.isNotBlank()) {
+                    pageContent.text
+                } else {
+                    allPdfTextMap.ifEmpty {
+                        PdfTextExtractor.extractAllText(file, context, entity.uriString).also {
+                            allPdfTextMap = it
+                        }
+                    }.entries.sortedBy { it.key }.joinToString("\n\n") { it.value }
+                }
+                if (fullText.isBlank()) {
+                    Toast.makeText(
+                        context,
+                        "No readable embedded text found on Page $pageNum (scanned PDF).",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    val label = if (pageContent.text.isNotBlank()) "Page $pageNum" else entity.title
+                    ttsHelper.speak(fullText, label = label)
+                }
+            }
+        }
+    }
+
+    val runTranslationForText: (String, String, String) -> Unit = { rawInput, srcLang, dstLang ->
+        translateJob?.cancel()
+        translateJob = coroutineScope.launch {
+            isTranslating = true
+            translateErrorMsg = null
+            translateStatusMsg = "Preparing translator..."
+            try {
+                val res = DocumentTranslator.translateText(
+                    text = rawInput,
+                    sourceLanguageCode = srcLang,
+                    targetLanguageCode = dstLang,
+                    onStatus = { status -> translateStatusMsg = status }
+                )
+                translatedText = res.translatedText
+                translateDetectedSource = res.detectedSourceCode
+            } catch (e: Exception) {
+                translateErrorMsg = e.localizedMessage ?: "Translation failed. Check internet if model needs first-time download."
+            } finally {
+                isTranslating = false
+            }
+        }
+    }
+
+    val openTranslationForPage: (Int) -> Unit = { pageNum ->
+        showTranslationOverlay = true
+        coroutineScope.launch {
+            val content = PdfTextExtractor.extractPageText(
+                file = file,
+                pageIndex = pageNum - 1,
+                totalPages = totalPages,
+                context = context,
+                uriString = entity.uriString
+            )
+            translateSourceText = content.text
+            if (content.text.isBlank()) {
+                translatedText = ""
+                translateDetectedSource = null
+                translateErrorMsg = null
+                isTranslating = false
+            } else {
+                runTranslationForText(content.text, translateSourceLang, translateTargetLang)
+            }
+        }
+    }
+
     val openExtractTextDialog: (Int) -> Unit = { pageNumber ->
         coroutineScope.launch {
             isExtractingPage = true
             try {
-                val content = PdfTextExtractor.extractPageText(file, pageNumber - 1, totalPages)
+                val content = PdfTextExtractor.extractPageText(
+                    file = file,
+                    pageIndex = pageNumber - 1,
+                    totalPages = totalPages,
+                    context = context,
+                    uriString = entity.uriString
+                )
                 extractedTextContent = content
                 showExtractDialog = true
             } catch (e: Exception) {
@@ -226,7 +341,12 @@ fun PdfViewerScreen(
     }
 
     BackHandler {
-        if (isSearchActive) {
+        if (showTranslationOverlay) {
+            showTranslationOverlay = false
+            translateJob?.cancel()
+        } else if (showBookmarksSheet) {
+            showBookmarksSheet = false
+        } else if (isSearchActive) {
             isSearchActive = false
             searchQuery = ""
             searchMatches = emptyList()
@@ -246,6 +366,7 @@ fun PdfViewerScreen(
     var showCompressDialog by remember { mutableStateOf(false) }
 
     val isBookmarked by viewModel.currentBookmarkStatus.collectAsState()
+    val currentBookmarks by viewModel.currentBookmarks.collectAsState()
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -296,7 +417,7 @@ fun PdfViewerScreen(
                             OutlinedTextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
-                                placeholder = { Text("Search keyword in PDF...", fontSize = 12.sp) },
+                                placeholder = { Text("Search any language...", fontSize = 12.sp) },
                                 singleLine = true,
                                 modifier = Modifier
                                     .weight(1f)
@@ -383,7 +504,7 @@ fun PdfViewerScreen(
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
-                            } else if (searchQuery.trim().length >= 2) {
+                            } else if (DocumentSearchUtils.isSearchableQuery(searchQuery)) {
                                 Text(
                                     text = "0 found",
                                     fontSize = 11.sp,
@@ -442,220 +563,210 @@ fun PdfViewerScreen(
                         IconButton(
                             onClick = { isSearchActive = true },
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(34.dp)
                                 .testTag("viewer_search_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Search,
                                 contentDescription = "Search in PDF",
                                 tint = BrandPrimary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(19.dp)
                             )
                         }
 
-                        // Extract Text Button
+                        // Translate Overlay Button
                         IconButton(
-                            onClick = { openExtractTextDialog(currentPage) },
+                            onClick = {
+                                if (showTranslationOverlay) {
+                                    showTranslationOverlay = false
+                                    translateJob?.cancel()
+                                } else {
+                                    openTranslationForPage(currentPage)
+                                }
+                            },
                             modifier = Modifier
-                                .size(36.dp)
-                                .testTag("viewer_extract_text_button")
+                                .size(34.dp)
+                                .testTag("viewer_translate_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Default.TextFields,
-                                contentDescription = "Extract Page Text",
-                                tint = BrandPrimary,
-                                modifier = Modifier.size(20.dp)
+                                imageVector = Icons.Default.Translate,
+                                contentDescription = "Translate Page Overlay",
+                                tint = if (showTranslationOverlay) BrandCrimson else BrandPrimary,
+                                modifier = Modifier.size(19.dp)
                             )
                         }
 
-                    // 1-Tap Quick Reading Mode Toggle (Day / Sepia / Night)
-                    IconButton(
-                        onClick = {
-                            readerTheme = when (readerTheme) {
-                                ReaderThemeMode.LIGHT -> ReaderThemeMode.SEPIA
-                                ReaderThemeMode.SEPIA -> ReaderThemeMode.DARK
-                                ReaderThemeMode.DARK -> ReaderThemeMode.LIGHT
-                            }
-                            val themeName = when (readerTheme) {
-                                ReaderThemeMode.LIGHT -> "Light Mode"
-                                ReaderThemeMode.SEPIA -> "Sepia Eye-Care Mode"
-                                ReaderThemeMode.DARK -> "Night Reading Mode"
-                            }
-                            Toast.makeText(context, themeName, Toast.LENGTH_SHORT).show()
-                        },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = when (readerTheme) {
-                                ReaderThemeMode.LIGHT -> Icons.Default.DarkMode
-                                ReaderThemeMode.SEPIA -> Icons.Default.Palette
-                                ReaderThemeMode.DARK -> Icons.Default.WbSunny
-                            },
-                            contentDescription = "Switch Reading Mode",
-                            tint = when (readerTheme) {
-                                ReaderThemeMode.DARK -> Color(0xFFFFD54F)
-                                ReaderThemeMode.SEPIA -> Color(0xFFD97706)
-                                else -> BrandPrimary
-                            },
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // Page Thumbnails Navigation Sheet
-                    IconButton(
-                        onClick = { showThumbnailBottomSheet = !showThumbnailBottomSheet },
-                        modifier = Modifier
-                            .size(36.dp)
-                            .testTag("viewer_thumbnails_drawer_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.GridView,
-                            contentDescription = "Page Thumbnails",
-                            tint = if (showThumbnailBottomSheet) BrandCrimson else BrandPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // Edit & Annotate
-                    IconButton(
-                        onClick = { onNavigateToEdit(entity) },
-                        modifier = Modifier
-                            .size(36.dp)
-                            .testTag("viewer_edit_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Edit,
-                            contentDescription = "Edit & Annotate",
-                            tint = BrandPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // Bookmark Button
-                    IconButton(
-                        onClick = {
-                            viewModel.toggleCurrentBookmark(entity.path, currentPage, "Page $currentPage")
-                        },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                            contentDescription = "Bookmark Page",
-                            tint = if (isBookmarked) BrandCrimson else TextSecondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    // Menu
-                    Box {
+                        // Native Text-to-Speech Button
                         IconButton(
-                            onClick = { showMenu = true },
-                            modifier = Modifier.size(36.dp)
+                            onClick = { startReadCurrentPageAloud(currentPage) },
+                            modifier = Modifier
+                                .size(34.dp)
+                                .testTag("viewer_tts_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = "More",
-                                tint = if (readerTheme == ReaderThemeMode.DARK) Color.White else TextSecondary,
-                                modifier = Modifier.size(20.dp)
+                                imageVector = if (isTtsActive) Icons.Default.Stop else Icons.Default.VolumeUp,
+                                contentDescription = if (isTtsActive) "Stop Reading" else "Read Aloud",
+                                tint = if (isTtsActive) BrandCrimson else Color(0xFF16A34A),
+                                modifier = Modifier.size(19.dp)
                             )
                         }
 
-                        DropdownMenu(
-                            expanded = showMenu,
-                            onDismissRequest = { showMenu = false }
+                        // Bookmark Current Page Button
+                        IconButton(
+                            onClick = {
+                                val snippetTitle = allPdfTextMap[currentPage - 1]
+                                    ?.lineSequence()
+                                    ?.firstOrNull { it.isNotBlank() }
+                                    ?.take(42)
+                                    ?.trim()
+                                    ?.takeIf { it.length >= 4 }
+                                    ?.let { "P$currentPage: $it" }
+                                    ?: "Page $currentPage"
+                                viewModel.toggleCurrentBookmark(entity.path, currentPage, snippetTitle)
+                            },
+                            modifier = Modifier
+                                .size(34.dp)
+                                .testTag("viewer_bookmark_button")
                         ) {
-                            DropdownMenuItem(
-                                text = { Text(if (showThumbnailStrip) "Hide Thumbnail Strip" else "Thumbnail Filmstrip") },
-                                onClick = {
-                                    showMenu = false
-                                    showThumbnailStrip = !showThumbnailStrip
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.ViewSidebar,
-                                        contentDescription = "Thumbnail Filmstrip",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Page Thumbnails Grid") },
-                                onClick = {
-                                    showMenu = false
-                                    showThumbnailDrawer = true
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.GridView,
-                                        contentDescription = "Page Thumbnails",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Print") },
-                                onClick = {
-                                    showMenu = false
-                                    com.example.pdf.PdfPrintHelper.printPdf(context, file, entity.uriString, entity.title)
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Print,
-                                        contentDescription = "Print",
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Page Thumbnails (Sheet)") },
-                                onClick = {
-                                    showMenu = false
-                                    showThumbnailBottomSheet = true
-                                },
-                                leadingIcon = { Icon(Icons.Default.GridView, null, modifier = Modifier.size(18.dp)) }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Side Thumbnails Drawer") },
-                                onClick = {
-                                    showMenu = false
-                                    showThumbnailDrawer = true
-                                },
-                                leadingIcon = { Icon(Icons.Default.ViewSidebar, null, modifier = Modifier.size(18.dp)) }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Bottom Filmstrip") },
-                                onClick = {
-                                    showMenu = false
-                                    showThumbnailStrip = true
-                                },
-                                leadingIcon = { Icon(Icons.Default.ViewAgenda, null, modifier = Modifier.size(18.dp)) }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Reading Theme") },
-                                onClick = {
-                                    showMenu = false
-                                    showThemeDialog = true
-                                },
-                                leadingIcon = { Icon(Icons.Default.Palette, null, modifier = Modifier.size(18.dp)) }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Compress PDF") },
-                                onClick = {
-                                    showMenu = false
-                                    showCompressDialog = true
-                                },
-                                leadingIcon = { Icon(Icons.Default.Compress, null, modifier = Modifier.size(18.dp)) }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Share Document") },
-                                onClick = {
-                                    showMenu = false
-                                    sharePdf(context, file)
-                                },
-                                leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) }
+                            Icon(
+                                imageVector = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                                contentDescription = "Bookmark Page",
+                                tint = if (isBookmarked) BrandCrimson else TextSecondary,
+                                modifier = Modifier.size(19.dp)
                             )
                         }
-                    }
+
+                        // More Options & Saved Bookmarks Menu
+                        Box {
+                            IconButton(
+                                onClick = { showMenu = true },
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .testTag("viewer_more_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "More",
+                                    tint = if (readerTheme == ReaderThemeMode.DARK) Color.White else TextSecondary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+
+                            DropdownMenu(
+                                expanded = showMenu,
+                                onDismissRequest = { showMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Saved Bookmarks (${currentBookmarks.size})") },
+                                    onClick = {
+                                        showMenu = false
+                                        showBookmarksSheet = true
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Bookmarks,
+                                            contentDescription = "Saved Bookmarks",
+                                            tint = BrandCrimson,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Extract / Copy Page Text") },
+                                    onClick = {
+                                        showMenu = false
+                                        openExtractTextDialog(currentPage)
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.TextFields,
+                                            contentDescription = "Extract Page Text",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Edit & Annotate") },
+                                    onClick = {
+                                        showMenu = false
+                                        onNavigateToEdit(entity)
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Edit,
+                                            contentDescription = "Edit & Annotate",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Reading Theme (${readerTheme.title})") },
+                                    onClick = {
+                                        showMenu = false
+                                        showThemeDialog = true
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = when (readerTheme) {
+                                                ReaderThemeMode.LIGHT -> Icons.Default.DarkMode
+                                                ReaderThemeMode.SEPIA -> Icons.Default.Palette
+                                                ReaderThemeMode.DARK -> Icons.Default.WbSunny
+                                            },
+                                            contentDescription = "Reading Theme",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Page Thumbnails (Sheet)") },
+                                    onClick = {
+                                        showMenu = false
+                                        showThumbnailBottomSheet = true
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.GridView, null, modifier = Modifier.size(18.dp)) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Side Thumbnails Drawer") },
+                                    onClick = {
+                                        showMenu = false
+                                        showThumbnailDrawer = true
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.ViewSidebar, null, modifier = Modifier.size(18.dp)) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (showThumbnailStrip) "Hide Thumbnail Strip" else "Bottom Filmstrip") },
+                                    onClick = {
+                                        showMenu = false
+                                        showThumbnailStrip = !showThumbnailStrip
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.ViewAgenda, null, modifier = Modifier.size(18.dp)) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Compress PDF") },
+                                    onClick = {
+                                        showMenu = false
+                                        showCompressDialog = true
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Compress, null, modifier = Modifier.size(18.dp)) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Print") },
+                                    onClick = {
+                                        showMenu = false
+                                        com.example.pdf.PdfPrintHelper.printPdf(context, file, entity.uriString, entity.title)
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Print, null, modifier = Modifier.size(18.dp)) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Share Document") },
+                                    onClick = {
+                                        showMenu = false
+                                        sharePdf(context, file)
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) }
+                                )
+                            }
+                        }
                 }
             }
         }
@@ -715,52 +826,124 @@ fun PdfViewerScreen(
                 }
             )
 
-            // Floating Search Match Snippet Indicator
-            if (isSearchActive && searchMatches.isNotEmpty()) {
-                val currentMatch = searchMatches.getOrNull(currentMatchIndex)
-                if (currentMatch != null) {
-                    Surface(
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                            .widthIn(max = 600.dp)
-                            .fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xFF1E293B).copy(alpha = 0.95f),
-                        shadowElevation = 6.dp
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Page ${currentMatch.pageNumber}:",
-                                color = Color(0xFF38BDF8),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = currentMatch.matchSnippet,
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "${currentMatchIndex + 1}/${searchMatches.size}",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                }
+            // Multilingual Search Results List & Snippet Overlay
+            if (isSearchActive) {
+                PdfSearchResultsListOverlay(
+                    query = searchQuery,
+                    matches = searchMatches,
+                    currentMatchIndex = currentMatchIndex,
+                    isExtractingText = isIndexingPdfText,
+                    hasAnyExtractedText = allPdfTextMap.values.any { it.isNotBlank() },
+                    onSelectMatch = { idx ->
+                        val match = searchMatches.getOrNull(idx) ?: return@PdfSearchResultsListOverlay
+                        currentMatchIndex = idx
+                        targetPageToJump = match.pageNumber
+                        currentPage = match.pageNumber
+                    },
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
             }
+
+            // ML Kit Live Translation Overlay
+            TranslationOverlayCard(
+                visible = showTranslationOverlay,
+                sourceLanguageCode = translateSourceLang,
+                targetLanguageCode = translateTargetLang,
+                detectedSourceCode = translateDetectedSource,
+                sourceText = translateSourceText,
+                translatedText = translatedText,
+                statusMessage = translateStatusMsg,
+                isTranslating = isTranslating,
+                errorMessage = translateErrorMsg,
+                pageLabel = "Page $currentPage",
+                onSelectSourceLanguage = { newSrc ->
+                    translateSourceLang = newSrc
+                    if (translateSourceText.isNotBlank()) {
+                        runTranslationForText(translateSourceText, newSrc, translateTargetLang)
+                    }
+                },
+                onSelectTargetLanguage = { newTarget ->
+                    translateTargetLang = newTarget
+                    if (translateSourceText.isNotBlank()) {
+                        runTranslationForText(translateSourceText, translateSourceLang, newTarget)
+                    }
+                },
+                onSwapLanguages = {
+                    val prevSource = if (translateSourceLang == DocumentTranslator.AUTO_DETECT_CODE) {
+                        translateDetectedSource ?: TranslateLanguage.ENGLISH
+                    } else {
+                        translateSourceLang
+                    }
+                    val prevTarget = translateTargetLang
+                    translateSourceLang = prevTarget
+                    translateTargetLang = prevSource
+                    val textToTranslate = translatedText.ifBlank { translateSourceText }
+                    if (textToTranslate.isNotBlank()) {
+                        translateSourceText = textToTranslate
+                        runTranslationForText(textToTranslate, translateSourceLang, translateTargetLang)
+                    }
+                },
+                onTranslatePage = { openTranslationForPage(currentPage) },
+                onTranslateCustomText = { custom ->
+                    translateSourceText = custom
+                    if (custom.isNotBlank()) {
+                        runTranslationForText(custom, translateSourceLang, translateTargetLang)
+                    }
+                },
+                onSpeakTranslation = { textToSpeak, langCode ->
+                    ttsHelper.speak(
+                        text = textToSpeak,
+                        preferredLocale = TextToSpeechHelper.localeForLanguageCode(langCode),
+                        label = "Translated Page $currentPage"
+                    )
+                },
+                onCopyTranslation = { textToCopy ->
+                    copyToClipboard(context, "Translated Page $currentPage", textToCopy)
+                },
+                onDismiss = {
+                    showTranslationOverlay = false
+                    translateJob?.cancel()
+                },
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+
+            // Native Text-to-Speech Mini Player
+            TtsFloatingMiniPlayer(
+                ttsState = ttsState,
+                onCycleRate = {
+                    val nextRate = when {
+                        ttsState.speechRate < 0.95f -> 1.0f
+                        ttsState.speechRate < 1.20f -> 1.25f
+                        ttsState.speechRate < 1.45f -> 1.5f
+                        else -> 0.85f
+                    }
+                    ttsHelper.setSpeechRate(nextRate)
+                },
+                onStop = { ttsHelper.stop() },
+                onDismissError = { ttsHelper.clearError() },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
         }
     }
+
+    // Saved Page Bookmarks Sheet
+    PdfBookmarksSheet(
+        visible = showBookmarksSheet,
+        documentTitle = entity.title,
+        currentPage = currentPage,
+        bookmarks = currentBookmarks,
+        onSaveOrUpdateBookmark = { page, title ->
+            viewModel.saveOrUpdateBookmark(entity.path, page, title)
+        },
+        onDeleteBookmark = { page ->
+            viewModel.removeBookmark(entity.path, page)
+        },
+        onJumpToPage = { page ->
+            targetPageToJump = page
+            currentPage = page
+        },
+        onDismiss = { showBookmarksSheet = false }
+    )
 
     // Go to Page Dialog
     if (showGoToPageDialog) {
@@ -978,12 +1161,24 @@ fun PdfViewerScreen(
                 ) {
                     if (isTtsActive) {
                         ttsHelper.stop()
-                        isTtsActive = false
                     } else {
-                        isTtsActive = true
-                        ttsHelper.speak(content.text.take(1500))
+                        ttsHelper.speak(content.text, label = "Page ${content.pageNumber}")
                     }
                     showExtractDialog = false
+                },
+                LongPressActionItem(
+                    id = "pdf_translate_overlay",
+                    label = "Translate Overlay",
+                    subtitle = "ML Kit translator",
+                    icon = Icons.Default.Translate,
+                    tint = Color(0xFF0284C7),
+                    enabled = content.text.isNotBlank(),
+                    testTag = "pdf_long_press_translate"
+                ) {
+                    showExtractDialog = false
+                    translateSourceText = content.text
+                    showTranslationOverlay = true
+                    runTranslationForText(content.text, translateSourceLang, translateTargetLang)
                 },
                 LongPressActionItem(
                     id = "pdf_bookmark_page",
@@ -997,9 +1192,20 @@ fun PdfViewerScreen(
                     showExtractDialog = false
                 },
                 LongPressActionItem(
+                    id = "pdf_view_bookmarks",
+                    label = "Bookmarks (${currentBookmarks.size})",
+                    subtitle = "Saved pages",
+                    icon = Icons.Default.Bookmarks,
+                    tint = BrandPrimary,
+                    testTag = "pdf_long_press_view_bookmarks"
+                ) {
+                    showExtractDialog = false
+                    showBookmarksSheet = true
+                },
+                LongPressActionItem(
                     id = "pdf_search",
                     label = "Search in PDF",
-                    subtitle = "Find keywords",
+                    subtitle = "Any language",
                     icon = Icons.Default.Search,
                     tint = BrandPrimary,
                     testTag = "pdf_long_press_search"

@@ -8,8 +8,11 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -17,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -57,6 +61,7 @@ import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
@@ -74,6 +79,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -92,8 +98,10 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -106,6 +114,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -117,6 +126,8 @@ import com.example.ads.AdMobBannerView
 import com.example.ads.AdMobManager
 import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
+import com.example.pdf.text.DocumentSearchUtils
+import com.example.reader.DocumentTranslator
 import com.example.reader.OfficeDocumentHelper
 import com.example.reader.TextToSpeechHelper
 import com.example.reader.WordDocument
@@ -124,9 +135,12 @@ import com.example.reader.WordParagraph
 import com.example.ui.components.DocumentLongPressSheet
 import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.components.LongPressActionItem
+import com.example.ui.components.TranslationOverlayCard
+import com.example.ui.components.TtsFloatingMiniPlayer
 import com.example.ui.components.copyToClipboard
 import com.example.ui.components.readFromClipboard
 import com.example.ui.components.sharePlainText
+import com.google.mlkit.nl.translate.TranslateLanguage
 import com.example.ui.theme.AppFonts
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -164,7 +178,6 @@ fun WordViewerScreen(
     }
     var doc by remember { mutableStateOf<WordDocument?>(null) }
     var isLoading by remember { mutableStateOf(true) }
-    var isTtsActive by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
     var committedScale by remember(entity.path) { mutableFloatStateOf(1.0f) }
     var liveZoomScale by remember(entity.path) { mutableFloatStateOf(1.0f) }
@@ -178,6 +191,7 @@ fun WordViewerScreen(
     val maxZoomScale = 2.5f
     val wordListState = rememberLazyListState()
     var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
+    var panFlingJob by remember { mutableStateOf<Job?>(null) }
 
     val haptic = LocalHapticFeedback.current
     var longPressedParagraphIndex by remember { mutableStateOf<Int?>(null) }
@@ -187,8 +201,21 @@ fun WordViewerScreen(
     var searchQuery by remember(entity.path) { mutableStateOf("") }
     var currentMatchPos by remember(entity.path) { mutableIntStateOf(0) }
 
+    var showTranslationOverlay by remember(entity.path) { mutableStateOf(false) }
+    var translateSourceLang by remember(entity.path) { mutableStateOf(DocumentTranslator.AUTO_DETECT_CODE) }
+    var translateTargetLang by remember(entity.path) { mutableStateOf(TranslateLanguage.HINDI) }
+    var translateDetectedSource by remember(entity.path) { mutableStateOf<String?>(null) }
+    var translateSourceText by remember(entity.path) { mutableStateOf("") }
+    var translatedText by remember(entity.path) { mutableStateOf("") }
+    var translateStatusMsg by remember(entity.path) { mutableStateOf("") }
+    var translateErrorMsg by remember(entity.path) { mutableStateOf<String?>(null) }
+    var isTranslating by remember(entity.path) { mutableStateOf(false) }
+    var translateJob by remember { mutableStateOf<Job?>(null) }
+
     BackHandler {
-        if (isSearchActive) {
+        if (showTranslationOverlay) {
+            showTranslationOverlay = false
+        } else if (isSearchActive) {
             isSearchActive = false
             searchQuery = ""
             currentMatchPos = 0
@@ -201,7 +228,7 @@ fun WordViewerScreen(
         val clamped = settledScale.coerceIn(minZoomScale, maxZoomScale)
         val anchorIndex = wordListState.firstVisibleItemIndex
         val factor = (clamped / committedScale).coerceAtLeast(0.1f)
-        val anchorOffset = (wordListState.firstVisibleItemScrollOffset * factor - finalPanY * 0.5f)
+        val baseOffset = (wordListState.firstVisibleItemScrollOffset * factor)
             .roundToInt()
             .coerceAtLeast(0)
         committedScale = clamped
@@ -211,7 +238,10 @@ fun WordViewerScreen(
         zoomAnim.snapTo(clamped)
         panXAnim.snapTo(0f)
         panYAnim.snapTo(0f)
-        wordListState.scrollToItem(anchorIndex, anchorOffset)
+        wordListState.scrollToItem(anchorIndex, baseOffset)
+        if (abs(finalPanY) > 0.5f) {
+            wordListState.scrollBy(-finalPanY)
+        }
     }
 
     fun animateWordZoomTo(
@@ -222,6 +252,7 @@ fun WordViewerScreen(
     ) {
         val clampedTarget = target.coerceIn(minZoomScale, maxZoomScale)
         zoomAnimationJob?.cancel()
+        panFlingJob?.cancel()
         zoomAnimationJob = coroutineScope.launch {
             val startScale = liveZoomScale.coerceAtLeast(0.1f)
             val ratio = clampedTarget / startScale
@@ -280,8 +311,43 @@ fun WordViewerScreen(
     }
 
     val ttsHelper = remember { TextToSpeechHelper(context) }
+    val ttsState by ttsHelper.state.collectAsState()
+    val isTtsActive = ttsState.isSpeaking
     DisposableEffect(Unit) {
         onDispose { ttsHelper.shutdown() }
+    }
+
+    val triggerWordTranslation: (String, String, String) -> Unit = { rawText, srcCode, tgtCode ->
+        translateJob?.cancel()
+        translateSourceText = rawText
+        translatedText = ""
+        translateErrorMsg = null
+        translateDetectedSource = null
+        if (rawText.isBlank()) {
+            isTranslating = false
+            translateStatusMsg = ""
+        } else {
+            isTranslating = true
+            translateStatusMsg = "Detecting language & translating..."
+            translateJob = coroutineScope.launch {
+                try {
+                    val res = DocumentTranslator.translateText(
+                        text = rawText,
+                        sourceLanguageCode = srcCode,
+                        targetLanguageCode = tgtCode,
+                        onStatus = { status -> translateStatusMsg = status }
+                    )
+                    translateDetectedSource = res.detectedSourceCode
+                    translatedText = res.translatedText
+                } catch (e: Exception) {
+                    translateErrorMsg = e.localizedMessage
+                        ?: "Translation failed. Check internet if model needs first-time download."
+                } finally {
+                    isTranslating = false
+                    translateStatusMsg = ""
+                }
+            }
+        }
     }
 
     LaunchedEffect(entity.path, entity.uriString) {
@@ -300,13 +366,12 @@ fun WordViewerScreen(
             (selectedFontOverride == null && detectedPrimaryFont == AppFonts.SupportedFont.KRUTI_DEV)
 
     val searchMatchIndices = remember(doc, searchQuery) {
-        val q = searchQuery.trim()
         val loaded = doc
-        if (q.length < 2 || loaded == null) {
+        if (!DocumentSearchUtils.isSearchableQuery(searchQuery) || loaded == null) {
             emptyList()
         } else {
             loaded.paragraphs.mapIndexedNotNull { index, para ->
-                if (para.text.contains(q, ignoreCase = true)) index else null
+                if (DocumentSearchUtils.containsMultilingual(para.text, searchQuery)) index else null
             }
         }
     }
@@ -422,7 +487,7 @@ fun WordViewerScreen(
                                 ) {
                                     Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next Match", tint = BrandPrimary)
                                 }
-                            } else if (searchQuery.trim().length >= 2) {
+                            } else if (DocumentSearchUtils.isSearchableQuery(searchQuery)) {
                                 Text(
                                     text = "0",
                                     fontSize = 11.sp,
@@ -559,16 +624,22 @@ fun WordViewerScreen(
                             onClick = {
                                 if (isTtsActive) {
                                     ttsHelper.stop()
-                                    isTtsActive = false
                                 } else {
                                     doc?.let { d ->
-                                        isTtsActive = true
-                                        val fullText = d.paragraphs.joinToString(" ") { it.text }
-                                        ttsHelper.speak(fullText.take(1000))
+                                        val fullText = d.paragraphs
+                                            .map { it.text.trim() }
+                                            .filter { it.isNotEmpty() }
+                                            .joinToString("\n")
+                                        ttsHelper.speak(
+                                            text = fullText,
+                                            label = "Reading ${entity.title}"
+                                        )
                                     }
                                 }
                             },
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("word_tts_button")
                         ) {
                             Icon(
                                 imageVector = if (isTtsActive) Icons.Default.Stop else Icons.Default.VolumeUp,
@@ -763,6 +834,49 @@ fun WordViewerScreen(
 
                         Spacer(modifier = Modifier.width(6.dp))
 
+                        // Translate Overlay Button
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    if (showTranslationOverlay) {
+                                        showTranslationOverlay = false
+                                    } else {
+                                        showTranslationOverlay = true
+                                        val loaded = doc
+                                        if (loaded != null) {
+                                            val startIdx = wordListState.firstVisibleItemIndex.coerceIn(0, loaded.paragraphs.lastIndex.coerceAtLeast(0))
+                                            val sample = loaded.paragraphs
+                                                .drop(startIdx)
+                                                .map { it.text.trim() }
+                                                .filter { it.isNotEmpty() }
+                                                .take(25)
+                                                .joinToString("\n\n")
+                                                .take(3500)
+                                            triggerWordTranslation(sample, translateSourceLang, translateTargetLang)
+                                        }
+                                    }
+                                }
+                                .testTag("word_translate_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (showTranslationOverlay) BrandPrimary else Color(0xFFF3F6FC),
+                            border = BorderStroke(
+                                1.dp,
+                                if (showTranslationOverlay) BrandPrimary else BrandPrimary.copy(alpha = 0.28f)
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Translate,
+                                contentDescription = "Translate Document",
+                                tint = if (showTranslationOverlay) Color.White else BrandPrimary,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .size(16.dp)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(6.dp))
+
                         // Search Button
                         Surface(
                             modifier = Modifier
@@ -840,11 +954,39 @@ fun WordViewerScreen(
                         val viewHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
                         val latestWordDoc by rememberUpdatedState(wordDoc)
+                        val latestCommittedScale by rememberUpdatedState(committedScale)
+
+                        fun applyWordPanAndScroll(deltaX: Float, deltaY: Float): Pair<Boolean, Boolean> {
+                            val baseCommitted = latestCommittedScale.coerceAtLeast(0.1f)
+                            val visual = (liveZoomScale / baseCommitted).coerceAtLeast(0.2f)
+                            return if (visual >= 1f) {
+                                val maxX = ((visual - 1f) * viewWidthPx).coerceAtLeast(0f)
+                                val maxY = ((visual - 1f) * viewHeightPx).coerceAtLeast(0f)
+                                val nextX = (livePanX + deltaX).coerceIn(-maxX, 0f)
+                                val movedX = abs(nextX - livePanX) > 0.01f
+                                livePanX = nextX
+
+                                val targetY = livePanY + deltaY
+                                val clampedY = targetY.coerceIn(-maxY, 0f)
+                                val absorbedY = clampedY - livePanY
+                                livePanY = clampedY
+                                val leftoverY = deltaY - absorbedY
+                                var consumedList = 0f
+                                if (abs(leftoverY) > 0.01f) {
+                                    consumedList = wordListState.dispatchRawDelta(-leftoverY / visual)
+                                }
+                                val movedY = abs(absorbedY) > 0.01f || abs(consumedList) > 0.01f
+                                movedX to movedY
+                            } else {
+                                val consumedList = wordListState.dispatchRawDelta(-deltaY / visual)
+                                false to (abs(consumedList) > 0.01f)
+                            }
+                        }
 
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(viewWidthPx, viewHeightPx, committedScale) {
+                                .pointerInput(viewWidthPx, viewHeightPx) {
                                     var lastTapTime = 0L
                                     var lastTapPosition = Offset.Zero
                                     val doubleTapTimeout = 360L
@@ -854,11 +996,20 @@ fun WordViewerScreen(
                                             requireUnconsumed = false,
                                             pass = PointerEventPass.Initial
                                         )
+                                        zoomAnimationJob?.cancel()
+                                        panFlingJob?.cancel()
                                         val downTime = SystemClock.uptimeMillis()
                                         val downPosition = down.position
-                                        var isMultiTouch = false
+                                        var activeSinglePointerId: PointerId = down.id
+                                        var lastSinglePosition = down.position
+                                        var wasMultiTouchThisGesture = false
+                                        var isPinchingCurrently = false
+                                        var pannedAfterPinch = false
                                         var hasMoved = false
                                         var longPressFired = false
+                                        val velocityTracker = VelocityTracker().apply {
+                                            addPosition(down.uptimeMillis, down.position)
+                                        }
                                         val isPotentialDoubleTap = lastTapTime > 0L &&
                                             (downTime - lastTapTime) in 0L..doubleTapTimeout &&
                                             (downPosition - lastTapPosition).getDistance() < doubleTapSlopPx
@@ -873,8 +1024,8 @@ fun WordViewerScreen(
                                         val longPressJob = if (!isPotentialDoubleTap) {
                                             coroutineScope.launch {
                                                 delay(450)
-                                                if (!isMultiTouch && !hasMoved && !isDoubleTapDragging) {
-                                                    val visualMult = (liveZoomScale / committedScale).coerceAtLeast(0.1f)
+                                                if (!wasMultiTouchThisGesture && !hasMoved && !isDoubleTapDragging) {
+                                                    val visualMult = (liveZoomScale / latestCommittedScale).coerceAtLeast(0.1f)
                                                     val localY = (downPosition.y - livePanY) / visualMult
                                                     val visible = wordListState.layoutInfo.visibleItemsInfo
                                                     val hit = visible.firstOrNull { localY >= it.offset && localY <= it.offset + it.size }
@@ -906,11 +1057,13 @@ fun WordViewerScreen(
                                             }
 
                                             if (pressedCount >= 2 && firstPressed != null && secondPressed != null) {
-                                                if (!isMultiTouch) {
-                                                    isMultiTouch = true
+                                                if (!isPinchingCurrently) {
+                                                    wasMultiTouchThisGesture = true
+                                                    isPinchingCurrently = true
                                                     isDoubleTapDragging = false
                                                     longPressJob?.cancel()
                                                     zoomAnimationJob?.cancel()
+                                                    panFlingJob?.cancel()
                                                     gestureScale = liveZoomScale
                                                     gesturePanX = livePanX
                                                     gesturePanY = livePanY
@@ -932,7 +1085,7 @@ fun WordViewerScreen(
                                                     val effectiveStep = nextScale / gestureScale
                                                     gestureScale = nextScale
 
-                                                    val nextVisual = (gestureScale / committedScale).coerceAtLeast(0.2f)
+                                                    val nextVisual = (gestureScale / latestCommittedScale).coerceAtLeast(0.2f)
                                                     val rawX = currentCentroid.x - (currentCentroid.x - gesturePanX) * effectiveStep + panDelta.x
                                                     val rawY = currentCentroid.y - (currentCentroid.y - gesturePanY) * effectiveStep + panDelta.y
                                                     if (nextVisual >= 1f) {
@@ -956,18 +1109,38 @@ fun WordViewerScreen(
                                             } else if (pressedCount == 1 && firstPressed != null) {
                                                 prevDist = 0f
                                                 prevCentroid = Offset.Zero
-                                                if (isMultiTouch) {
-                                                    for (i in changes.indices) changes[i].consume()
+                                                val p = firstPressed
+                                                if (isPinchingCurrently) {
+                                                    // Seamlessly transition remaining finger into smooth single-finger scroll/pan
+                                                    isPinchingCurrently = false
+                                                    pannedAfterPinch = true
+                                                    hasMoved = true
+                                                    activeSinglePointerId = p.id
+                                                    lastSinglePosition = p.position
+                                                    velocityTracker.resetTracking()
+                                                    velocityTracker.addPosition(p.uptimeMillis, p.position)
+                                                    if (abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f) {
+                                                        p.consume()
+                                                    }
                                                 } else {
-                                                    val p = firstPressed
+                                                    if (p.id != activeSinglePointerId) {
+                                                        activeSinglePointerId = p.id
+                                                        lastSinglePosition = p.position
+                                                        velocityTracker.resetTracking()
+                                                    }
+                                                    velocityTracker.addPosition(p.uptimeMillis, p.position)
+
+                                                    var justStartedMove = false
                                                     if (!hasMoved && (p.position - downPosition).getDistance() > touchSlop) {
                                                         hasMoved = true
+                                                        justStartedMove = true
                                                         longPressJob?.cancel()
-                                                        if (isPotentialDoubleTap) {
+                                                        if (isPotentialDoubleTap && !wasMultiTouchThisGesture) {
                                                             isDoubleTapDragging = true
                                                             lastTapTime = 0L
                                                             prevQuickZoomY = p.position.y
                                                             zoomAnimationJob?.cancel()
+                                                            panFlingJob?.cancel()
                                                             gestureScale = liveZoomScale
                                                             gesturePanX = livePanX
                                                             gesturePanY = livePanY
@@ -984,7 +1157,7 @@ fun WordViewerScreen(
                                                             val effectiveStep = nextScale / gestureScale
                                                             gestureScale = nextScale
 
-                                                            val nextVisual = (gestureScale / committedScale).coerceAtLeast(0.2f)
+                                                            val nextVisual = (gestureScale / latestCommittedScale).coerceAtLeast(0.2f)
                                                             val rawX = downPosition.x - (downPosition.x - gesturePanX) * effectiveStep
                                                             val rawY = downPosition.y - (downPosition.y - gesturePanY) * effectiveStep
                                                             if (nextVisual >= 1f) {
@@ -1003,21 +1176,46 @@ fun WordViewerScreen(
                                                             livePanY = gesturePanY
                                                         }
                                                         p.consume()
+                                                    } else if (hasMoved && abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f) {
+                                                        val panDelta = if (justStartedMove && !pannedAfterPinch) {
+                                                            p.position - downPosition
+                                                        } else {
+                                                            p.position - lastSinglePosition
+                                                        }
+                                                        applyWordPanAndScroll(panDelta.x, panDelta.y)
+                                                        gestureScale = liveZoomScale
+                                                        gesturePanX = livePanX
+                                                        gesturePanY = livePanY
+                                                        p.consume()
                                                     }
+                                                    lastSinglePosition = p.position
                                                 }
                                             }
                                         } while (changes.any { it.pressed })
 
                                         longPressJob?.cancel()
 
-                                        if (isMultiTouch || isDoubleTapDragging) {
+                                        val visualAtEnd = (liveZoomScale / latestCommittedScale).coerceAtLeast(0.2f)
+                                        val needsVisualCommit = wasMultiTouchThisGesture ||
+                                            isDoubleTapDragging ||
+                                            abs(visualAtEnd - 1f) > 0.02f ||
+                                            abs(livePanX) > 0.5f ||
+                                            abs(livePanY) > 0.5f
+
+                                        if (needsVisualCommit) {
                                             lastTapTime = 0L
-                                            val settledScale = gestureScale.coerceIn(minZoomScale, maxZoomScale)
-                                            val currentPanY = gesturePanY
+                                            val currentScale = liveZoomScale
+                                            val settledScale = currentScale.coerceIn(minZoomScale, maxZoomScale)
+                                            val velocity = if (hasMoved && !isDoubleTapDragging) {
+                                                velocityTracker.calculateVelocity(Velocity(16_000f, 16_000f))
+                                            } else {
+                                                Velocity.Zero
+                                            }
                                             zoomAnimationJob?.cancel()
+                                            panFlingJob?.cancel()
                                             zoomAnimationJob = coroutineScope.launch {
-                                                if (abs(gestureScale - settledScale) > 0.01f) {
-                                                    zoomAnim.snapTo(gestureScale)
+                                                if (abs(currentScale - settledScale) > 0.01f) {
+                                                    zoomAnim.snapTo(currentScale)
                                                     zoomAnim.animateTo(
                                                         settledScale,
                                                         spring(stiffness = Spring.StiffnessMediumLow)
@@ -1025,7 +1223,44 @@ fun WordViewerScreen(
                                                         liveZoomScale = value
                                                     }
                                                 }
-                                                commitWordZoom(settledScale, currentPanY)
+                                                if (
+                                                    !isDoubleTapDragging &&
+                                                    hasMoved &&
+                                                    (abs(velocity.x) > 80f || abs(velocity.y) > 80f)
+                                                ) {
+                                                    panFlingJob = launch {
+                                                        kotlinx.coroutines.coroutineScope {
+                                                            if (abs(velocity.x) > 80f) {
+                                                                launch {
+                                                                    var prevX = 0f
+                                                                    AnimationState(0f, velocity.x).animateDecay(
+                                                                        exponentialDecay(frictionMultiplier = 0.85f)
+                                                                    ) {
+                                                                        val dx = value - prevX
+                                                                        prevX = value
+                                                                        val (movedX, _) = applyWordPanAndScroll(dx, 0f)
+                                                                        if (!movedX) cancelAnimation()
+                                                                    }
+                                                                }
+                                                            }
+                                                            if (abs(velocity.y) > 80f) {
+                                                                launch {
+                                                                    var prevY = 0f
+                                                                    AnimationState(0f, velocity.y).animateDecay(
+                                                                        exponentialDecay(frictionMultiplier = 0.85f)
+                                                                    ) {
+                                                                        val dy = value - prevY
+                                                                        prevY = value
+                                                                        val (_, movedY) = applyWordPanAndScroll(0f, dy)
+                                                                        if (!movedY) cancelAnimation()
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    panFlingJob?.join()
+                                                }
+                                                commitWordZoom(settledScale, livePanY)
                                             }
                                         } else if (!longPressFired) {
                                             val releaseTime = SystemClock.uptimeMillis()
@@ -1057,6 +1292,7 @@ fun WordViewerScreen(
                         ) {
                             LazyColumn(
                                 state = wordListState,
+                                userScrollEnabled = abs(visualMultiplier - 1f) <= 0.02f,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .widthIn(max = 760.dp)
@@ -1086,8 +1322,8 @@ fun WordViewerScreen(
                                 val highlightColor = when {
                                     longPressedParagraphIndex == index -> BrandPrimary.copy(alpha = 0.12f)
                                     isSearchActive && searchMatchIndices.getOrNull(currentMatchPos) == index -> Color(0xFFFEF08A)
-                                    isSearchActive && searchQuery.trim().length >= 2 &&
-                                        para.text.contains(searchQuery.trim(), ignoreCase = true) -> Color(0xFFFEF9C3)
+                                    isSearchActive && DocumentSearchUtils.isSearchableQuery(searchQuery) &&
+                                        DocumentSearchUtils.containsMultilingual(para.text, searchQuery) -> Color(0xFFFEF9C3)
                                     else -> Color.Transparent
                                 }
                                 val paraModifier = if (highlightColor != Color.Transparent) {
@@ -1156,29 +1392,110 @@ fun WordViewerScreen(
                         )
                     }
 
-                    // Floating Reset Zoom Pill when scaled
-                    if (kotlin.math.abs(zoomScale - 1.0f) > 0.05f) {
-                        Surface(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = 20.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .clickable {
-                                    animateWordZoomTo(1.0f)
-                                },
-                            shape = RoundedCornerShape(20.dp),
-                            color = Color.Black.copy(alpha = 0.8f),
-                            shadowElevation = 4.dp
-                        ) {
-                            Text(
-                                text = "${(zoomScale * 100).roundToInt()}% • Tap to Reset",
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                            )
+                    // Floating Overlays (Zoom pill, Translation Overlay & TTS Mini-Player)
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        TtsFloatingMiniPlayer(
+                            ttsState = ttsState,
+                            onCycleRate = {
+                                val rates = listOf(0.85f, 1.0f, 1.25f, 1.5f)
+                                val idx = rates.indexOfFirst { kotlin.math.abs(it - ttsState.speechRate) < 0.08f }
+                                val nextRate = rates[(idx + 1) % rates.size]
+                                ttsHelper.setSpeechRate(nextRate)
+                            },
+                            onStop = { ttsHelper.stop() },
+                            onDismissError = { ttsHelper.clearError() }
+                        )
+
+                        if (kotlin.math.abs(zoomScale - 1.0f) > 0.05f) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .clickable {
+                                        animateWordZoomTo(1.0f)
+                                    },
+                                shape = RoundedCornerShape(20.dp),
+                                color = Color.Black.copy(alpha = 0.8f),
+                                shadowElevation = 4.dp
+                            ) {
+                                Text(
+                                    text = "${(zoomScale * 100).roundToInt()}% • Tap to Reset",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                )
+                            }
                         }
                     }
+
+                    TranslationOverlayCard(
+                        visible = showTranslationOverlay,
+                        sourceLanguageCode = translateSourceLang,
+                        targetLanguageCode = translateTargetLang,
+                        detectedSourceCode = translateDetectedSource,
+                        sourceText = translateSourceText,
+                        translatedText = translatedText,
+                        statusMessage = translateStatusMsg,
+                        isTranslating = isTranslating,
+                        errorMessage = translateErrorMsg,
+                        pageLabel = "Paragraph ${wordListState.firstVisibleItemIndex + 1}",
+                        onSelectSourceLanguage = { code ->
+                            translateSourceLang = code
+                            triggerWordTranslation(translateSourceText, code, translateTargetLang)
+                        },
+                        onSelectTargetLanguage = { code ->
+                            translateTargetLang = code
+                            triggerWordTranslation(translateSourceText, translateSourceLang, code)
+                        },
+                        onSwapLanguages = {
+                            if (translateSourceLang == DocumentTranslator.AUTO_DETECT_CODE) {
+                                val guessedSrc = translateDetectedSource ?: TranslateLanguage.ENGLISH
+                                translateSourceLang = translateTargetLang
+                                translateTargetLang = guessedSrc
+                            } else {
+                                val prevSrc = translateSourceLang
+                                translateSourceLang = translateTargetLang
+                                translateTargetLang = prevSrc
+                            }
+                            triggerWordTranslation(translateSourceText, translateSourceLang, translateTargetLang)
+                        },
+                        onTranslatePage = {
+                            val startIdx = wordListState.firstVisibleItemIndex.coerceIn(0, wordDoc.paragraphs.lastIndex.coerceAtLeast(0))
+                            val sample = wordDoc.paragraphs
+                                .drop(startIdx)
+                                .map { it.text.trim() }
+                                .filter { it.isNotEmpty() }
+                                .take(25)
+                                .joinToString("\n\n")
+                                .take(3500)
+                            triggerWordTranslation(sample, translateSourceLang, translateTargetLang)
+                        },
+                        onTranslateCustomText = { custom ->
+                            triggerWordTranslation(custom, translateSourceLang, translateTargetLang)
+                        },
+                        onSpeakTranslation = { textToRead, langCode ->
+                            ttsHelper.speak(
+                                text = textToRead,
+                                preferredLocale = TextToSpeechHelper.localeForLanguageCode(langCode),
+                                label = "Translated (${DocumentTranslator.displayNameForCode(langCode)})"
+                            )
+                        },
+                        onCopyTranslation = { textToCopy ->
+                            copyToClipboard(context, "Translated Word Text", textToCopy)
+                        },
+                        onDismiss = {
+                            translateJob?.cancel()
+                            showTranslationOverlay = false
+                        },
+                        modifier = Modifier.align(Alignment.TopCenter)
+                    )
                 }
             }
         }
@@ -1236,13 +1553,29 @@ fun WordViewerScreen(
                 ) {
                     if (isTtsActive) {
                         ttsHelper.stop()
-                        isTtsActive = false
                     } else {
-                        isTtsActive = true
-                        ttsHelper.speak(activePara.text.take(1500))
+                        ttsHelper.speak(
+                            text = activePara.text,
+                            label = "Paragraph #${paraIndex + 1}"
+                        )
                     }
                     longPressedParagraph = null
                     longPressedParagraphIndex = null
+                },
+                LongPressActionItem(
+                    id = "word_translate",
+                    label = "Translate",
+                    subtitle = "ML Kit overlay",
+                    icon = Icons.Default.Translate,
+                    tint = Color(0xFF7C3AED),
+                    enabled = activePara.text.isNotBlank(),
+                    testTag = "word_long_press_translate"
+                ) {
+                    val textToTranslate = activePara.text
+                    longPressedParagraph = null
+                    longPressedParagraphIndex = null
+                    showTranslationOverlay = true
+                    triggerWordTranslation(textToTranslate, translateSourceLang, translateTargetLang)
                 },
                 LongPressActionItem(
                     id = "word_search",

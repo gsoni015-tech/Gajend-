@@ -14,6 +14,7 @@ import com.example.data.local.SortPreferences
 import com.example.data.repository.PdfRepository
 import com.example.pdf.PdfToolsHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +22,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -123,12 +126,22 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     val selectedPdf = MutableStateFlow<PdfEntity?>(null)
     val currentBookmarkStatus = MutableStateFlow(false)
-    val currentBookmarks = MutableStateFlow<List<BookmarkEntity>>(emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val currentBookmarks: StateFlow<List<BookmarkEntity>> = selectedPdf
+        .flatMapLatest { pdf ->
+            if (pdf == null) flowOf(emptyList()) else repository.getBookmarksForPdf(pdf.path)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allBookmarks: StateFlow<List<BookmarkEntity>> = repository.allBookmarks
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val isScanning = MutableStateFlow(false)
     val isProcessing = MutableStateFlow(false)
     val progressMessage = MutableStateFlow("")
     val pendingOpenDocument = MutableStateFlow<PdfEntity?>(null)
+    val pendingInitialPage = MutableStateFlow<Int?>(null)
     private var lastScanCompletedAtMs: Long = 0L
 
     val allPdfs = repository.allPdfs.stateIn(
@@ -235,8 +248,19 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         pendingOpenDocument.value = entity
     }
 
+    fun requestOpenDocumentAtPage(entity: PdfEntity, pageNumber: Int) {
+        pendingInitialPage.value = pageNumber.coerceAtLeast(1)
+        pendingOpenDocument.value = entity
+    }
+
     fun clearPendingOpenDocument() {
         pendingOpenDocument.value = null
+    }
+
+    fun consumePendingInitialPage(): Int? {
+        val page = pendingInitialPage.value
+        pendingInitialPage.value = null
+        return page
     }
 
     fun openPdf(entity: PdfEntity) {
@@ -260,8 +284,29 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleCurrentBookmark(path: String, page: Int, title: String) {
         viewModelScope.launch {
-            repository.toggleBookmark(path, page, title)
+            val saved = repository.toggleBookmark(path, page, title)
+            currentBookmarkStatus.value = saved
+            Toast.makeText(
+                getApplication(),
+                if (saved) "Bookmarked Page $page" else "Removed bookmark for Page $page",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun saveOrUpdateBookmark(path: String, page: Int, title: String) {
+        viewModelScope.launch {
+            repository.saveOrUpdateBookmark(path, page, title)
             checkBookmarkStatus(path, page)
+            Toast.makeText(getApplication(), "Saved bookmark for Page $page", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun removeBookmark(path: String, page: Int) {
+        viewModelScope.launch {
+            repository.removeBookmark(path, page)
+            checkBookmarkStatus(path, page)
+            Toast.makeText(getApplication(), "Removed bookmark for Page $page", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -457,7 +502,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             if (result != null) {
                 Toast.makeText(
                     context,
-                    "Saved ${result.totalPagesConverted} JPG images in ${result.outputDirectory.name}",
+                    "Saved ${result.totalPagesConverted} JPG images in ${result.displayLocation}",
                     Toast.LENGTH_LONG
                 ).show()
             } else {

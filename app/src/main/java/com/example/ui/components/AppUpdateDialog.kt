@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
@@ -100,6 +102,7 @@ fun AppUpdateDialog(
         }
 
         is UpdateCheckState.UpToDate -> {
+            val isPlayStoreMode = state.isPlayStoreManaged || !BuildConfig.ENABLE_DIRECT_APK_UPDATE
             AlertDialog(
                 onDismissRequest = onDismiss,
                 modifier = Modifier.testTag("app_update_dialog"),
@@ -113,40 +116,65 @@ fun AppUpdateDialog(
                 },
                 title = {
                     Text(
-                        text = "App is Up to Date",
+                        text = if (state.hasRemoteRelease || !isPlayStoreMode) "App is Up to Date" else "Google Play Updates",
                         fontWeight = FontWeight.Bold,
                         fontSize = 17.sp
                     )
                 },
                 text = {
                     Text(
-                        text = if (state.hasRemoteRelease) {
-                            "You are using the latest version (v${state.currentVersionName} • Build ${state.currentVersionCode})."
-                        } else {
-                            "You are using v${state.currentVersionName} (Build ${state.currentVersionCode}). No newer direct update is published right now — you can also check Google Play Store."
+                        text = when {
+                            state.hasRemoteRelease ->
+                                "You are running the latest version (v${state.currentVersionName} • Build ${state.currentVersionCode})."
+                            isPlayStoreMode ->
+                                "You are running v${state.currentVersionName} (Build ${state.currentVersionCode}). Updates for Narayani PDF Reader are delivered securely via Google Play Store. If no update appears on Play Store, your app is already up to date."
+                            else ->
+                                "You are using v${state.currentVersionName} (Build ${state.currentVersionCode}). No newer update is published right now — you can also check Google Play Store."
                         },
                         fontSize = 13.sp,
                         color = TextSecondary
                     )
                 },
                 confirmButton = {
-                    Button(
-                        onClick = onDismiss,
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
-                        modifier = Modifier.testTag("app_update_ok_button")
-                    ) {
-                        Text("OK")
+                    if (isPlayStoreMode) {
+                        Button(
+                            onClick = {
+                                onDismiss()
+                                onOpenPlayStore()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                            modifier = Modifier.testTag("app_update_play_store_button")
+                        ) {
+                            Text("Open Play Store")
+                        }
+                    } else {
+                        Button(
+                            onClick = onDismiss,
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                            modifier = Modifier.testTag("app_update_ok_button")
+                        ) {
+                            Text("OK")
+                        }
                     }
                 },
                 dismissButton = {
-                    TextButton(
-                        onClick = {
-                            onDismiss()
-                            onOpenPlayStore()
-                        },
-                        modifier = Modifier.testTag("app_update_play_store_button")
-                    ) {
-                        Text("Play Store")
+                    if (isPlayStoreMode) {
+                        TextButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("app_update_ok_button")
+                        ) {
+                            Text("OK")
+                        }
+                    } else {
+                        TextButton(
+                            onClick = {
+                                onDismiss()
+                                onOpenPlayStore()
+                            },
+                            modifier = Modifier.testTag("app_update_play_store_button")
+                        ) {
+                            Text("Play Store")
+                        }
                     }
                 }
             )
@@ -175,7 +203,9 @@ fun AppUpdateDialog(
                     )
                 },
                 text = {
-                    Column {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState())
+                    ) {
                         Text(
                             text = "Installed: v${state.currentVersionName} (Build ${state.currentVersionCode}) → New: v${release.latestVersionName} (Build ${release.latestVersionCode})",
                             fontSize = 12.sp,
@@ -185,7 +215,7 @@ fun AppUpdateDialog(
                         if (release.releaseNotes.isNotBlank()) {
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = "What's new:",
+                                text = "Release Notes:",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = TextPrimary
@@ -199,7 +229,7 @@ fun AppUpdateDialog(
                         } else {
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "Download and install the latest APK directly to update your app without losing saved files.",
+                                text = "A newer version of Narayani PDF Reader is available. Tap Download Update to continue.",
                                 fontSize = 13.sp,
                                 color = TextSecondary
                             )
@@ -214,7 +244,7 @@ fun AppUpdateDialog(
                             .minimumInteractiveComponentSize()
                             .testTag("app_update_now_button")
                     ) {
-                        Text("Update Now")
+                        Text("Download Update")
                     }
                 },
                 dismissButton = {
@@ -445,10 +475,11 @@ fun AppUpdateToolsCard(
             }
         }
         is UpdateCheckState.UpToDate -> {
-            if (state.hasRemoteRelease) {
-                "You are on the latest version"
-            } else {
-                "No newer update published yet"
+            when {
+                state.hasRemoteRelease -> "You are on the latest version (v${BuildConfig.VERSION_NAME})"
+                state.isPlayStoreManaged || !BuildConfig.ENABLE_DIRECT_APK_UPDATE ->
+                    "Checked • On v${BuildConfig.VERSION_NAME}"
+                else -> "No newer update published yet"
             }
         }
         is UpdateCheckState.Checking -> "Checking for updates..."
@@ -531,7 +562,7 @@ fun AppUpdateToolsCard(
                             .minimumInteractiveComponentSize()
                             .testTag("tools_check_update_button")
                     ) {
-                        Text("Update", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Download", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 readyToInstall != null -> {

@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -204,7 +205,7 @@ fun PdfToolsScreen(
     }
 
     val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetMultipleContents()
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
             selectedImageUris = uris
@@ -462,7 +463,9 @@ fun PdfToolsScreen(
                             when (tool.id) {
                                 "pdf_to_jpg" -> pdfPickerForJpg.launch(arrayOf("application/pdf"))
                                 "edit_pdf" -> pdfPickerForEdit.launch(arrayOf("application/pdf"))
-                                "image_to_pdf" -> imagePicker.launch("image/*")
+                                "image_to_pdf" -> imagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
                                 "compress_pdf" -> pdfPickerForCompress.launch(arrayOf("application/pdf"))
                                 "split_pdf" -> pdfPickerForSplit.launch(arrayOf("application/pdf"))
                                 "lock_pdf" -> pdfPickerForLock.launch(arrayOf("application/pdf"))
@@ -643,7 +646,7 @@ fun PdfToolsScreen(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Saved in: ${result.outputDirectory.name}",
+                        text = "Saved in: ${result.displayLocation}",
                         fontSize = 11.sp,
                         color = TextTertiary
                     )
@@ -653,18 +656,29 @@ fun PdfToolsScreen(
                 Button(
                     onClick = {
                         jpgConversionResult = null
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(Uri.fromFile(result.outputDirectory), "*/*")
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        val firstUri = result.savedUris.firstOrNull()
+                        if (firstUri != null) {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(firstUri, "image/jpeg")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Images saved in ${result.displayLocation}", Toast.LENGTH_SHORT).show()
                             }
-                            context.startActivity(intent)
-                        } catch (e: Exception) {
-                            Toast.makeText(context, "Images saved in Pictures/NarayaniPDF", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "Images saved in ${result.displayLocation}", Toast.LENGTH_SHORT).show()
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)
                 ) {
+                    Text("View Image")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { jpgConversionResult = null }) {
                     Text("Done")
                 }
             }

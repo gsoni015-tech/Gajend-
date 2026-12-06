@@ -80,6 +80,7 @@ fun AdMobBannerView(
     var adViewRef by remember { mutableStateOf<AdView?>(null) }
     var bannerState by remember { mutableStateOf(BannerAdState.LOADING) }
     var retryCount by remember { mutableIntStateOf(0) }
+    var lastFailureTimestampMs by remember { mutableStateOf(0L) }
 
     LaunchedEffect(bannerState, retryCount, isSdkInitialized) {
         if (isSdkInitialized &&
@@ -106,12 +107,18 @@ fun AdMobBannerView(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     try { adViewRef?.resume() } catch (_: Throwable) {}
-                    if (bannerState == BannerAdState.FAILED) {
+                    val now = System.currentTimeMillis()
+                    if (bannerState == BannerAdState.FAILED &&
+                        (now - lastFailureTimestampMs) >= AdMobManager.INTERSTITIAL_COOLDOWN_MS
+                    ) {
                         retryCount = 0
                         bannerState = BannerAdState.LOADING
                         try {
                             adViewRef?.loadAd(AdRequest.Builder().build())
-                        } catch (_: Throwable) {}
+                        } catch (_: Throwable) {
+                            lastFailureTimestampMs = System.currentTimeMillis()
+                            bannerState = BannerAdState.FAILED
+                        }
                     }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
@@ -228,11 +235,13 @@ fun AdMobBannerView(
                                     override fun onAdLoaded() {
                                         bannerState = BannerAdState.LOADED
                                         retryCount = 0
+                                        lastFailureTimestampMs = 0L
                                         Log.d("AdMobBannerView", "AdMob banner loaded")
                                     }
 
                                     override fun onAdFailedToLoad(loadAdError: LoadAdError) {
                                         Log.w("AdMobBannerView", "AdMob banner failed to load: ${loadAdError.message}")
+                                        lastFailureTimestampMs = System.currentTimeMillis()
                                         if (retryCount < AdMobManager.MAX_LOAD_RETRIES) {
                                             retryCount += 1
                                             bannerState = BannerAdState.RETRYING
@@ -245,6 +254,7 @@ fun AdMobBannerView(
                                 try {
                                     loadAd(AdRequest.Builder().build())
                                 } catch (t: Throwable) {
+                                    lastFailureTimestampMs = System.currentTimeMillis()
                                     bannerState = BannerAdState.FAILED
                                     Log.e("AdMobBannerView", "Failed to start banner ad load", t)
                                 }

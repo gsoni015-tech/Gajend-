@@ -8,8 +8,11 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
@@ -107,8 +110,10 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -117,6 +122,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -124,6 +130,7 @@ import com.example.ads.AdMobBannerView
 import com.example.ads.AdMobManager
 import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
+import com.example.pdf.text.DocumentSearchUtils
 import com.example.reader.ExcelDocument
 import com.example.reader.ExcelTableData
 import com.example.reader.OfficeDocumentHelper
@@ -223,6 +230,7 @@ fun ExcelViewerScreen(
     var currentMinZoomScale by remember { mutableFloatStateOf(0.12f) }
     val maxZoomScale = 3.0f
     var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
+    var panFlingJob by remember { mutableStateOf<Job?>(null) }
 
     val horizontalScrollState = rememberScrollState()
     val gridListState = rememberLazyListState()
@@ -246,18 +254,30 @@ fun ExcelViewerScreen(
         }
         committedScale = settledScale
         liveZoomScale = settledScale
-        livePanX = 0f
         livePanY = 0f
         zoomAnim.snapTo(settledScale)
-        panXAnim.snapTo(0f)
         panYAnim.snapTo(0f)
         if (!isListView) {
-            pendingCommitScrollX = targetScrollX
-            if (currentPanY < -0.5f) {
+            if (targetScrollX != horizontalScrollState.value) {
+                // Keep horizontal visual position continuous until LaunchedEffect updates horizontalScrollState
+                livePanX = -(targetScrollX - horizontalScrollState.value).toFloat()
+                panXAnim.snapTo(livePanX)
+                pendingCommitScrollX = targetScrollX
+            } else {
+                livePanX = 0f
+                panXAnim.snapTo(0f)
+                pendingCommitScrollX = null
+            }
+            if (abs(currentPanY) > 0.5f) {
                 gridListState.scrollBy(-currentPanY)
             }
-        } else if (currentPanY < -0.5f) {
-            cardListState.scrollBy(-currentPanY)
+        } else {
+            livePanX = 0f
+            panXAnim.snapTo(0f)
+            pendingCommitScrollX = null
+            if (abs(currentPanY) > 0.5f) {
+                cardListState.scrollBy(-currentPanY)
+            }
         }
     }
 
@@ -269,6 +289,7 @@ fun ExcelViewerScreen(
         resetHorizontalScroll: Boolean = false
     ) {
         zoomAnimationJob?.cancel()
+        panFlingJob?.cancel()
         zoomAnimationJob = coroutineScope.launch {
             val startScale = liveZoomScale.coerceAtLeast(0.05f)
             val clampedTarget = target.coerceIn(currentMinZoomScale, maxZoomScale)
@@ -343,6 +364,7 @@ fun ExcelViewerScreen(
 
     LaunchedEffect(selectedSheetIndex) {
         zoomAnimationJob?.cancel()
+        panFlingJob?.cancel()
         livePanX = 0f
         livePanY = 0f
         panXAnim.snapTo(0f)
@@ -356,6 +378,8 @@ fun ExcelViewerScreen(
     LaunchedEffect(committedScale, pendingCommitScrollX) {
         val targetX = pendingCommitScrollX ?: return@LaunchedEffect
         horizontalScrollState.scrollTo(targetX.coerceAtLeast(0))
+        livePanX = 0f
+        panXAnim.snapTo(0f)
         pendingCommitScrollX = null
     }
 
@@ -379,20 +403,19 @@ fun ExcelViewerScreen(
     }
 
     val searchHits = remember(activeSheetNameAndData, searchQuery) {
-        val q = searchQuery.trim()
         val sheet = activeSheetNameAndData?.second
-        if (q.length < 2 || sheet == null) {
+        if (!DocumentSearchUtils.isSearchableQuery(searchQuery) || sheet == null) {
             emptyList()
         } else {
             buildList {
                 sheet.headers.forEachIndexed { colIdx, header ->
-                    if (header.contains(q, ignoreCase = true)) {
+                    if (DocumentSearchUtils.containsMultilingual(header, searchQuery)) {
                         add(ExcelSearchHit(rowIndex = -1, colIndex = colIdx))
                     }
                 }
                 sheet.rows.forEachIndexed { rowIdx, row ->
                     row.forEachIndexed { colIdx, cell ->
-                        if (cell.contains(q, ignoreCase = true)) {
+                        if (DocumentSearchUtils.containsMultilingual(cell, searchQuery)) {
                             add(ExcelSearchHit(rowIndex = rowIdx, colIndex = colIdx))
                         }
                     }
@@ -1053,14 +1076,62 @@ fun ExcelViewerScreen(
                                 val latestGridPadPx by rememberUpdatedState(gridPadPx)
                                 val latestFontOverride by rememberUpdatedState(selectedFontOverride)
                                 val latestPrimaryFont by rememberUpdatedState(detectedPrimaryFont)
+                                val latestCommittedScale by rememberUpdatedState(committedScale)
+                                val latestMinZoomScale by rememberUpdatedState(minZoomScale)
+                                val latestMaxZoomScale by rememberUpdatedState(maxZoomScale)
+
+                                fun applyExcel2DPanAndScroll(deltaX: Float, deltaY: Float): Pair<Boolean, Boolean> {
+                                    val baseCommitted = latestCommittedScale.coerceAtLeast(0.05f)
+                                    val visual = (liveZoomScale / baseCommitted).coerceAtLeast(0.15f)
+                                    val activeListState = if (isListView) cardListState else gridListState
+                                    var movedX = false
+                                    var movedY = false
+                                    if (abs(visual - 1f) > 0.02f && visual >= 1f) {
+                                        val maxX = ((visual - 1f) * viewportWidthPx).coerceAtLeast(0f)
+                                        val maxY = ((visual - 1f) * viewportHeightPx).coerceAtLeast(0f)
+
+                                        if (!isListView) {
+                                            val targetX = livePanX + deltaX
+                                            val clampedX = targetX.coerceIn(-maxX, 0f)
+                                            val absorbedX = clampedX - livePanX
+                                            livePanX = clampedX
+                                            val leftoverX = deltaX - absorbedX
+                                            var consumedH = 0f
+                                            if (abs(leftoverX) > 0.01f) {
+                                                consumedH = horizontalScrollState.dispatchRawDelta(-leftoverX / visual)
+                                            }
+                                            movedX = abs(absorbedX) > 0.01f || abs(consumedH) > 0.01f
+                                        } else {
+                                            val nextX = (livePanX + deltaX).coerceIn(-maxX, 0f)
+                                            movedX = abs(nextX - livePanX) > 0.01f
+                                            livePanX = nextX
+                                        }
+
+                                        val targetY = livePanY + deltaY
+                                        val clampedY = targetY.coerceIn(-maxY, 0f)
+                                        val absorbedY = clampedY - livePanY
+                                        livePanY = clampedY
+                                        val leftoverY = deltaY - absorbedY
+                                        var consumedV = 0f
+                                        if (abs(leftoverY) > 0.01f) {
+                                            consumedV = activeListState.dispatchRawDelta(-leftoverY / visual)
+                                        }
+                                        movedY = abs(absorbedY) > 0.01f || abs(consumedV) > 0.01f
+                                    } else {
+                                        if (!isListView) {
+                                            val consumedH = horizontalScrollState.dispatchRawDelta(-deltaX / visual)
+                                            movedX = abs(consumedH) > 0.01f
+                                        }
+                                        val consumedV = activeListState.dispatchRawDelta(-deltaY / visual)
+                                        movedY = abs(consumedV) > 0.01f
+                                    }
+                                    return movedX to movedY
+                                }
 
                                 val gestureModifier = Modifier.pointerInput(
-                                    minZoomScale,
-                                    maxZoomScale,
                                     isListView,
                                     viewportWidthPx,
-                                    viewportHeightPx,
-                                    committedScale
+                                    viewportHeightPx
                                 ) {
                                     var lastTapTime = 0L
                                     var lastTapPosition = Offset.Zero
@@ -1071,11 +1142,20 @@ fun ExcelViewerScreen(
                                             requireUnconsumed = false,
                                             pass = PointerEventPass.Initial
                                         )
+                                        zoomAnimationJob?.cancel()
+                                        panFlingJob?.cancel()
                                         val downTime = SystemClock.uptimeMillis()
                                         val downPosition = down.position
-                                        var isMultiTouch = false
+                                        var activeSinglePointerId: PointerId = down.id
+                                        var lastSinglePosition = down.position
+                                        var wasMultiTouchThisGesture = false
+                                        var isPinchingCurrently = false
+                                        var pannedAfterPinch = false
                                         var hasMoved = false
                                         var longPressFired = false
+                                        val velocityTracker = VelocityTracker().apply {
+                                            addPosition(down.uptimeMillis, down.position)
+                                        }
                                         val isPotentialDoubleTap = lastTapTime > 0L &&
                                             (downTime - lastTapTime) in 0L..doubleTapTimeout &&
                                             (downPosition - lastTapPosition).getDistance() < doubleTapSlopPx
@@ -1090,10 +1170,10 @@ fun ExcelViewerScreen(
                                         val longPressJob = if (!isPotentialDoubleTap) {
                                             coroutineScope.launch {
                                                 delay(450)
-                                                if (!isMultiTouch && !hasMoved && !isDoubleTapDragging) {
+                                                if (!wasMultiTouchThisGesture && !hasMoved && !isDoubleTapDragging) {
                                                     val s = latestSheet
                                                     val sName = latestSheetName
-                                                    val visualMult = (liveZoomScale / committedScale).coerceAtLeast(0.1f)
+                                                    val visualMult = (liveZoomScale / latestCommittedScale).coerceAtLeast(0.1f)
                                                     val localX = (downPosition.x - livePanX) / visualMult
                                                     val localY = (downPosition.y - livePanY) / visualMult
 
@@ -1174,11 +1254,13 @@ fun ExcelViewerScreen(
                                             }
 
                                             if (pressedCount >= 2 && firstPressed != null && secondPressed != null) {
-                                                if (!isMultiTouch) {
-                                                    isMultiTouch = true
+                                                if (!isPinchingCurrently) {
+                                                    wasMultiTouchThisGesture = true
+                                                    isPinchingCurrently = true
                                                     isDoubleTapDragging = false
                                                     longPressJob?.cancel()
                                                     zoomAnimationJob?.cancel()
+                                                    panFlingJob?.cancel()
                                                     gestureScale = liveZoomScale
                                                     gesturePanX = livePanX
                                                     gesturePanY = livePanY
@@ -1196,11 +1278,11 @@ fun ExcelViewerScreen(
                                                         Offset.Zero
                                                     }
                                                     val nextScale = (gestureScale * zoomStep)
-                                                        .coerceIn(minZoomScale * 0.88f, maxZoomScale * 1.12f)
+                                                        .coerceIn(latestMinZoomScale * 0.88f, latestMaxZoomScale * 1.12f)
                                                     val effectiveStep = nextScale / gestureScale
                                                     gestureScale = nextScale
 
-                                                    val nextVisual = (gestureScale / committedScale).coerceAtLeast(0.15f)
+                                                    val nextVisual = (gestureScale / latestCommittedScale).coerceAtLeast(0.15f)
                                                     val rawX = currentCentroid.x - (currentCentroid.x - gesturePanX) * effectiveStep + panDelta.x
                                                     val rawY = currentCentroid.y - (currentCentroid.y - gesturePanY) * effectiveStep + panDelta.y
                                                     if (nextVisual >= 1f) {
@@ -1224,18 +1306,38 @@ fun ExcelViewerScreen(
                                             } else if (pressedCount == 1 && firstPressed != null) {
                                                 prevDist = 0f
                                                 prevCentroid = Offset.Zero
-                                                if (isMultiTouch) {
-                                                    for (i in changes.indices) changes[i].consume()
+                                                val p = firstPressed
+                                                if (isPinchingCurrently) {
+                                                    // Seamlessly hand off remaining finger to 2D pan/scroll
+                                                    isPinchingCurrently = false
+                                                    pannedAfterPinch = true
+                                                    hasMoved = true
+                                                    activeSinglePointerId = p.id
+                                                    lastSinglePosition = p.position
+                                                    velocityTracker.resetTracking()
+                                                    velocityTracker.addPosition(p.uptimeMillis, p.position)
+                                                    if (!isListView || abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f) {
+                                                        p.consume()
+                                                    }
                                                 } else {
-                                                    val p = firstPressed
+                                                    if (p.id != activeSinglePointerId) {
+                                                        activeSinglePointerId = p.id
+                                                        lastSinglePosition = p.position
+                                                        velocityTracker.resetTracking()
+                                                    }
+                                                    velocityTracker.addPosition(p.uptimeMillis, p.position)
+
+                                                    var justStartedMove = false
                                                     if (!hasMoved && (p.position - downPosition).getDistance() > touchSlop) {
                                                         hasMoved = true
+                                                        justStartedMove = true
                                                         longPressJob?.cancel()
-                                                        if (isPotentialDoubleTap) {
+                                                        if (isPotentialDoubleTap && !wasMultiTouchThisGesture) {
                                                             isDoubleTapDragging = true
                                                             lastTapTime = 0L
                                                             prevQuickZoomY = p.position.y
                                                             zoomAnimationJob?.cancel()
+                                                            panFlingJob?.cancel()
                                                             gestureScale = liveZoomScale
                                                             gesturePanX = livePanX
                                                             gesturePanY = livePanY
@@ -1248,11 +1350,11 @@ fun ExcelViewerScreen(
                                                             val deltaDp = dy / density.density.coerceAtLeast(0.5f)
                                                             val zoomStep = exp(deltaDp * 0.0075f)
                                                             val nextScale = (gestureScale * zoomStep)
-                                                                .coerceIn(minZoomScale * 0.88f, maxZoomScale * 1.12f)
+                                                                .coerceIn(latestMinZoomScale * 0.88f, latestMaxZoomScale * 1.12f)
                                                             val effectiveStep = nextScale / gestureScale
                                                             gestureScale = nextScale
 
-                                                            val nextVisual = (gestureScale / committedScale).coerceAtLeast(0.15f)
+                                                            val nextVisual = (gestureScale / latestCommittedScale).coerceAtLeast(0.15f)
                                                             val rawX = downPosition.x - (downPosition.x - gesturePanX) * effectiveStep
                                                             val rawY = downPosition.y - (downPosition.y - gesturePanY) * effectiveStep
                                                             if (nextVisual >= 1f) {
@@ -1271,22 +1373,56 @@ fun ExcelViewerScreen(
                                                             livePanY = gesturePanY
                                                         }
                                                         p.consume()
+                                                    } else if (
+                                                        hasMoved &&
+                                                        (!isListView || abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f)
+                                                    ) {
+                                                        // Grid View always drives simultaneous X+Y scroll without single-axis lock;
+                                                        // Card List View delegates pan+scroll here whenever visual zoom is active.
+                                                        val panDelta = if (justStartedMove && !pannedAfterPinch) {
+                                                            p.position - downPosition
+                                                        } else {
+                                                            p.position - lastSinglePosition
+                                                        }
+                                                        applyExcel2DPanAndScroll(panDelta.x, panDelta.y)
+                                                        gestureScale = liveZoomScale
+                                                        gesturePanX = livePanX
+                                                        gesturePanY = livePanY
+                                                        p.consume()
                                                     }
+                                                    lastSinglePosition = p.position
                                                 }
                                             }
                                         } while (changes.any { it.pressed })
 
                                         longPressJob?.cancel()
 
-                                        if (isMultiTouch || isDoubleTapDragging) {
-                                            lastTapTime = 0L
-                                            val settledScale = gestureScale.coerceIn(minZoomScale, maxZoomScale)
-                                            val currentPanX = gesturePanX
-                                            val currentPanY = gesturePanY
+                                        val visualAtEnd = (liveZoomScale / latestCommittedScale).coerceAtLeast(0.15f)
+                                        val needsVisualCommit = wasMultiTouchThisGesture ||
+                                            isDoubleTapDragging ||
+                                            abs(visualAtEnd - 1f) > 0.02f ||
+                                            abs(livePanX) > 0.5f ||
+                                            abs(livePanY) > 0.5f
+                                        val shouldFling2D = !isDoubleTapDragging &&
+                                            hasMoved &&
+                                            (!isListView || needsVisualCommit)
+
+                                        if (needsVisualCommit || shouldFling2D) {
+                                            if (wasMultiTouchThisGesture || isDoubleTapDragging || isPotentialDoubleTap) {
+                                                lastTapTime = 0L
+                                            }
+                                            val currentScale = liveZoomScale
+                                            val settledScale = currentScale.coerceIn(latestMinZoomScale, latestMaxZoomScale)
+                                            val velocity = if (shouldFling2D) {
+                                                velocityTracker.calculateVelocity(Velocity(16_000f, 16_000f))
+                                            } else {
+                                                Velocity.Zero
+                                            }
                                             zoomAnimationJob?.cancel()
+                                            panFlingJob?.cancel()
                                             zoomAnimationJob = coroutineScope.launch {
-                                                if (abs(gestureScale - settledScale) > 0.01f) {
-                                                    zoomAnim.snapTo(gestureScale)
+                                                if (abs(currentScale - settledScale) > 0.01f) {
+                                                    zoomAnim.snapTo(currentScale)
                                                     zoomAnim.animateTo(
                                                         settledScale,
                                                         spring(stiffness = Spring.StiffnessMediumLow)
@@ -1294,7 +1430,50 @@ fun ExcelViewerScreen(
                                                         liveZoomScale = value
                                                     }
                                                 }
-                                                commitExcelZoom(settledScale, currentPanX, currentPanY)
+                                                if (
+                                                    shouldFling2D &&
+                                                    (abs(velocity.x) > 80f || abs(velocity.y) > 80f)
+                                                ) {
+                                                    panFlingJob = launch {
+                                                        kotlinx.coroutines.coroutineScope {
+                                                            if (!isListView && abs(velocity.x) > 80f) {
+                                                                launch {
+                                                                    var prevX = 0f
+                                                                    AnimationState(0f, velocity.x).animateDecay(
+                                                                        exponentialDecay(frictionMultiplier = 0.85f)
+                                                                    ) {
+                                                                        val dx = value - prevX
+                                                                        prevX = value
+                                                                        val (movedX, _) = applyExcel2DPanAndScroll(dx, 0f)
+                                                                        if (!movedX) cancelAnimation()
+                                                                    }
+                                                                }
+                                                            }
+                                                            if (abs(velocity.y) > 80f) {
+                                                                launch {
+                                                                    var prevY = 0f
+                                                                    AnimationState(0f, velocity.y).animateDecay(
+                                                                        exponentialDecay(frictionMultiplier = 0.85f)
+                                                                    ) {
+                                                                        val dy = value - prevY
+                                                                        prevY = value
+                                                                        val (_, movedY) = applyExcel2DPanAndScroll(0f, dy)
+                                                                        if (!movedY) cancelAnimation()
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    panFlingJob?.join()
+                                                }
+                                                if (
+                                                    needsVisualCommit ||
+                                                    abs(settledScale - latestCommittedScale) > 0.01f ||
+                                                    abs(livePanX) > 0.5f ||
+                                                    abs(livePanY) > 0.5f
+                                                ) {
+                                                    commitExcelZoom(settledScale, livePanX, livePanY)
+                                                }
                                             }
                                         } else if (!longPressFired) {
                                             val releaseTime = SystemClock.uptimeMillis()
@@ -1333,6 +1512,7 @@ fun ExcelViewerScreen(
                                     ) {
                                         LazyColumn(
                                             state = cardListState,
+                                            userScrollEnabled = abs(visualMultiplier - 1f) <= 0.02f,
                                             modifier = Modifier
                                                 .fillMaxSize()
                                                 .graphicsLayer {
@@ -1351,8 +1531,9 @@ fun ExcelViewerScreen(
                                                 contentType = { _, _ -> "excel_list_card" }
                                             ) { rowIndex, rowCells ->
                                                 val rowFonts = sheet.rowFonts.getOrNull(rowIndex)
-                                                val isRowSearchMatch = isSearchActive && searchQuery.trim().length >= 2 &&
-                                                    rowCells.any { it.contains(searchQuery.trim(), ignoreCase = true) }
+                                                val isRowSearchMatch = isSearchActive &&
+                                                    DocumentSearchUtils.isSearchableQuery(searchQuery) &&
+                                                    rowCells.any { DocumentSearchUtils.containsMultilingual(it, searchQuery) }
                                                 val isActiveRowHit = isSearchActive && searchHits.getOrNull(currentMatchPos)?.rowIndex == rowIndex
                                                 Surface(
                                                     modifier = Modifier.fillMaxWidth(),
@@ -1448,10 +1629,11 @@ fun ExcelViewerScreen(
                                                     translationY = livePanY
                                                     transformOrigin = TransformOrigin(0f, 0f)
                                                 }
-                                                .horizontalScroll(horizontalScrollState)
+                                                .horizontalScroll(horizontalScrollState, enabled = false)
                                         ) {
                                             LazyColumn(
                                                 state = gridListState,
+                                                userScrollEnabled = false,
                                                 modifier = Modifier
                                                     .fillMaxSize()
                                                     .padding(
@@ -1526,8 +1708,8 @@ fun ExcelViewerScreen(
                                                                 ?: detectedPrimaryFont
                                                             val isSelectedCell = activeSelection?.rowIndex == rowIndex && activeSelection.colIndex == colIdx
                                                             val isActiveHitCell = activeHit?.rowIndex == rowIndex && activeHit.colIndex == colIdx
-                                                            val isMatchCell = trimmedQuery.length >= 2 &&
-                                                                cell.contains(trimmedQuery, ignoreCase = true)
+                                                            val isMatchCell = DocumentSearchUtils.isSearchableQuery(trimmedQuery) &&
+                                                                DocumentSearchUtils.containsMultilingual(cell, trimmedQuery)
                                                             val cellBg = when {
                                                                 isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
                                                                 isActiveHitCell -> Color(0xFFFEF08A)

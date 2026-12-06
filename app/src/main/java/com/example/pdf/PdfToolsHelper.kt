@@ -31,9 +31,11 @@ object PdfToolsHelper {
     }
 
     data class PdfToJpgResult(
-        val outputDirectory: File,
+        val outputDirectory: File?,
         val savedImages: List<File>,
-        val totalPagesConverted: Int
+        val totalPagesConverted: Int,
+        val savedUris: List<Uri> = emptyList(),
+        val displayLocation: String = "Pictures/NarayaniPDF"
     )
 
     suspend fun convertImagesToPdf(
@@ -235,43 +237,129 @@ object PdfToolsHelper {
     ): PdfToJpgResult? = withContext(Dispatchers.IO) {
         try {
             val baseName = pdfFile.nameWithoutExtension
-            val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            val outputFolder = File(picturesDir, "NarayaniPDF/$baseName").apply { mkdirs() }
+                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .ifBlank { "PDF" }
+            val safeQuality = qualityPercent.coerceIn(30, 100)
+            val relativeSubdir = "${Environment.DIRECTORY_PICTURES}/NarayaniPDF/$baseName"
 
             val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
             val renderer = PdfRenderer(pfd)
             val totalPages = renderer.pageCount
             val pagesToConvert = selectedPages ?: (1..totalPages).toList()
             val savedFiles = mutableListOf<File>()
+            val savedUris = mutableListOf<Uri>()
+            var legacyOutputFolder: File? = null
 
-            for (pageNumber in pagesToConvert) {
-                val pageIndex = pageNumber - 1
-                if (pageIndex !in 0 until totalPages) continue
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val collection = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                for (pageNumber in pagesToConvert) {
+                    val pageIndex = pageNumber - 1
+                    if (pageIndex !in 0 until totalPages) continue
 
-                val page = renderer.openPage(pageIndex)
-                val width = (page.width * scaleFactor).toInt()
-                val height = (page.height * scaleFactor).toInt()
+                    val page = renderer.openPage(pageIndex)
+                    val width = (page.width * scaleFactor).toInt().coerceAtLeast(1)
+                    val height = (page.height * scaleFactor).toInt().coerceAtLeast(1)
 
-                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(android.graphics.Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
+                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(android.graphics.Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
 
-                val imgFile = File(outputFolder, "${baseName}_page_${pageNumber}.jpg")
-                FileOutputStream(imgFile).use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, qualityPercent.coerceIn(30, 100), out)
+                    val fileName = "${baseName}_page_${pageNumber}.jpg"
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                        put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                        put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, relativeSubdir)
+                        put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = resolver.insert(collection, values)
+                    if (uri != null) {
+                        var wrote = false
+                        try {
+                            resolver.openOutputStream(uri)?.use { out ->
+                                wrote = bitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, out)
+                            }
+                            if (wrote) {
+                                values.clear()
+                                values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+                                resolver.update(uri, values, null, null)
+                                savedUris.add(uri)
+                            } else {
+                                resolver.delete(uri, null, null)
+                            }
+                        } catch (e: Exception) {
+                            try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                            throw e
+                        }
+                    }
+                    bitmap.recycle()
                 }
-                bitmap.recycle()
-                savedFiles.add(imgFile)
+            } else {
+                val hasLegacyWrite = androidx.core.content.ContextCompat.checkSelfPermission(
+                    context,
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val picturesBase = if (hasLegacyWrite) {
+                    @Suppress("DEPRECATION")
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                } else {
+                    context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir
+                }
+                val outputFolder = File(picturesBase, "NarayaniPDF/$baseName").apply { mkdirs() }
+                legacyOutputFolder = outputFolder
+
+                for (pageNumber in pagesToConvert) {
+                    val pageIndex = pageNumber - 1
+                    if (pageIndex !in 0 until totalPages) continue
+
+                    val page = renderer.openPage(pageIndex)
+                    val width = (page.width * scaleFactor).toInt().coerceAtLeast(1)
+                    val height = (page.height * scaleFactor).toInt().coerceAtLeast(1)
+
+                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(android.graphics.Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    page.close()
+
+                    val imgFile = File(outputFolder, "${baseName}_page_${pageNumber}.jpg")
+                    FileOutputStream(imgFile).use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, out)
+                    }
+                    bitmap.recycle()
+                    savedFiles.add(imgFile)
+                    try {
+                        savedUris.add(
+                            androidx.core.content.FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.provider",
+                                imgFile
+                            )
+                        )
+                    } catch (_: Exception) {}
+                }
+                if (savedFiles.isNotEmpty() && hasLegacyWrite) {
+                    android.media.MediaScannerConnection.scanFile(
+                        context,
+                        savedFiles.map { it.absolutePath }.toTypedArray(),
+                        arrayOf("image/jpeg"),
+                        null
+                    )
+                }
             }
 
             renderer.close()
             pfd.close()
 
+            val count = maxOf(savedUris.size, savedFiles.size)
+            if (count == 0) return@withContext null
+
             PdfToJpgResult(
-                outputDirectory = outputFolder,
+                outputDirectory = legacyOutputFolder,
                 savedImages = savedFiles,
-                totalPagesConverted = savedFiles.size
+                totalPagesConverted = count,
+                savedUris = savedUris,
+                displayLocation = "Pictures/NarayaniPDF/$baseName"
             )
         } catch (e: Exception) {
             e.printStackTrace()

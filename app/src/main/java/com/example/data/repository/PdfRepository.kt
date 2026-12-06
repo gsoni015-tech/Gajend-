@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -380,19 +381,21 @@ class PdfRepository(private val context: Context) {
                 e.printStackTrace()
             }
 
-            // 2. Direct filesystem scan of key storage directories (canonicalized & visited-set deduplicated)
+            // 2. Scan app-owned storage always; scan shared public directories directly only on pre-Q (Android 9 and below)
             val scanRoots = mutableListOf<File>()
             try {
-                scanRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS))
-                scanRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS))
-                scanRoots.add(File(Environment.getExternalStorageDirectory(), "Download"))
-                scanRoots.add(File(Environment.getExternalStorageDirectory(), "Documents"))
-                scanRoots.add(File(Environment.getExternalStorageDirectory(), "DCIM"))
-                scanRoots.add(File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Documents"))
-                scanRoots.add(File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents"))
-                scanRoots.add(File(Environment.getExternalStorageDirectory(), "Telegram/Telegram Documents"))
                 scanRoots.add(File(context.filesDir, "NarayaniDocuments"))
-                scanRoots.add(Environment.getExternalStorageDirectory())
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    scanRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS))
+                    scanRoots.add(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS))
+                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "Download"))
+                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "Documents"))
+                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "DCIM"))
+                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Documents"))
+                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Documents"))
+                    scanRoots.add(File(Environment.getExternalStorageDirectory(), "Telegram/Telegram Documents"))
+                    scanRoots.add(Environment.getExternalStorageDirectory())
+                }
             } catch (_: Exception) {}
 
             val visitedDirs = HashSet<String>()
@@ -421,7 +424,8 @@ class PdfRepository(private val context: Context) {
             }
 
             // Detect files deleted externally from Device Gallery / File Manager / Downloads
-            val hasFullStorageAccess = PermissionUtils.hasStoragePermission(context)
+            val hasMediaStoreReadAccess = PermissionUtils.hasStoragePermission(context)
+            val hasLegacyDirectFs = PermissionUtils.hasLegacyDirectFileAccess(context)
             val appFilesCanonical = canonicalPathSafe(context.filesDir)
             val appCacheCanonical = canonicalPathSafe(context.cacheDir)
             val missingPaths = mutableListOf<String>()
@@ -429,12 +433,12 @@ class PdfRepository(private val context: Context) {
             for (existing in currentEntities) {
                 if (existing.path in pathsToDelete) continue
                 val canVerify = if (existing.path.startsWith("content://")) {
-                    hasFullStorageAccess
+                    hasMediaStoreReadAccess
                 } else {
                     val canonical = canonicalPathSafe(File(existing.path))
                     canonical.startsWith(appFilesCanonical) ||
                         canonical.startsWith(appCacheCanonical) ||
-                        hasFullStorageAccess ||
+                        hasLegacyDirectFs ||
                         (File(existing.path).parentFile?.let { it.exists() && it.canRead() } == true)
                 }
                 if (canVerify && !isEntityAccessible(existing)) {
@@ -594,6 +598,16 @@ class PdfRepository(private val context: Context) {
 
     suspend fun importPdfFromUri(uri: Uri, hintMimeType: String? = null): PdfEntity? = withContext(Dispatchers.IO) {
         try {
+            if (uri.scheme.equals("content", ignoreCase = true)) {
+                try {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Exception) {
+                    // Transient ACTION_VIEW / ACTION_SEND grants may not support persistable permission
+                }
+            }
             val allExisting = dao.getAllPdfsList()
             val uriStr = uri.toString()
 
@@ -851,14 +865,33 @@ class PdfRepository(private val context: Context) {
         dao.getPdfByPath(path)
     }
 
+    val allBookmarks: Flow<List<BookmarkEntity>> = dao.getAllBookmarks()
+
     fun getBookmarksForPdf(path: String): Flow<List<BookmarkEntity>> = dao.getBookmarksForPdf(path)
 
-    suspend fun toggleBookmark(path: String, page: Int, title: String) = withContext(Dispatchers.IO) {
+    suspend fun toggleBookmark(path: String, page: Int, title: String): Boolean = withContext(Dispatchers.IO) {
         if (dao.isBookmarked(path, page)) {
             dao.deleteBookmark(path, page)
+            false
         } else {
-            dao.insertBookmark(BookmarkEntity(pdfPath = path, pageNumber = page, title = title))
+            val cleanTitle = title.trim().ifBlank { "Page $page" }
+            dao.insertBookmark(BookmarkEntity(pdfPath = path, pageNumber = page, title = cleanTitle))
+            true
         }
+    }
+
+    suspend fun saveOrUpdateBookmark(path: String, page: Int, title: String) = withContext(Dispatchers.IO) {
+        val cleanTitle = title.trim().ifBlank { "Page $page" }
+        val existing = dao.getBookmark(path, page)
+        if (existing != null) {
+            dao.updateBookmarkTitle(path, page, cleanTitle)
+        } else {
+            dao.insertBookmark(BookmarkEntity(pdfPath = path, pageNumber = page, title = cleanTitle))
+        }
+    }
+
+    suspend fun removeBookmark(path: String, page: Int) = withContext(Dispatchers.IO) {
+        dao.deleteBookmark(path, page)
     }
 
     suspend fun isBookmarked(path: String, page: Int): Boolean = withContext(Dispatchers.IO) {

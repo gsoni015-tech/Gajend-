@@ -19,6 +19,12 @@ android {
     versionCode = 1
     versionName = "1.0"
 
+    // Google Play Store compliance: disable external APK self-update download/install by default.
+    // Pass -PENABLE_DIRECT_APK_UPDATE=true only when building a standalone direct-APK release.
+    val enableDirectApkUpdate = (project.findProperty("ENABLE_DIRECT_APK_UPDATE") as? String)
+      ?.toBooleanStrictOrNull() ?: false
+    buildConfigField("boolean", "ENABLE_DIRECT_APK_UPDATE", enableDirectApkUpdate.toString())
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -136,6 +142,8 @@ dependencies {
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.mlkit.translate)
+  implementation(libs.mlkit.language.id)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
