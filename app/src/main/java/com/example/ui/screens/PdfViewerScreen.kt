@@ -880,7 +880,7 @@ fun PdfViewerScreen(
         )
     }
 
-    // Long-Press / Extract Text Action Sheet (Copy, Paste Pad, Read Aloud, Bookmark, Edit, Print, Share)
+    // Long-Press / Extract Text Action Sheet (Copy, Paste Pad, Bookmark, Search, Edit, Print, Share)
     if (showExtractDialog && extractedTextContent != null) {
         val content = extractedTextContent!!
         val allPagesText = remember(allPdfTextMap) {
