@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -51,7 +52,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -60,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -67,6 +68,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -88,9 +91,22 @@ import com.example.ui.components.readFromClipboard
 import com.example.ui.theme.AppFonts
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
-import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import kotlin.math.roundToInt
+
+private fun toPageCoordinates(
+    pageCoords: LayoutCoordinates?,
+    nodeCoords: LayoutCoordinates?,
+    localPosition: Offset,
+    fallbackOffsetX: Float = 0f,
+    fallbackOffsetY: Float = 0f
+): Offset {
+    return if (pageCoords != null && nodeCoords != null && pageCoords.isAttached && nodeCoords.isAttached) {
+        pageCoords.localPositionOf(nodeCoords, localPosition)
+    } else {
+        Offset(localPosition.x + fallbackOffsetX, localPosition.y + fallbackOffsetY)
+    }
+}
 
 @Composable
 internal fun EditablePdfPageCard(
@@ -108,11 +124,14 @@ internal fun EditablePdfPageCard(
     onCommitStroke: (pageIndex: Int, stroke: DrawingStroke) -> Unit,
     onRecordHistory: (pageIndex: Int) -> Unit,
     onMoveTextAnnotation: (pageIndex: Int, id: String, newX: Float, newY: Float) -> Unit,
+    onResizeTextAnnotation: (pageIndex: Int, id: String, newFontSizePt: Float) -> Unit,
     onEditTextAnnotation: (pageIndex: Int, ann: TextAnnotation) -> Unit,
     onDeleteTextAnnotation: (pageIndex: Int, id: String) -> Unit,
     onMoveStampAnnotation: (pageIndex: Int, id: String, newX: Float, newY: Float) -> Unit,
+    onResizeStampAnnotation: (pageIndex: Int, id: String, newScale: Float) -> Unit,
     onDeleteStampAnnotation: (pageIndex: Int, id: String) -> Unit,
     onMoveSignatureAnnotation: (pageIndex: Int, id: String, newX: Float, newY: Float) -> Unit,
+    onResizeSignatureAnnotation: (pageIndex: Int, id: String, newScale: Float) -> Unit,
     onDeleteSignatureAnnotation: (pageIndex: Int, id: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -151,6 +170,7 @@ internal fun EditablePdfPageCard(
     val effectiveRatio = if (isSwapped && basePageRatio > 0f) 1f / basePageRatio else basePageRatio
 
     var livePoints by remember(pageIndex) { mutableStateOf<List<DrawingPoint>>(emptyList()) }
+    var pageCoords by remember(pageIndex) { mutableStateOf<LayoutCoordinates?>(null) }
     val currentActiveTool by rememberUpdatedState(activeTool)
     val currentSelectedColor by rememberUpdatedState(selectedColor)
     val currentHighlightColor by rememberUpdatedState(selectedHighlightColor)
@@ -195,6 +215,7 @@ internal fun EditablePdfPageCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .onGloballyPositioned { pageCoords = it }
                 .pointerInput(pageIndex, currentActiveTool == EditorToolMode.TEXT, pageWidthPx, pageHeightPx) {
                     if (currentActiveTool == EditorToolMode.TEXT) {
                         detectTapGestures { tapOffset ->
@@ -205,7 +226,6 @@ internal fun EditablePdfPageCard(
                             onTapPageForText(pageIndex, xPct, yPct)
                         }
                     } else if (currentActiveTool != EditorToolMode.DRAW && currentActiveTool != EditorToolMode.HIGHLIGHT) {
-                        // Observe taps passively without consuming pointer events so SmoothZoomableBox double-tap zoom works
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val downPos = down.position
@@ -352,12 +372,13 @@ internal fun EditablePdfPageCard(
                 }
             }
 
-            // 5. Movable Text Boxes / Text Annotations
+            // 5. Movable & Resizable Text Boxes
             pageState?.textAnnotations?.forEach { textAnn ->
                 DraggableTextAnnotationOverlay(
                     textAnn = textAnn,
                     pageWidthPx = pageWidthPx,
                     pageHeightPx = pageHeightPx,
+                    pageCoords = pageCoords,
                     fontScaleFactor = pageScaleToA4,
                     isSelected = selectedAnnotationId == textAnn.id,
                     isDrawingMode = (activeTool == EditorToolMode.DRAW || activeTool == EditorToolMode.HIGHLIGHT),
@@ -377,17 +398,26 @@ internal fun EditablePdfPageCard(
                     onDragCommit = { newX, newY ->
                         onMoveTextAnnotation(pageIndex, textAnn.id, newX, newY)
                     },
+                    onResizeStart = {
+                        onActivatePage(pageIndex)
+                        onSelectAnnotation(textAnn.id)
+                        onRecordHistory(pageIndex)
+                    },
+                    onResizeCommit = { newFontSizePt ->
+                        onResizeTextAnnotation(pageIndex, textAnn.id, newFontSizePt)
+                    },
                     onEditClick = { onEditTextAnnotation(pageIndex, textAnn) },
                     onDeleteClick = { onDeleteTextAnnotation(pageIndex, textAnn.id) }
                 )
             }
 
-            // 6. Movable Stamp Annotations
+            // 6. Movable & Resizable Stamp Annotations
             pageState?.stampAnnotations?.forEach { stamp ->
                 DraggableStampOverlay(
                     stamp = stamp,
                     pageWidthPx = pageWidthPx,
                     pageHeightPx = pageHeightPx,
+                    pageCoords = pageCoords,
                     isSelected = selectedAnnotationId == stamp.id,
                     isDrawingMode = (activeTool == EditorToolMode.DRAW || activeTool == EditorToolMode.HIGHLIGHT),
                     onSelect = {
@@ -402,16 +432,25 @@ internal fun EditablePdfPageCard(
                     onDragCommit = { newX, newY ->
                         onMoveStampAnnotation(pageIndex, stamp.id, newX, newY)
                     },
+                    onResizeStart = {
+                        onActivatePage(pageIndex)
+                        onSelectAnnotation(stamp.id)
+                        onRecordHistory(pageIndex)
+                    },
+                    onResizeCommit = { newScale ->
+                        onResizeStampAnnotation(pageIndex, stamp.id, newScale)
+                    },
                     onDeleteClick = { onDeleteStampAnnotation(pageIndex, stamp.id) }
                 )
             }
 
-            // 7. Movable Signature Annotations
+            // 7. Movable & Resizable Signature Annotations
             pageState?.signatureAnnotations?.forEach { sig ->
                 DraggableSignatureOverlay(
                     sig = sig,
                     pageWidthPx = pageWidthPx,
                     pageHeightPx = pageHeightPx,
+                    pageCoords = pageCoords,
                     isSelected = selectedAnnotationId == sig.id,
                     isDrawingMode = (activeTool == EditorToolMode.DRAW || activeTool == EditorToolMode.HIGHLIGHT),
                     onSelect = {
@@ -426,7 +465,121 @@ internal fun EditablePdfPageCard(
                     onDragCommit = { newX, newY ->
                         onMoveSignatureAnnotation(pageIndex, sig.id, newX, newY)
                     },
+                    onResizeStart = {
+                        onActivatePage(pageIndex)
+                        onSelectAnnotation(sig.id)
+                        onRecordHistory(pageIndex)
+                    },
+                    onResizeCommit = { newScale ->
+                        onResizeSignatureAnnotation(pageIndex, sig.id, newScale)
+                    },
                     onDeleteClick = { onDeleteSignatureAnnotation(pageIndex, sig.id) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ResizeCornerHandle(
+    pageCoords: LayoutCoordinates?,
+    currentSizeValue: Float,
+    minSizeValue: Float,
+    maxSizeValue: Float,
+    sensitivityPerDp: Float,
+    liveBadgeText: String,
+    testTag: String,
+    onResizeStart: () -> Unit,
+    onResizeLive: (Float) -> Unit,
+    onResizeCommit: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    var handleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var isResizing by remember { mutableStateOf(false) }
+
+    val currentPageCoords by rememberUpdatedState(pageCoords)
+    val currentValue by rememberUpdatedState(currentSizeValue)
+    val currentOnResizeStart by rememberUpdatedState(onResizeStart)
+    val currentOnResizeLive by rememberUpdatedState(onResizeLive)
+    val currentOnResizeCommit by rememberUpdatedState(onResizeCommit)
+
+    Box(
+        modifier = modifier
+            .onGloballyPositioned { handleCoords = it }
+            .pointerInput(testTag) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val startPagePos = toPageCoordinates(currentPageCoords, handleCoords, down.position)
+                    val startValue = currentValue
+                    var active = false
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+                        if (pressed.size >= 2) break
+
+                        val change = pressed.first()
+                        change.consume()
+                        val currPagePos = toPageCoordinates(currentPageCoords, handleCoords, change.position)
+                        val delta = currPagePos - startPagePos
+
+                        if (!active && delta.getDistance() > 3f) {
+                            active = true
+                            isResizing = true
+                            currentOnResizeStart()
+                        }
+                        if (active) {
+                            val dpDelta = (delta.x + delta.y) / (2f * density.density.coerceAtLeast(1f))
+                            val nextValue = (startValue + dpDelta * sensitivityPerDp).coerceIn(minSizeValue, maxSizeValue)
+                            currentOnResizeLive(nextValue)
+                        }
+                    }
+
+                    isResizing = false
+                    if (active) {
+                        currentOnResizeCommit(currentValue)
+                    }
+                }
+            }
+            .size(34.dp)
+            .testTag(testTag),
+        contentAlignment = Alignment.BottomEnd
+    ) {
+        if (isResizing) {
+            Surface(
+                color = Color(0xFF111827).copy(alpha = 0.90f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .offset(x = (-32).dp, y = (-18).dp)
+            ) {
+                Text(
+                    text = liveBadgeText,
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        Surface(
+            color = BrandPrimary,
+            shape = CircleShape,
+            border = BorderStroke(1.5.dp, Color.White),
+            shadowElevation = 3.dp,
+            modifier = Modifier.size(24.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.OpenInFull,
+                    contentDescription = "Drag in or out to resize",
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp)
                 )
             }
         }
@@ -438,6 +591,7 @@ internal fun DraggableTextAnnotationOverlay(
     textAnn: TextAnnotation,
     pageWidthPx: Float,
     pageHeightPx: Float,
+    pageCoords: LayoutCoordinates? = null,
     fontScaleFactor: Float,
     isSelected: Boolean,
     isDrawingMode: Boolean,
@@ -445,15 +599,21 @@ internal fun DraggableTextAnnotationOverlay(
     onTapWhenSelected: () -> Unit,
     onDragStart: () -> Unit,
     onDragCommit: (newX: Float, newY: Float) -> Unit,
+    onResizeStart: () -> Unit = {},
+    onResizeCommit: (newFontSizePt: Float) -> Unit = {},
     onEditClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
+    val density = LocalDensity.current
     val font = AppFonts.SupportedFont.fromId(textAnn.fontFamilyId)
     var liveXPercent by remember(textAnn.id, textAnn.xPercent) { mutableFloatStateOf(textAnn.xPercent) }
     var liveYPercent by remember(textAnn.id, textAnn.yPercent) { mutableFloatStateOf(textAnn.yPercent) }
+    var liveFontSizePt by remember(textAnn.id, textAnn.fontSizePt) { mutableFloatStateOf(textAnn.fontSizePt) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val currentIsSelected by rememberUpdatedState(isSelected)
+    val currentPageCoords by rememberUpdatedState(pageCoords)
     val currentPageWidthPx by rememberUpdatedState(pageWidthPx)
     val currentPageHeightPx by rememberUpdatedState(pageHeightPx)
     val currentOnSelect by rememberUpdatedState(onSelect)
@@ -461,14 +621,22 @@ internal fun DraggableTextAnnotationOverlay(
     val currentOnDragStart by rememberUpdatedState(onDragStart)
     val currentOnDragCommit by rememberUpdatedState(onDragCommit)
 
+    val topPillReservePx = with(density) { 26.dp.roundToPx() }
+    val showPillBelow = (liveYPercent * pageHeightPx) < (topPillReservePx + with(density) { 8.dp.toPx() })
+    val yLayoutShiftPx = if (isSelected && !showPillBelow) topPillReservePx else 0
+    val availableWidthDp = with(density) {
+        ((1f - liveXPercent).coerceIn(0.25f, 0.96f) * pageWidthPx).toDp()
+    }.coerceAtLeast(88.dp)
+
     Box(
         modifier = Modifier
             .offset {
                 IntOffset(
                     x = (liveXPercent * pageWidthPx).roundToInt(),
-                    y = (liveYPercent * pageHeightPx).roundToInt()
+                    y = ((liveYPercent * pageHeightPx).roundToInt() - yLayoutShiftPx).coerceAtLeast(0)
                 )
             }
+            .onGloballyPositioned { boxCoords = it }
             .onSizeChanged { boxSize = it }
             .then(
                 if (isDrawingMode) {
@@ -476,14 +644,22 @@ internal fun DraggableTextAnnotationOverlay(
                 } else {
                     Modifier.pointerInput(textAnn.id) {
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val down = awaitFirstDown(requireUnconsumed = true)
                             down.consume()
                             val downTime = down.uptimeMillis
-                            var lastPos = down.position
-                            var totalDist = 0f
+                            val startX = liveXPercent
+                            val startY = liveYPercent
+                            val downPagePos = toPageCoordinates(
+                                currentPageCoords,
+                                boxCoords,
+                                down.position,
+                                startX * currentPageWidthPx,
+                                startY * currentPageHeightPx
+                            )
                             var dragging = false
                             var releaseTime = downTime
                             var upConsumedByChild = false
+                            val dragSlop = minOf(viewConfiguration.touchSlop, with(density) { 5.dp.toPx() })
 
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -494,27 +670,34 @@ internal fun DraggableTextAnnotationOverlay(
                                     break
                                 }
                                 if (pressed.size >= 2) {
-                                    // Yield to two-finger pinch zoom if user places second finger
                                     break
                                 }
                                 val change = pressed.first()
                                 releaseTime = change.uptimeMillis
                                 change.consume()
-                                val delta = change.position - lastPos
-                                lastPos = change.position
-                                totalDist += delta.getDistance()
 
-                                if (!dragging && totalDist > viewConfiguration.touchSlop) {
+                                val wPx = currentPageWidthPx.coerceAtLeast(1f)
+                                val hPx = currentPageHeightPx.coerceAtLeast(1f)
+                                val currPagePos = toPageCoordinates(
+                                    currentPageCoords,
+                                    boxCoords,
+                                    change.position,
+                                    liveXPercent * wPx,
+                                    liveYPercent * hPx
+                                )
+                                val totalDelta = currPagePos - downPagePos
+
+                                if (!dragging && totalDelta.getDistance() > dragSlop) {
                                     dragging = true
                                     currentOnDragStart()
                                 }
                                 if (dragging) {
-                                    val wPx = currentPageWidthPx.coerceAtLeast(1f)
-                                    val hPx = currentPageHeightPx.coerceAtLeast(1f)
-                                    val maxX = ((wPx - boxSize.width.toFloat().coerceAtLeast(32f)) / wPx).coerceIn(0.05f, 0.94f)
-                                    val maxY = ((hPx - boxSize.height.toFloat().coerceAtLeast(24f)) / hPx).coerceIn(0.05f, 0.95f)
-                                    liveXPercent = (liveXPercent + delta.x / wPx).coerceIn(0f, maxX)
-                                    liveYPercent = (liveYPercent + delta.y / hPx).coerceIn(0f, maxY)
+                                    val clampedW = minOf(boxSize.width.toFloat(), wPx * 0.7f).coerceAtLeast(32f)
+                                    val clampedH = minOf(boxSize.height.toFloat(), hPx * 0.7f).coerceAtLeast(24f)
+                                    val maxX = ((wPx - clampedW) / wPx).coerceIn(0.05f, 0.94f)
+                                    val maxY = ((hPx - clampedH) / hPx).coerceIn(0.05f, 0.95f)
+                                    liveXPercent = (startX + totalDelta.x / wPx).coerceIn(0f, maxX)
+                                    liveYPercent = (startY + totalDelta.y / hPx).coerceIn(0f, maxY)
                                 }
                             }
 
@@ -533,78 +716,110 @@ internal fun DraggableTextAnnotationOverlay(
             )
             .testTag("editor_text_box_${textAnn.id}")
     ) {
-        Column {
-            if (isSelected) {
-                Surface(
-                    color = BrandPrimary,
-                    shape = RoundedCornerShape(10.dp),
-                    shadowElevation = 3.dp,
-                    modifier = Modifier.padding(bottom = 3.dp)
+        val actionPill: @Composable () -> Unit = {
+            Surface(
+                color = BrandPrimary,
+                shape = RoundedCornerShape(10.dp),
+                shadowElevation = 3.dp,
+                modifier = Modifier.height(23.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.OpenWith,
-                            contentDescription = "Drag to move",
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp)
+                    Icon(
+                        imageVector = Icons.Default.OpenWith,
+                        contentDescription = "Drag to move",
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = "Move",
+                        color = Color.White,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = "Edit text",
+                        tint = Color.White,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable(onClick = onEditClick)
+                            .testTag("editor_text_box_edit_button")
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = "Delete text",
+                        tint = Color(0xFFFEE2E2),
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable(onClick = onDeleteClick)
+                            .testTag("editor_text_box_delete_button")
+                    )
+                }
+            }
+        }
+
+        Column {
+            if (isSelected && !showPillBelow) {
+                actionPill()
+                Spacer(modifier = Modifier.height(3.dp))
+            }
+
+            Box {
+                Box(
+                    modifier = Modifier
+                        .padding(
+                            end = if (isSelected) 12.dp else 0.dp,
+                            bottom = if (isSelected) 12.dp else 0.dp
                         )
-                        Text(
-                            text = "Drag",
-                            color = Color.White,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Medium
+                        .widthIn(max = availableWidthDp)
+                        .background(
+                            color = textAnn.backgroundColor?.let { Color(it) } ?: Color.Transparent,
+                            shape = RoundedCornerShape(4.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Default.Edit,
-                            contentDescription = "Edit text",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable(onClick = onEditClick)
-                                .testTag("editor_text_box_edit_button")
+                        .then(
+                            when {
+                                isSelected -> Modifier.border(1.5.dp, BrandPrimary, RoundedCornerShape(4.dp))
+                                textAnn.backgroundColor != null -> Modifier.border(0.8.dp, Color(0xFFCBD5E1), RoundedCornerShape(4.dp))
+                                else -> Modifier
+                            }
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Default.Delete,
-                            contentDescription = "Delete text",
-                            tint = Color(0xFFFEE2E2),
-                            modifier = Modifier
-                                .size(16.dp)
-                                .clickable(onClick = onDeleteClick)
-                                .testTag("editor_text_box_delete_button")
-                        )
-                    }
+                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = textAnn.text,
+                        color = Color(textAnn.color),
+                        fontSize = (liveFontSizePt * fontScaleFactor).sp,
+                        fontFamily = font.fontFamily,
+                        fontWeight = if (textAnn.isBold) FontWeight.Bold else FontWeight.Normal
+                    )
+                }
+
+                if (isSelected && !isDrawingMode) {
+                    ResizeCornerHandle(
+                        pageCoords = pageCoords,
+                        currentSizeValue = liveFontSizePt,
+                        minSizeValue = 10f,
+                        maxSizeValue = 48f,
+                        sensitivityPerDp = 0.22f,
+                        liveBadgeText = "${liveFontSizePt.roundToInt()}pt",
+                        testTag = "editor_text_box_resize_handle",
+                        onResizeStart = onResizeStart,
+                        onResizeLive = { liveFontSizePt = it },
+                        onResizeCommit = onResizeCommit,
+                        modifier = Modifier.align(Alignment.BottomEnd)
+                    )
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .widthIn(max = 260.dp)
-                    .background(
-                        color = textAnn.backgroundColor?.let { Color(it) } ?: Color.Transparent,
-                        shape = RoundedCornerShape(4.dp)
-                    )
-                    .then(
-                        when {
-                            isSelected -> Modifier.border(1.5.dp, BrandPrimary, RoundedCornerShape(4.dp))
-                            textAnn.backgroundColor != null -> Modifier.border(0.8.dp, Color(0xFFCBD5E1), RoundedCornerShape(4.dp))
-                            else -> Modifier
-                        }
-                    )
-                    .padding(horizontal = 6.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = textAnn.text,
-                    color = Color(textAnn.color),
-                    fontSize = (textAnn.fontSizePt * fontScaleFactor).sp,
-                    fontFamily = font.fontFamily,
-                    fontWeight = if (textAnn.isBold) FontWeight.Bold else FontWeight.Normal
-                )
+            if (isSelected && showPillBelow) {
+                Spacer(modifier = Modifier.height(2.dp))
+                actionPill()
             }
         }
     }
@@ -615,31 +830,43 @@ private fun DraggableStampOverlay(
     stamp: StampAnnotation,
     pageWidthPx: Float,
     pageHeightPx: Float,
+    pageCoords: LayoutCoordinates?,
     isSelected: Boolean,
     isDrawingMode: Boolean,
     onSelect: () -> Unit,
     onDragStart: () -> Unit,
     onDragCommit: (newX: Float, newY: Float) -> Unit,
+    onResizeStart: () -> Unit,
+    onResizeCommit: (newScale: Float) -> Unit,
     onDeleteClick: () -> Unit
 ) {
+    val density = LocalDensity.current
     var liveXPercent by remember(stamp.id, stamp.xPercent) { mutableFloatStateOf(stamp.xPercent) }
     var liveYPercent by remember(stamp.id, stamp.yPercent) { mutableFloatStateOf(stamp.yPercent) }
+    var liveScale by remember(stamp.id, stamp.scale) { mutableFloatStateOf(stamp.scale) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
+    val currentPageCoords by rememberUpdatedState(pageCoords)
     val currentPageWidthPx by rememberUpdatedState(pageWidthPx)
     val currentPageHeightPx by rememberUpdatedState(pageHeightPx)
     val currentOnSelect by rememberUpdatedState(onSelect)
     val currentOnDragStart by rememberUpdatedState(onDragStart)
     val currentOnDragCommit by rememberUpdatedState(onDragCommit)
 
+    val topBarReservePx = with(density) { 24.dp.roundToPx() }
+    val showPillBelow = (liveYPercent * pageHeightPx) < (topBarReservePx + with(density) { 8.dp.toPx() })
+    val yShiftPx = if (isSelected && !showPillBelow) topBarReservePx else 0
+
     Box(
         modifier = Modifier
             .offset {
                 IntOffset(
                     x = (liveXPercent * pageWidthPx).roundToInt(),
-                    y = (liveYPercent * pageHeightPx).roundToInt()
+                    y = ((liveYPercent * pageHeightPx).roundToInt() - yShiftPx).coerceAtLeast(0)
                 )
             }
+            .onGloballyPositioned { boxCoords = it }
             .onSizeChanged { boxSize = it }
             .then(
                 if (isDrawingMode) {
@@ -647,14 +874,22 @@ private fun DraggableStampOverlay(
                 } else {
                     Modifier.pointerInput(stamp.id) {
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val down = awaitFirstDown(requireUnconsumed = true)
                             down.consume()
                             val downTime = down.uptimeMillis
-                            var lastPos = down.position
-                            var totalDist = 0f
+                            val startX = liveXPercent
+                            val startY = liveYPercent
+                            val downPagePos = toPageCoordinates(
+                                currentPageCoords,
+                                boxCoords,
+                                down.position,
+                                startX * currentPageWidthPx,
+                                startY * currentPageHeightPx
+                            )
                             var dragging = false
                             var releaseTime = downTime
                             var upConsumedByChild = false
+                            val dragSlop = minOf(viewConfiguration.touchSlop, with(density) { 5.dp.toPx() })
 
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -668,20 +903,27 @@ private fun DraggableStampOverlay(
                                 val change = pressed.first()
                                 releaseTime = change.uptimeMillis
                                 change.consume()
-                                val delta = change.position - lastPos
-                                lastPos = change.position
-                                totalDist += delta.getDistance()
-                                if (!dragging && totalDist > viewConfiguration.touchSlop) {
+
+                                val wPx = currentPageWidthPx.coerceAtLeast(1f)
+                                val hPx = currentPageHeightPx.coerceAtLeast(1f)
+                                val currPagePos = toPageCoordinates(
+                                    currentPageCoords,
+                                    boxCoords,
+                                    change.position,
+                                    liveXPercent * wPx,
+                                    liveYPercent * hPx
+                                )
+                                val totalDelta = currPagePos - downPagePos
+
+                                if (!dragging && totalDelta.getDistance() > dragSlop) {
                                     dragging = true
                                     currentOnDragStart()
                                 }
                                 if (dragging) {
-                                    val wPx = currentPageWidthPx.coerceAtLeast(1f)
-                                    val hPx = currentPageHeightPx.coerceAtLeast(1f)
                                     val maxX = ((wPx - boxSize.width.toFloat().coerceAtLeast(32f)) / wPx).coerceIn(0.05f, 0.92f)
                                     val maxY = ((hPx - boxSize.height.toFloat().coerceAtLeast(24f)) / hPx).coerceIn(0.05f, 0.94f)
-                                    liveXPercent = (liveXPercent + delta.x / wPx).coerceIn(0f, maxX)
-                                    liveYPercent = (liveYPercent + delta.y / hPx).coerceIn(0f, maxY)
+                                    liveXPercent = (startX + totalDelta.x / wPx).coerceIn(0f, maxX)
+                                    liveYPercent = (startY + totalDelta.y / hPx).coerceIn(0f, maxY)
                                 }
                             }
 
@@ -696,13 +938,13 @@ private fun DraggableStampOverlay(
             )
             .testTag("editor_stamp_${stamp.id}")
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            if (isSelected) {
-                Surface(
-                    color = BrandCrimson,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.padding(bottom = 2.dp)
-                ) {
+        val deletePill: @Composable () -> Unit = {
+            Surface(
+                color = BrandCrimson,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.height(21.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Default.Delete,
                         contentDescription = "Delete stamp",
@@ -714,18 +956,56 @@ private fun DraggableStampOverlay(
                     )
                 }
             }
-            Box(
-                modifier = Modifier
-                    .rotate(stamp.rotationAngle)
-                    .border(2.dp, Color(stamp.stampType.color), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            ) {
-                Text(
-                    text = if (stamp.customText.isNotBlank()) stamp.customText else stamp.stampType.title,
-                    color = Color(stamp.stampType.color),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
-                )
+        }
+
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            if (isSelected && !showPillBelow) {
+                deletePill()
+                Spacer(modifier = Modifier.height(3.dp))
+            }
+
+            Box {
+                Box(
+                    modifier = Modifier
+                        .padding(
+                            end = if (isSelected) 12.dp else 0.dp,
+                            bottom = if (isSelected) 12.dp else 0.dp
+                        )
+                        .rotate(stamp.rotationAngle)
+                        .border(2.dp, Color(stamp.stampType.color), RoundedCornerShape(6.dp))
+                        .padding(
+                            horizontal = (10f * liveScale).dp,
+                            vertical = (6f * liveScale).dp
+                        )
+                ) {
+                    Text(
+                        text = if (stamp.customText.isNotBlank()) stamp.customText else stamp.stampType.title,
+                        color = Color(stamp.stampType.color),
+                        fontSize = (12f * liveScale).sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (isSelected && !isDrawingMode) {
+                    ResizeCornerHandle(
+                        pageCoords = pageCoords,
+                        currentSizeValue = liveScale,
+                        minSizeValue = 0.55f,
+                        maxSizeValue = 2.2f,
+                        sensitivityPerDp = 0.01f,
+                        liveBadgeText = "${(liveScale * 100).roundToInt()}%",
+                        testTag = "editor_stamp_resize_handle_${stamp.id}",
+                        onResizeStart = onResizeStart,
+                        onResizeLive = { liveScale = it },
+                        onResizeCommit = onResizeCommit,
+                        modifier = Modifier.align(Alignment.BottomEnd)
+                    )
+                }
+            }
+
+            if (isSelected && showPillBelow) {
+                Spacer(modifier = Modifier.height(2.dp))
+                deletePill()
             }
         }
     }
@@ -736,50 +1016,69 @@ private fun DraggableSignatureOverlay(
     sig: SignatureAnnotation,
     pageWidthPx: Float,
     pageHeightPx: Float,
+    pageCoords: LayoutCoordinates?,
     isSelected: Boolean,
     isDrawingMode: Boolean,
     onSelect: () -> Unit,
     onDragStart: () -> Unit,
     onDragCommit: (newX: Float, newY: Float) -> Unit,
+    onResizeStart: () -> Unit,
+    onResizeCommit: (newScale: Float) -> Unit,
     onDeleteClick: () -> Unit
 ) {
     val density = LocalDensity.current
     var liveXPercent by remember(sig.id, sig.xPercent) { mutableFloatStateOf(sig.xPercent) }
     var liveYPercent by remember(sig.id, sig.yPercent) { mutableFloatStateOf(sig.yPercent) }
+    var liveScale by remember(sig.id, sig.scale) { mutableFloatStateOf(sig.scale) }
+    var boxCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
-    val boxW = (pageWidthPx * 0.35f * sig.scale).coerceAtLeast(80f)
-    val boxH = (pageHeightPx * 0.16f * sig.scale).coerceAtLeast(48f)
+    val boxW = (pageWidthPx * 0.35f * liveScale).coerceAtLeast(60f)
+    val boxH = (pageHeightPx * 0.16f * liveScale).coerceAtLeast(36f)
     val boxWDp = with(density) { boxW.toDp() }
     val boxHDp = with(density) { boxH.toDp() }
 
+    val currentPageCoords by rememberUpdatedState(pageCoords)
     val currentPageWidthPx by rememberUpdatedState(pageWidthPx)
     val currentPageHeightPx by rememberUpdatedState(pageHeightPx)
     val currentOnSelect by rememberUpdatedState(onSelect)
     val currentOnDragStart by rememberUpdatedState(onDragStart)
     val currentOnDragCommit by rememberUpdatedState(onDragCommit)
 
+    val topBarReservePx = with(density) { 24.dp.roundToPx() }
+    val showPillBelow = (liveYPercent * pageHeightPx) < (topBarReservePx + with(density) { 8.dp.toPx() })
+    val yShiftPx = if (isSelected && !showPillBelow) topBarReservePx else 0
+
     Box(
         modifier = Modifier
             .offset {
                 IntOffset(
                     x = (liveXPercent * pageWidthPx).roundToInt(),
-                    y = (liveYPercent * pageHeightPx).roundToInt()
+                    y = ((liveYPercent * pageHeightPx).roundToInt() - yShiftPx).coerceAtLeast(0)
                 )
             }
+            .onGloballyPositioned { boxCoords = it }
             .then(
                 if (isDrawingMode) {
                     Modifier
                 } else {
                     Modifier.pointerInput(sig.id) {
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val down = awaitFirstDown(requireUnconsumed = true)
                             down.consume()
                             val downTime = down.uptimeMillis
-                            var lastPos = down.position
-                            var totalDist = 0f
+                            val startX = liveXPercent
+                            val startY = liveYPercent
+                            val downPagePos = toPageCoordinates(
+                                currentPageCoords,
+                                boxCoords,
+                                down.position,
+                                startX * currentPageWidthPx,
+                                startY * currentPageHeightPx
+                            )
                             var dragging = false
                             var releaseTime = downTime
                             var upConsumedByChild = false
+                            val dragSlop = minOf(viewConfiguration.touchSlop, with(density) { 5.dp.toPx() })
 
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -793,20 +1092,27 @@ private fun DraggableSignatureOverlay(
                                 val change = pressed.first()
                                 releaseTime = change.uptimeMillis
                                 change.consume()
-                                val delta = change.position - lastPos
-                                lastPos = change.position
-                                totalDist += delta.getDistance()
-                                if (!dragging && totalDist > viewConfiguration.touchSlop) {
+
+                                val wPx = currentPageWidthPx.coerceAtLeast(1f)
+                                val hPx = currentPageHeightPx.coerceAtLeast(1f)
+                                val currPagePos = toPageCoordinates(
+                                    currentPageCoords,
+                                    boxCoords,
+                                    change.position,
+                                    liveXPercent * wPx,
+                                    liveYPercent * hPx
+                                )
+                                val totalDelta = currPagePos - downPagePos
+
+                                if (!dragging && totalDelta.getDistance() > dragSlop) {
                                     dragging = true
                                     currentOnDragStart()
                                 }
                                 if (dragging) {
-                                    val wPx = currentPageWidthPx.coerceAtLeast(1f)
-                                    val hPx = currentPageHeightPx.coerceAtLeast(1f)
                                     val maxX = ((wPx - boxW) / wPx).coerceIn(0.05f, 0.90f)
                                     val maxY = ((hPx - boxH) / hPx).coerceIn(0.05f, 0.92f)
-                                    liveXPercent = (liveXPercent + delta.x / wPx).coerceIn(0f, maxX)
-                                    liveYPercent = (liveYPercent + delta.y / hPx).coerceIn(0f, maxY)
+                                    liveXPercent = (startX + totalDelta.x / wPx).coerceIn(0f, maxX)
+                                    liveYPercent = (startY + totalDelta.y / hPx).coerceIn(0f, maxY)
                                 }
                             }
 
@@ -821,13 +1127,13 @@ private fun DraggableSignatureOverlay(
             )
             .testTag("editor_signature_${sig.id}")
     ) {
-        Column {
-            if (isSelected) {
-                Surface(
-                    color = BrandCrimson,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.padding(bottom = 2.dp)
-                ) {
+        val deletePill: @Composable () -> Unit = {
+            Surface(
+                color = BrandCrimson,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.height(21.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Default.Delete,
                         contentDescription = "Delete signature",
@@ -839,34 +1145,69 @@ private fun DraggableSignatureOverlay(
                     )
                 }
             }
-            Canvas(
-                modifier = Modifier
-                    .width(boxWDp)
-                    .height(boxHDp)
-                    .then(
-                        if (isSelected) {
-                            Modifier.border(1.5.dp, BrandPrimary, RoundedCornerShape(6.dp))
-                        } else {
-                            Modifier
-                        }
-                    )
-            ) {
-                sig.strokes.forEach { stroke ->
-                    if (stroke.points.size >= 2) {
-                        val path = Path()
-                        val first = stroke.points.first()
-                        path.moveTo(first.x * size.width, first.y * size.height)
-                        for (i in 1 until stroke.points.size) {
-                            val p = stroke.points[i]
-                            path.lineTo(p.x * size.width, p.y * size.height)
-                        }
-                        drawPath(
-                            path = path,
-                            color = Color(stroke.color),
-                            style = Stroke(width = stroke.strokeWidth)
+        }
+
+        Column {
+            if (isSelected && !showPillBelow) {
+                deletePill()
+                Spacer(modifier = Modifier.height(3.dp))
+            }
+
+            Box {
+                Canvas(
+                    modifier = Modifier
+                        .padding(
+                            end = if (isSelected) 12.dp else 0.dp,
+                            bottom = if (isSelected) 12.dp else 0.dp
                         )
+                        .width(boxWDp)
+                        .height(boxHDp)
+                        .then(
+                            if (isSelected) {
+                                Modifier.border(1.5.dp, BrandPrimary, RoundedCornerShape(6.dp))
+                            } else {
+                                Modifier
+                            }
+                        )
+                ) {
+                    sig.strokes.forEach { stroke ->
+                        if (stroke.points.size >= 2) {
+                            val path = Path()
+                            val first = stroke.points.first()
+                            path.moveTo(first.x * size.width, first.y * size.height)
+                            for (i in 1 until stroke.points.size) {
+                                val p = stroke.points[i]
+                                path.lineTo(p.x * size.width, p.y * size.height)
+                            }
+                            drawPath(
+                                path = path,
+                                color = Color(stroke.color),
+                                style = Stroke(width = stroke.strokeWidth)
+                            )
+                        }
                     }
                 }
+
+                if (isSelected && !isDrawingMode) {
+                    ResizeCornerHandle(
+                        pageCoords = pageCoords,
+                        currentSizeValue = liveScale,
+                        minSizeValue = 0.55f,
+                        maxSizeValue = 2.2f,
+                        sensitivityPerDp = 0.01f,
+                        liveBadgeText = "${(liveScale * 100).roundToInt()}%",
+                        testTag = "editor_signature_resize_handle_${sig.id}",
+                        onResizeStart = onResizeStart,
+                        onResizeLive = { liveScale = it },
+                        onResizeCommit = onResizeCommit,
+                        modifier = Modifier.align(Alignment.BottomEnd)
+                    )
+                }
+            }
+
+            if (isSelected && showPillBelow) {
+                Spacer(modifier = Modifier.height(2.dp))
+                deletePill()
             }
         }
     }
@@ -891,7 +1232,7 @@ internal fun TextAnnotationDialog(
     var annotationText by remember(initialAnnotation) { mutableStateOf(initialAnnotation?.text.orEmpty()) }
     var selectedFontId by remember(initialAnnotation) { mutableStateOf(initialAnnotation?.fontFamilyId ?: "DEFAULT") }
     var isBold by remember(initialAnnotation) { mutableStateOf(initialAnnotation?.isBold ?: false) }
-    var fontSizePt by remember(initialAnnotation) { mutableFloatStateOf(initialAnnotation?.fontSizePt ?: 16f) }
+    var fontSizePt by remember(initialAnnotation) { mutableFloatStateOf((initialAnnotation?.fontSizePt ?: 16f).coerceIn(10f, 48f)) }
     var textColor by remember(initialAnnotation) { mutableStateOf(initialAnnotation?.color ?: defaultColor) }
     var boxBackground by remember(initialAnnotation) {
         mutableStateOf(
@@ -966,7 +1307,7 @@ internal fun TextAnnotationDialog(
                 Slider(
                     value = fontSizePt,
                     onValueChange = { fontSizePt = it },
-                    valueRange = 12f..30f
+                    valueRange = 10f..48f
                 )
 
                 Text("Box Background:", fontSize = 12.sp, color = TextSecondary)

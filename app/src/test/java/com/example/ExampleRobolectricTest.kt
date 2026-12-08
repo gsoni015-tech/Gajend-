@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import com.example.ui.screens.autoRevealCategoryOnTouch
 import androidx.compose.ui.test.click
@@ -1040,6 +1041,8 @@ class ExampleRobolectricTest {
     )
     var selectedId by androidx.compose.runtime.mutableStateOf<String?>("txt_1")
 
+    var pageCoords by androidx.compose.runtime.mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null)
+
     composeTestRule.setContent {
       com.example.ui.theme.MyApplicationTheme {
         listState = androidx.compose.foundation.lazy.rememberLazyListState()
@@ -1066,22 +1069,33 @@ class ExampleRobolectricTest {
                 if (pageIdx == 0) {
                   val wPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                   val hPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
-                  com.example.ui.screens.DraggableTextAnnotationOverlay(
-                    textAnn = textAnnState,
-                    pageWidthPx = wPx,
-                    pageHeightPx = hPx,
-                    fontScaleFactor = 1f,
-                    isSelected = selectedId == textAnnState.id,
-                    isDrawingMode = false,
-                    onSelect = { selectedId = textAnnState.id },
-                    onTapWhenSelected = {},
-                    onDragStart = {},
-                    onDragCommit = { nx, ny ->
-                      textAnnState = textAnnState.copy(xPercent = nx, yPercent = ny)
-                    },
-                    onEditClick = {},
-                    onDeleteClick = {}
-                  )
+                  androidx.compose.foundation.layout.Box(
+                    modifier = androidx.compose.ui.Modifier
+                      .fillMaxSize()
+                      .onGloballyPositioned { pageCoords = it }
+                  ) {
+                    com.example.ui.screens.DraggableTextAnnotationOverlay(
+                      textAnn = textAnnState,
+                      pageWidthPx = wPx,
+                      pageHeightPx = hPx,
+                      pageCoords = pageCoords,
+                      fontScaleFactor = 1f,
+                      isSelected = selectedId == textAnnState.id,
+                      isDrawingMode = false,
+                      onSelect = { selectedId = textAnnState.id },
+                      onTapWhenSelected = {},
+                      onDragStart = {},
+                      onDragCommit = { nx, ny ->
+                        textAnnState = textAnnState.copy(xPercent = nx, yPercent = ny)
+                      },
+                      onResizeStart = {},
+                      onResizeCommit = { newFontPt ->
+                        textAnnState = textAnnState.copy(fontSizePt = newFontPt)
+                      },
+                      onEditClick = {},
+                      onDeleteClick = {}
+                    )
+                  }
                 } else {
                   androidx.compose.material3.Text("Editor Page ${pageIdx + 1}")
                 }
@@ -1093,7 +1107,7 @@ class ExampleRobolectricTest {
     }
     composeTestRule.waitForIdle()
 
-    // 1. Dragging the text box moves its xPercent / yPercent cleanly
+    // 1. Dragging the text box moves its xPercent / yPercent 1:1 with finger
     val textBoxNode = composeTestRule.onNode(
       androidx.compose.ui.test.hasTestTag("editor_text_box_txt_1"),
       useUnmergedTree = true
@@ -1107,7 +1121,30 @@ class ExampleRobolectricTest {
     assertEquals(true, textAnnState.xPercent > 0.15f)
     assertEquals(true, textAnnState.yPercent > 0.20f)
 
-    // 2. Double-tap empty lower region zooms IN (2.5x), then double-tap again zooms OUT (1.0x)
+    // 2. Dragging the in-out resize arrow handle outward grows font size, inward shrinks it
+    val initialFontPt = textAnnState.fontSizePt
+    val resizeHandle = composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("editor_text_box_resize_handle"),
+      useUnmergedTree = true
+    )
+    resizeHandle.performTouchInput {
+      down(center)
+      moveBy(androidx.compose.ui.geometry.Offset(60f, 60f))
+      up()
+    }
+    composeTestRule.waitForIdle()
+    val enlargedFontPt = textAnnState.fontSizePt
+    assertEquals(true, enlargedFontPt > initialFontPt)
+
+    resizeHandle.performTouchInput {
+      down(center)
+      moveBy(androidx.compose.ui.geometry.Offset(-80f, -80f))
+      up()
+    }
+    composeTestRule.waitForIdle()
+    assertEquals(true, textAnnState.fontSizePt < enlargedFontPt)
+
+    // 3. Double-tap empty lower region zooms IN (2.5x), then double-tap again zooms OUT (1.0x)
     val container = composeTestRule.onNode(
       androidx.compose.ui.test.hasTestTag("pdf_zoomable_container"),
       useUnmergedTree = true

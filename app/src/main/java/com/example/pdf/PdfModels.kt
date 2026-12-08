@@ -53,7 +53,8 @@ data class StampAnnotation(
     val customText: String = "",
     val xPercent: Float,
     val yPercent: Float,
-    val rotationAngle: Float = -15f
+    val rotationAngle: Float = -15f,
+    val scale: Float = 1.0f
 )
 
 data class WatermarkConfig(

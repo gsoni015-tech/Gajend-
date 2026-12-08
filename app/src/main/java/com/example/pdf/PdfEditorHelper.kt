@@ -225,7 +225,7 @@ object PdfEditorHelper {
     private fun drawStampOnCanvas(canvas: Canvas, pageW: Int, pageH: Int, stamp: StampAnnotation) {
         val x = stamp.xPercent * pageW
         val y = stamp.yPercent * pageH
-        val stampWidth = pageW * 0.35f
+        val stampWidth = pageW * 0.35f * stamp.scale.coerceIn(0.4f, 2.5f)
         val stampHeight = stampWidth * 0.45f
 
         canvas.save()

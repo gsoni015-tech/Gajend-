@@ -575,6 +575,14 @@ fun PdfEditorScreen(
                                         }
                                     )
                                 },
+                                onResizeTextAnnotation = { targetPage, id, newFontSizePt ->
+                                    val state = getOrCreatePageState(targetPage)
+                                    pageEditStates[targetPage] = state.copy(
+                                        textAnnotations = state.textAnnotations.map {
+                                            if (it.id == id) it.copy(fontSizePt = newFontSizePt) else it
+                                        }
+                                    )
+                                },
                                 onEditTextAnnotation = { targetPage, ann ->
                                     editingTextTarget = targetPage to ann
                                 },
@@ -594,6 +602,14 @@ fun PdfEditorScreen(
                                         }
                                     )
                                 },
+                                onResizeStampAnnotation = { targetPage, id, newScale ->
+                                    val state = getOrCreatePageState(targetPage)
+                                    pageEditStates[targetPage] = state.copy(
+                                        stampAnnotations = state.stampAnnotations.map {
+                                            if (it.id == id) it.copy(scale = newScale) else it
+                                        }
+                                    )
+                                },
                                 onDeleteStampAnnotation = { targetPage, id ->
                                     recordHistoryState()
                                     val state = getOrCreatePageState(targetPage)
@@ -607,6 +623,14 @@ fun PdfEditorScreen(
                                     pageEditStates[targetPage] = state.copy(
                                         signatureAnnotations = state.signatureAnnotations.map {
                                             if (it.id == id) it.copy(xPercent = newX, yPercent = newY) else it
+                                        }
+                                    )
+                                },
+                                onResizeSignatureAnnotation = { targetPage, id, newScale ->
+                                    val state = getOrCreatePageState(targetPage)
+                                    pageEditStates[targetPage] = state.copy(
+                                        signatureAnnotations = state.signatureAnnotations.map {
+                                            if (it.id == id) it.copy(scale = newScale) else it
                                         }
                                     )
                                 },
