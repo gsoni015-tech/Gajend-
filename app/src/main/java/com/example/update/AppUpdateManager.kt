@@ -22,15 +22,34 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.Dns
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.lang.ref.WeakReference
+import java.net.ConnectException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 @Keep
 data class AppReleaseConfig(
@@ -83,8 +102,11 @@ object AppUpdateManager {
     const val GOOGLE_DRIVE_APK_FILE_ID = "13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn"
     private const val UPDATES_SUBDIR = "app_updates"
     private const val UPDATE_APK_FILENAME = "narayani_update.apk"
-    private const val UPDATE_CHECK_TIMEOUT_MS = 10_000L
+    private const val UPDATE_CHECK_TIMEOUT_MS = 25_000L
     private const val MAX_UPDATE_TEXT_BYTES = 128 * 1024L
+
+    internal class DriveAccessException(message: String) : Exception(message)
+    internal class DriveResponseException(message: String) : Exception(message)
 
     private val managerScope by lazy {
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -102,12 +124,63 @@ object AppUpdateManager {
 
     private var hasRunLaunchCheck = false
 
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return Dns.SYSTEM.lookup(hostname).sortedBy { if (it is Inet4Address) 0 else 1 }
+        }
+    }
+
+    private val driveCookieJar = object : CookieJar {
+        private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            if (cookies.isEmpty()) return
+            val hostCookies = cookieStore.getOrPut(url.host) { mutableListOf() }
+            synchronized(hostCookies) {
+                val now = System.currentTimeMillis()
+                hostCookies.removeAll { existing ->
+                    existing.expiresAt <= now ||
+                        cookies.any { incoming ->
+                            incoming.name == existing.name &&
+                                incoming.domain == existing.domain &&
+                                incoming.path == existing.path
+                        }
+                }
+                cookies.filterTo(hostCookies) { it.expiresAt > now }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val now = System.currentTimeMillis()
+            val matching = mutableListOf<Cookie>()
+            for ((_, hostCookies) in cookieStore) {
+                synchronized(hostCookies) {
+                    hostCookies.removeAll { it.expiresAt <= now }
+                    hostCookies.filterTo(matching) { it.matches(url) }
+                }
+            }
+            return matching
+        }
+    }
+
     private val httpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
+            .dns(ipv4FirstDns)
+            .cookieJar(driveCookieJar)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .build()
+    }
+
+    private val downloadHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
             .build()
     }
 
@@ -154,6 +227,27 @@ object AppUpdateManager {
         val fileId = extractGoogleDriveFileId(fileIdOrShareUrl)
             ?: fileIdOrShareUrl.trim().ifEmpty { GOOGLE_DRIVE_UPDATE_FILE_ID }
         return "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t"
+    }
+
+    internal fun buildGoogleDocTextExportUrl(
+        fileIdOrShareUrl: String = GOOGLE_DRIVE_UPDATE_SHARE_URL
+    ): String {
+        val fileId = extractGoogleDriveFileId(fileIdOrShareUrl)
+            ?: fileIdOrShareUrl.trim().ifEmpty { GOOGLE_DRIVE_UPDATE_FILE_ID }
+        return "https://docs.google.com/document/d/$fileId/export?format=txt"
+    }
+
+    internal fun buildUpdateMetadataCandidateUrls(
+        fileIdOrShareUrl: String = GOOGLE_DRIVE_UPDATE_SHARE_URL
+    ): List<String> {
+        val fileId = extractGoogleDriveFileId(fileIdOrShareUrl)
+            ?: fileIdOrShareUrl.trim().ifEmpty { GOOGLE_DRIVE_UPDATE_FILE_ID }
+        return listOf(
+            "https://drive.usercontent.google.com/download?id=$fileId&export=download&confirm=t",
+            "https://drive.google.com/uc?export=download&id=$fileId&confirm=t",
+            "https://drive.google.com/uc?export=download&id=$fileId",
+            "https://docs.google.com/document/d/$fileId/export?format=txt"
+        )
     }
 
     fun isUpdateAvailable(currentVersionCode: Long, remoteVersionCode: Long): Boolean {
@@ -591,9 +685,26 @@ object AppUpdateManager {
         return when (error) {
             is TimeoutCancellationException ->
                 "Update check timed out. Please check your internet connection and try again."
+            is SocketTimeoutException ->
+                "Connection timed out while reaching Google Drive. Please check your internet connection and try again."
+            is UnknownHostException, is ConnectException, is SSLException, is IOException ->
+                "Unable to connect to Google Drive. Please check your internet connection and try again."
+            is DriveAccessException ->
+                error.message ?: "Google Drive update file is restricted. Set sharing to 'Anyone with the link'."
+            is DriveResponseException ->
+                error.message ?: "Could not read update info from Google Drive. You can open the update link in your browser."
             else ->
                 "Unable to check for updates right now. Please check your internet connection."
         }
+    }
+
+    private fun isNetworkFailureThrowable(error: Throwable): Boolean {
+        return error is TimeoutCancellationException ||
+            error is SocketTimeoutException ||
+            error is UnknownHostException ||
+            error is ConnectException ||
+            error is SSLException ||
+            error is IOException
     }
 
     fun canRequestPackageInstalls(context: Context): Boolean {
@@ -627,9 +738,10 @@ object AppUpdateManager {
             if (isManual) _dialogVisible.value = true
             return
         }
-        if (checkJob?.isActive == true) {
+        val existingJob = checkJob
+        if (existingJob?.isActive == true) {
             if (isManual && !activeCheckIsManual) {
-                checkJob?.cancel()
+                existingJob.cancel()
             } else {
                 if (isManual) {
                     _state.value = UpdateCheckState.Checking
@@ -644,7 +756,8 @@ object AppUpdateManager {
         }
         activeCheckIsManual = isManual
         val appContext = context.applicationContext
-        checkJob = managerScope.launch {
+        var launchedJob: Job? = null
+        launchedJob = managerScope.launch {
             try {
                 checkForUpdates(
                     context = appContext,
@@ -653,9 +766,12 @@ object AppUpdateManager {
                     currentVersionName = currentVersionName
                 )
             } finally {
-                activeCheckIsManual = false
+                if (checkJob === launchedJob) {
+                    activeCheckIsManual = false
+                }
             }
         }
+        checkJob = launchedJob
     }
 
     fun startDownloadAndInstall(context: Context, release: AppReleaseConfig) {
@@ -664,7 +780,7 @@ object AppUpdateManager {
         if (!isValidHttpsApkUrl(targetUrl)) {
             _state.value = UpdateCheckState.Error(
                 message = "Download link was not found in the Google Drive update file.",
-                fallbackApkUrl = null
+                fallbackApkUrl = GOOGLE_DRIVE_APK_SHARE_URL
             )
             _dialogVisible.value = true
             return
@@ -690,32 +806,103 @@ object AppUpdateManager {
         data class Failed(val error: Throwable) : RemoteReleaseLookup()
     }
 
+    private data class DriveHttpResponse(
+        val code: Int,
+        val body: String,
+        val contentType: String,
+        val finalUrl: String
+    )
+
+    private suspend fun Call.awaitResponse(): Response {
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation {
+                try {
+                    cancel()
+                } catch (_: Exception) {
+                }
+            }
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(e)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (continuation.isActive) {
+                        continuation.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
+    }
+
+    internal fun isGoogleSignInResponse(finalUrl: String, htmlBody: String): Boolean {
+        val lowerUrl = finalUrl.lowercase()
+        if (lowerUrl.contains("accounts.google.com") || lowerUrl.contains("/servicelogin")) {
+            return true
+        }
+        val snippet = htmlBody.take(4096)
+        return snippet.contains("accounts.google.com/ServiceLogin", ignoreCase = true) ||
+            snippet.contains("Sign in - Google Accounts", ignoreCase = true) ||
+            snippet.contains("Sign in to continue to Google Drive", ignoreCase = true)
+    }
+
     internal fun extractGoogleDriveConfirmUrl(htmlBody: String): String? {
-        val formActionMatch = Regex("""<form[^>]*action="([^"]+)"[^>]*>""", RegexOption.IGNORE_CASE)
-            .find(htmlBody)
+        val formActionMatch = Regex(
+            """<form[^>]*action=["']([^"']+)["'][^>]*>""",
+            RegexOption.IGNORE_CASE
+        ).find(htmlBody)
         if (formActionMatch != null) {
             val actionUrl = formActionMatch.groupValues[1].replace("&amp;", "&").trim()
-            if (isValidGoogleDriveDownloadHost(actionUrl)) {
+            val resolvedAction = if (actionUrl.startsWith("/")) "https://drive.google.com$actionUrl" else actionUrl
+            if (isValidGoogleDriveDownloadHost(resolvedAction)) {
                 val params = mutableListOf<String>()
-                val inputRegex = Regex("""<input[^>]*type="hidden"[^>]*>""", RegexOption.IGNORE_CASE)
-                val nameRegex = Regex("""name="([^"]+)"""", RegexOption.IGNORE_CASE)
-                val valueRegex = Regex("""value="([^"]*)"""", RegexOption.IGNORE_CASE)
+                val inputRegex = Regex("""<input[^>]*type=["']hidden["'][^>]*>""", RegexOption.IGNORE_CASE)
+                val nameRegex = Regex("""name=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                val valueRegex = Regex("""value=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
                 for (inputMatch in inputRegex.findAll(htmlBody)) {
                     val tag = inputMatch.value
                     val name = nameRegex.find(tag)?.groupValues?.getOrNull(1) ?: continue
                     val value = valueRegex.find(tag)?.groupValues?.getOrNull(1).orEmpty()
-                    params.add("${Uri.encode(name)}=${Uri.encode(value)}")
+                    params.add(
+                        "${URLEncoder.encode(name, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
+                    )
                 }
-                val separator = if (actionUrl.contains("?")) "&" else "?"
-                return if (params.isNotEmpty()) "$actionUrl$separator${params.joinToString("&")}" else actionUrl
+                val separator = if (resolvedAction.contains("?")) "&" else "?"
+                return if (params.isNotEmpty()) "$resolvedAction$separator${params.joinToString("&")}" else resolvedAction
             }
         }
-        val hrefMatch = Regex("""href="([^"]*export=download[^"]*confirm=[^"]+)"""", RegexOption.IGNORE_CASE)
-            .find(htmlBody)
+        val hrefMatch = Regex(
+            """href=["']([^"']*export=download[^"']*confirm=[^"']+)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(htmlBody)
         if (hrefMatch != null) {
             val rawHref = hrefMatch.groupValues[1].replace("&amp;", "&").trim()
             val resolved = if (rawHref.startsWith("/")) "https://drive.google.com$rawHref" else rawHref
             if (isValidGoogleDriveDownloadHost(resolved)) return resolved
+        }
+        val metaRefreshMatch = Regex(
+            """<meta[^>]*http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'>\s]+)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(htmlBody)
+        if (metaRefreshMatch != null) {
+            val rawRefresh = metaRefreshMatch.groupValues[1].replace("&amp;", "&").trim()
+            val resolved = if (rawRefresh.startsWith("/")) "https://drive.google.com$rawRefresh" else rawRefresh
+            if (isValidGoogleDriveDownloadHost(resolved)) return resolved
+        }
+        val jsonDownloadMatch = Regex(
+            """"downloadUrl"\s*:\s*"([^"]+)""""
+        ).find(htmlBody)
+        if (jsonDownloadMatch != null) {
+            val rawJsonUrl = jsonDownloadMatch.groupValues[1]
+                .replace("\\u003d", "=")
+                .replace("\\u0026", "&")
+                .replace("\\/", "/")
+                .trim()
+            if (isValidGoogleDriveDownloadHost(rawJsonUrl)) return rawJsonUrl
         }
         return null
     }
@@ -733,23 +920,23 @@ object AppUpdateManager {
         }
     }
 
-    private fun executeDriveHttpGet(url: String): Triple<Int, String, String>? {
+    private suspend fun executeDriveHttpGet(url: String): DriveHttpResponse? {
         val request = Request.Builder()
             .url(url)
             .header("Cache-Control", "no-cache")
-            .header("Accept", "text/plain, application/json, */*")
+            .header("Accept", "text/plain, application/json, text/html, */*")
             .header("User-Agent", "Mozilla/5.0 (Linux; Android) NarayaniPDFReader/${BuildConfig.VERSION_NAME}")
             .get()
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(request).awaitResponse().use { response ->
             val contentType = response.header("Content-Type").orEmpty()
-            val body = response.body ?: return Triple(response.code, "", contentType)
+            val finalUrl = response.request.url.toString()
+            val body = response.body ?: return DriveHttpResponse(response.code, "", contentType, finalUrl)
             val contentLength = body.contentLength()
-            val isBinaryMime = contentType.contains("package-archive", ignoreCase = true) ||
-                contentType.contains("octet-stream", ignoreCase = true) ||
+            val isExplicitArchiveMime = contentType.contains("package-archive", ignoreCase = true) ||
                 contentType.contains("application/zip", ignoreCase = true)
-            if (isBinaryMime || contentLength > MAX_UPDATE_TEXT_BYTES) {
+            if (isExplicitArchiveMime || contentLength > MAX_UPDATE_TEXT_BYTES) {
                 return null
             }
             val bytes = body.source().let { source ->
@@ -757,65 +944,94 @@ object AppUpdateManager {
                 val available = minOf(source.buffer.size, MAX_UPDATE_TEXT_BYTES).toInt()
                 source.buffer.clone().readByteArray(available.toLong())
             }
-            if (isValidApkHeader(bytes, bytes.size)) {
+            if (isValidApkHeader(bytes, bytes.size) || bytes.any { it == 0.toByte() }) {
                 return null
             }
-            return Triple(response.code, bytes.toString(Charsets.UTF_8), contentType)
+            return DriveHttpResponse(
+                code = response.code,
+                body = bytes.toString(Charsets.UTF_8),
+                contentType = contentType,
+                finalUrl = finalUrl
+            )
         }
     }
 
     private suspend fun fetchLatestReleaseFromGoogleDrive(): RemoteReleaseLookup {
         return withContext(Dispatchers.IO) {
-            val candidateUrls = listOf(
-                buildGoogleDriveDirectDownloadUrl(GOOGLE_DRIVE_UPDATE_SHARE_URL),
-                buildGoogleDriveUserContentUrl(GOOGLE_DRIVE_UPDATE_SHARE_URL),
-                buildGoogleDriveDirectDownloadUrl(GOOGLE_DRIVE_APK_SHARE_URL),
-                buildGoogleDriveUserContentUrl(GOOGLE_DRIVE_APK_SHARE_URL)
-            )
+            val candidateUrls = buildUpdateMetadataCandidateUrls(GOOGLE_DRIVE_UPDATE_SHARE_URL)
             var lastError: Throwable? = null
 
             for (url in candidateUrls) {
                 try {
                     val result = executeDriveHttpGet(url) ?: continue
-                    val (code, body, contentType) = result
-                    when (code) {
+                    when (result.code) {
                         in 200..299 -> {
                             val parsed = parseDriveUpdateText(
-                                rawBody = body,
+                                rawBody = result.body,
                                 fallbackDownloadUrl = GOOGLE_DRIVE_APK_SHARE_URL
                             )
                             if (parsed != null) {
                                 return@withContext RemoteReleaseLookup.Found(parsed)
                             }
-                            val looksHtml = contentType.contains("text/html", ignoreCase = true) ||
-                                body.trimStart().startsWith("<", ignoreCase = true)
+                            val looksHtml = result.contentType.contains("text/html", ignoreCase = true) ||
+                                result.body.trimStart().startsWith("<", ignoreCase = true)
                             if (looksHtml) {
-                                val confirmUrl = extractGoogleDriveConfirmUrl(body)
-                                if (confirmUrl != null) {
-                                    val confirmResult = executeDriveHttpGet(confirmUrl)
-                                    if (confirmResult != null) {
-                                        val (confirmCode, confirmBody, _) = confirmResult
-                                        if (confirmCode in 200..299) {
-                                            val confirmedParsed = parseDriveUpdateText(
-                                                rawBody = confirmBody,
-                                                fallbackDownloadUrl = GOOGLE_DRIVE_APK_SHARE_URL
-                                            )
-                                            if (confirmedParsed != null) {
-                                                return@withContext RemoteReleaseLookup.Found(confirmedParsed)
-                                            }
+                                if (isGoogleSignInResponse(result.finalUrl, result.body)) {
+                                    lastError = DriveAccessException(
+                                        "Google Drive update file is restricted. Set sharing to 'Anyone with the link'."
+                                    )
+                                    continue
+                                }
+                                var confirmUrl = extractGoogleDriveConfirmUrl(result.body)
+                                var hops = 0
+                                while (confirmUrl != null && hops < 2) {
+                                    hops++
+                                    val confirmResult = executeDriveHttpGet(confirmUrl) ?: break
+                                    if (confirmResult.code in 200..299) {
+                                        val confirmedParsed = parseDriveUpdateText(
+                                            rawBody = confirmResult.body,
+                                            fallbackDownloadUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                                        )
+                                        if (confirmedParsed != null) {
+                                            return@withContext RemoteReleaseLookup.Found(confirmedParsed)
                                         }
+                                        if (isGoogleSignInResponse(confirmResult.finalUrl, confirmResult.body)) {
+                                            lastError = DriveAccessException(
+                                                "Google Drive update file is restricted. Set sharing to 'Anyone with the link'."
+                                            )
+                                            break
+                                        }
+                                        confirmUrl = extractGoogleDriveConfirmUrl(confirmResult.body)
+                                    } else {
+                                        break
                                     }
                                 }
-                                lastError = IllegalStateException("Google Drive returned HTML preview instead of text content.")
+                                if (lastError == null) {
+                                    lastError = DriveResponseException(
+                                        "Google Drive returned a webpage preview instead of version text. You can open the update link in your browser."
+                                    )
+                                }
                             } else {
                                 return@withContext RemoteReleaseLookup.MissingDocument
                             }
                         }
+                        401, 403 -> {
+                            lastError = DriveAccessException(
+                                "Google Drive denied access (HTTP ${result.code}). Make sure the update file is shared as 'Anyone with the link'."
+                            )
+                        }
                         404 -> {
-                            // Try next candidate URL
+                            // Try next candidate URL (e.g., docs.google.com/document/d/.../export?format=txt)
+                        }
+                        429 -> {
+                            lastError = DriveResponseException(
+                                "Google Drive is temporarily rate-limiting requests (HTTP 429). Try again shortly or open in browser."
+                            )
                         }
                         else -> {
-                            lastError = IllegalStateException("Google Drive update check returned HTTP $code")
+                            lastError = DriveResponseException(
+                                "Google Drive returned HTTP ${result.code}. Please try again or open the update link in your browser."
+                            )
                         }
                     }
                 } catch (ce: CancellationException) {
@@ -920,12 +1136,18 @@ object AppUpdateManager {
                     Log.w(TAG, "Google Drive update check failed: ${lookupResult.error.message}", lookupResult.error)
                     AppAnalytics.logAppUpdateCheckResult(appContext, "error")
                     if (isManual) {
-                        val errorMsg = if (!isNetworkConnected(appContext)) {
+                        val errorMsg = if (
+                            isNetworkFailureThrowable(lookupResult.error) &&
+                            !isNetworkConnected(appContext)
+                        ) {
                             "No internet connection. Please connect to the internet and retry."
                         } else {
                             formatUpdateErrorMessage(lookupResult.error)
                         }
-                        _state.value = UpdateCheckState.Error(message = errorMsg)
+                        _state.value = UpdateCheckState.Error(
+                            message = errorMsg,
+                            fallbackApkUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                        )
                         _dialogVisible.value = true
                     } else if (_state.value is UpdateCheckState.Checking) {
                         _state.value = UpdateCheckState.Idle
@@ -933,16 +1155,19 @@ object AppUpdateManager {
                 }
             }
         } catch (ce: CancellationException) {
-            if (_state.value is UpdateCheckState.Checking) {
-                _state.value = UpdateCheckState.Idle
-            }
             if (ce !is TimeoutCancellationException) {
                 throw ce
+            }
+            if (_state.value is UpdateCheckState.Checking) {
+                _state.value = UpdateCheckState.Idle
             }
             Log.w(TAG, "Google Drive update check timed out", ce)
             AppAnalytics.logAppUpdateCheckResult(appContext, "timeout")
             if (isManual) {
-                _state.value = UpdateCheckState.Error(message = formatUpdateErrorMessage(ce))
+                _state.value = UpdateCheckState.Error(
+                    message = formatUpdateErrorMessage(ce),
+                    fallbackApkUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                )
                 _dialogVisible.value = true
             }
         }
@@ -958,7 +1183,7 @@ object AppUpdateManager {
             } else {
                 _state.value = UpdateCheckState.Error(
                     message = "Download link was not found in the Google Drive update file.",
-                    fallbackApkUrl = null
+                    fallbackApkUrl = GOOGLE_DRIVE_APK_SHARE_URL
                 )
                 _dialogVisible.value = true
             }
@@ -990,46 +1215,75 @@ object AppUpdateManager {
                 }
                 if (tempFile.exists()) tempFile.delete()
 
-                val resolvedDownloadUrl = extractGoogleDriveFileId(release.apkUrl)
+                var currentDownloadUrl = extractGoogleDriveFileId(release.apkUrl)
                     ?.let { buildGoogleDriveUserContentUrl(it) }
                     ?: release.apkUrl.trim()
-                val request = Request.Builder()
-                    .url(resolvedDownloadUrl)
-                    .get()
-                    .build()
 
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("Download failed (HTTP ${response.code})")
-                    }
-                    val contentType = response.header("Content-Type").orEmpty()
-                    if (contentType.contains("text/html", ignoreCase = true)) {
-                        throw IllegalStateException("Update link returned a webpage instead of a direct APK file.")
-                    }
-                    val body = response.body ?: throw IllegalStateException("Empty download response")
-                    val totalBytes = body.contentLength()
-                    var downloadedBytes = 0L
-                    var lastProgress = -1
+                var downloaded = false
+                var confirmHops = 0
+                while (!downloaded && confirmHops <= 2) {
+                    val request = Request.Builder()
+                        .url(currentDownloadUrl)
+                        .header("Cache-Control", "no-cache")
+                        .header("User-Agent", "Mozilla/5.0 (Linux; Android) NarayaniPDFReader/${BuildConfig.VERSION_NAME}")
+                        .get()
+                        .build()
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            val buffer = ByteArray(16 * 1024)
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                output.write(buffer, 0, read)
-                                downloadedBytes += read
-                                if (totalBytes > 0L) {
-                                    val percent = ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                    if (percent != lastProgress) {
-                                        lastProgress = percent
-                                        _state.value = UpdateCheckState.Downloading(percent, release)
+                    downloadHttpClient.newCall(request).awaitResponse().use { response ->
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("Download failed (HTTP ${response.code})")
+                        }
+                        val contentType = response.header("Content-Type").orEmpty()
+                        val body = response.body ?: throw IllegalStateException("Empty download response")
+                        if (contentType.contains("text/html", ignoreCase = true)) {
+                            val htmlBytes = body.source().let { source ->
+                                source.request(MAX_UPDATE_TEXT_BYTES + 1)
+                                val available = minOf(source.buffer.size, MAX_UPDATE_TEXT_BYTES).toInt()
+                                source.buffer.clone().readByteArray(available.toLong())
+                            }
+                            val html = htmlBytes.toString(Charsets.UTF_8)
+                            if (isGoogleSignInResponse(response.request.url.toString(), html)) {
+                                throw DriveAccessException(
+                                    "Google Drive APK file is restricted. Set sharing to 'Anyone with the link'."
+                                )
+                            }
+                            val confirmUrl = extractGoogleDriveConfirmUrl(html)
+                            if (confirmUrl != null && confirmHops < 2) {
+                                currentDownloadUrl = confirmUrl
+                                confirmHops++
+                                return@use
+                            }
+                            throw IllegalStateException("Update link returned a webpage instead of a direct APK file.")
+                        }
+
+                        val totalBytes = body.contentLength()
+                        var downloadedBytes = 0L
+                        var lastProgress = -1
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(tempFile).use { output ->
+                                val buffer = ByteArray(16 * 1024)
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read == -1) break
+                                    output.write(buffer, 0, read)
+                                    downloadedBytes += read
+                                    if (totalBytes > 0L) {
+                                        val percent = ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                        if (percent != lastProgress) {
+                                            lastProgress = percent
+                                            _state.value = UpdateCheckState.Downloading(percent, release)
+                                        }
                                     }
                                 }
+                                output.flush()
                             }
-                            output.flush()
                         }
+                        downloaded = true
                     }
+                }
+                if (!downloaded) {
+                    throw IllegalStateException("Update link returned a webpage instead of a direct APK file.")
                 }
 
                 if (!tempFile.exists() || tempFile.length() < 1024L) {

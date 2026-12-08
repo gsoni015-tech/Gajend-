@@ -504,6 +504,74 @@ class ExampleUnitTest {
         release = userDriveFileParsed
       )
     )
+
+    // Metadata candidate URLs use ONLY the update file ID (including Google Doc export fallback), not the APK ID
+    val candidateUrls = com.example.update.AppUpdateManager.buildUpdateMetadataCandidateUrls()
+    assertTrue(candidateUrls.all { it.contains("1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R") })
+    assertTrue(candidateUrls.none { it.contains("13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn") })
+    assertTrue(
+      candidateUrls.contains("https://docs.google.com/document/d/1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R/export?format=txt")
+    )
+
+    // Error diagnostics distinguish Drive permission/HTML issues from real network failures
+    val accessMsg = com.example.update.AppUpdateManager.formatUpdateErrorMessage(
+      com.example.update.AppUpdateManager.DriveAccessException(
+        "Google Drive denied access (HTTP 403). Make sure the update file is shared as 'Anyone with the link'."
+      )
+    )
+    assertTrue(accessMsg.contains("Anyone with the link"))
+    assertFalse(accessMsg.contains("check your internet connection", ignoreCase = true))
+
+    val htmlMsg = com.example.update.AppUpdateManager.formatUpdateErrorMessage(
+      com.example.update.AppUpdateManager.DriveResponseException(
+        "Google Drive returned a webpage preview instead of version text."
+      )
+    )
+    assertTrue(htmlMsg.contains("webpage preview"))
+    assertFalse(htmlMsg.contains("check your internet connection", ignoreCase = true))
+
+    assertTrue(
+      com.example.update.AppUpdateManager.formatUpdateErrorMessage(
+        java.net.UnknownHostException("drive.google.com")
+      ).contains("internet connection", ignoreCase = true)
+    )
+
+    // Form action + meta refresh + JSON downloadUrl confirm extraction & Google Sign-In detection
+    val formConfirmHtml = """
+      <html><body>
+      <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+        <input type="hidden" name="id" value="13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn">
+        <input type="hidden" name="export" value="download">
+        <input type="hidden" name="confirm" value="t">
+        <input type="hidden" name="uuid" value="abc-123">
+      </form>
+      </body></html>
+    """.trimIndent()
+    assertEquals(
+      "https://drive.usercontent.google.com/download?id=13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn&export=download&confirm=t&uuid=abc-123",
+      com.example.update.AppUpdateManager.extractGoogleDriveConfirmUrl(formConfirmHtml)
+    )
+
+    val jsonConfirmHtml = """
+      <script>var cfg = {"downloadUrl":"https:\/\/drive.usercontent.google.com\/download?id=1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R\u0026confirm\u003dt"};</script>
+    """.trimIndent()
+    assertEquals(
+      "https://drive.usercontent.google.com/download?id=1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R&confirm=t",
+      com.example.update.AppUpdateManager.extractGoogleDriveConfirmUrl(jsonConfirmHtml)
+    )
+
+    assertTrue(
+      com.example.update.AppUpdateManager.isGoogleSignInResponse(
+        finalUrl = "https://accounts.google.com/v3/signin/identifier?continue=https://drive.google.com",
+        htmlBody = "<html><title>Sign in - Google Accounts</title></html>"
+      )
+    )
+    assertFalse(
+      com.example.update.AppUpdateManager.isGoogleSignInResponse(
+        finalUrl = "https://drive.usercontent.google.com/download?id=123",
+        htmlBody = "versionCode=2\nversionName=1.1"
+      )
+    )
   }
 
   @Test
