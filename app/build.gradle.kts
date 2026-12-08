@@ -16,8 +16,8 @@ android {
     applicationId = "com.narayani.pdfreader"
     minSdk = 24
     targetSdk = 36
-    versionCode = 2
-    versionName = "1.1"
+    versionCode = 3
+    versionName = "1.2"
 
     // Google Play Store compliance: disable external APK self-update download/install by default.
     // Pass -PENABLE_DIRECT_APK_UPDATE=true only when building a standalone direct-APK release.
