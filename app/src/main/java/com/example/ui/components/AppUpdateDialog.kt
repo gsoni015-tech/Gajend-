@@ -61,7 +61,6 @@ fun AppUpdateDialog(
     onOpenInstallPermission: () -> Unit,
     onOpenInBrowser: (String) -> Unit,
     onDismiss: () -> Unit,
-    onOpenPlayStore: () -> Unit = {},
     onRetryCheck: () -> Unit = {}
 ) {
     if (!visible || state is UpdateCheckState.Idle) return
@@ -102,7 +101,6 @@ fun AppUpdateDialog(
         }
 
         is UpdateCheckState.UpToDate -> {
-            val isPlayStoreMode = state.isPlayStoreManaged || !BuildConfig.ENABLE_DIRECT_APK_UPDATE
             AlertDialog(
                 onDismissRequest = onDismiss,
                 modifier = Modifier.testTag("app_update_dialog"),
@@ -116,65 +114,29 @@ fun AppUpdateDialog(
                 },
                 title = {
                     Text(
-                        text = if (state.hasRemoteRelease || !isPlayStoreMode) "App is Up to Date" else "Google Play Updates",
+                        text = "App is Up to Date",
                         fontWeight = FontWeight.Bold,
                         fontSize = 17.sp
                     )
                 },
                 text = {
                     Text(
-                        text = when {
-                            state.hasRemoteRelease ->
-                                "You are running the latest version (v${state.currentVersionName} • Build ${state.currentVersionCode})."
-                            isPlayStoreMode ->
-                                "You are running v${state.currentVersionName} (Build ${state.currentVersionCode}). Updates for Narayani PDF Reader are delivered securely via Google Play Store. If no update appears on Play Store, your app is already up to date."
-                            else ->
-                                "You are using v${state.currentVersionName} (Build ${state.currentVersionCode}). No newer update is published right now — you can also check Google Play Store."
+                        text = if (state.hasRemoteRelease) {
+                            "You are running the latest version (v${state.currentVersionName} • Build ${state.currentVersionCode})."
+                        } else {
+                            "You are using v${state.currentVersionName} (Build ${state.currentVersionCode}). No newer update is available right now."
                         },
                         fontSize = 13.sp,
                         color = TextSecondary
                     )
                 },
                 confirmButton = {
-                    if (isPlayStoreMode) {
-                        Button(
-                            onClick = {
-                                onDismiss()
-                                onOpenPlayStore()
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
-                            modifier = Modifier.testTag("app_update_play_store_button")
-                        ) {
-                            Text("Open Play Store")
-                        }
-                    } else {
-                        Button(
-                            onClick = onDismiss,
-                            colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
-                            modifier = Modifier.testTag("app_update_ok_button")
-                        ) {
-                            Text("OK")
-                        }
-                    }
-                },
-                dismissButton = {
-                    if (isPlayStoreMode) {
-                        TextButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.testTag("app_update_ok_button")
-                        ) {
-                            Text("OK")
-                        }
-                    } else {
-                        TextButton(
-                            onClick = {
-                                onDismiss()
-                                onOpenPlayStore()
-                            },
-                            modifier = Modifier.testTag("app_update_play_store_button")
-                        ) {
-                            Text("Play Store")
-                        }
+                    Button(
+                        onClick = onDismiss,
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                        modifier = Modifier.testTag("app_update_ok_button")
+                    ) {
+                        Text("OK")
                     }
                 }
             )
@@ -421,14 +383,13 @@ fun AppUpdateDialog(
                 },
                 dismissButton = {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(
-                            onClick = {
-                                onDismiss()
-                                onOpenPlayStore()
-                            },
-                            modifier = Modifier.testTag("app_update_play_store_button")
-                        ) {
-                            Text("Play Store")
+                        if (!state.fallbackApkUrl.isNullOrBlank()) {
+                            TextButton(
+                                onClick = onRetryCheck,
+                                modifier = Modifier.testTag("app_update_retry_button")
+                            ) {
+                                Text("Retry")
+                            }
                         }
                         TextButton(onClick = onDismiss) {
                             Text("Close")
@@ -448,7 +409,6 @@ fun AppUpdateToolsCard(
     modifier: Modifier = Modifier,
     onInstallReady: (UpdateCheckState.ReadyToInstall) -> Unit = {},
     onOpenDownloadingDialog: () -> Unit = {},
-    onOpenPlayStore: () -> Unit = {},
     onOpenFallbackUrl: (String) -> Unit = {}
 ) {
     val isChecking = state is UpdateCheckState.Checking
@@ -475,11 +435,10 @@ fun AppUpdateToolsCard(
             }
         }
         is UpdateCheckState.UpToDate -> {
-            when {
-                state.hasRemoteRelease -> "You are on the latest version (v${BuildConfig.VERSION_NAME})"
-                state.isPlayStoreManaged || !BuildConfig.ENABLE_DIRECT_APK_UPDATE ->
-                    "Checked • On v${BuildConfig.VERSION_NAME}"
-                else -> "No newer update published yet"
+            if (state.hasRemoteRelease) {
+                "You are on the latest version (v${BuildConfig.VERSION_NAME})"
+            } else {
+                "Checked • On v${BuildConfig.VERSION_NAME}"
             }
         }
         is UpdateCheckState.Checking -> "Checking for updates..."
@@ -623,19 +582,6 @@ fun AppUpdateToolsCard(
                             ) {
                                 Text(
                                     text = "Open Link",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        } else {
-                            TextButton(
-                                onClick = onOpenPlayStore,
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("tools_play_store_button")
-                            ) {
-                                Text(
-                                    text = "Play Store",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )

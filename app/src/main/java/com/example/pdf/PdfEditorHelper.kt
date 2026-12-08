@@ -164,7 +164,7 @@ object PdfEditorHelper {
         ann: TextAnnotation
     ) {
         val x = ann.xPercent * pageW
-        val y = ann.yPercent * pageH
+        val topY = ann.yPercent * pageH
 
         val selectedFont = AppFonts.SupportedFont.fromId(ann.fontFamilyId)
         val typeface = selectedFont.getAndroidTypeface(context)
@@ -172,42 +172,52 @@ object PdfEditorHelper {
         val textPaint = Paint().apply {
             isAntiAlias = true
             color = ann.color.toInt()
-            textSize = ann.fontSizePt * 1.33f
+            textSize = (ann.fontSizePt * (pageW / 595f).coerceAtLeast(0.75f)) * 1.33f
             isFakeBoldText = ann.isBold
             if (ann.isItalic) textSkewX = -0.25f
             this.typeface = typeface
         }
 
+        val lines = ann.text.split("\n").ifEmpty { listOf("") }
+        val fm = textPaint.fontMetrics
+        val lineHeight = (fm.descent - fm.ascent).coerceAtLeast(textPaint.textSize)
+        val maxLineWidth = lines.maxOfOrNull { textPaint.measureText(it) } ?: 0f
+        val padX = 8f
+        val padY = 4f
+        val totalHeight = lineHeight * lines.size
+
         ann.backgroundColor?.let { bg ->
-            val bounds = Rect()
-            textPaint.getTextBounds(ann.text, 0, ann.text.length, bounds)
             val bgPaint = Paint().apply {
                 isAntiAlias = true
                 color = bg.toInt()
                 style = Paint.Style.FILL
             }
-            val pad = 8f
             val bgRect = RectF(
-                x - pad,
-                y - bounds.height() - pad,
-                x + bounds.width() + pad,
-                y + pad
+                x,
+                topY,
+                x + maxLineWidth + padX * 2f,
+                topY + totalHeight + padY * 2f
             )
-            canvas.drawRoundRect(bgRect, 4f, 4f, bgPaint)
+            canvas.drawRoundRect(bgRect, 6f, 6f, bgPaint)
         }
 
-        canvas.drawText(ann.text, x, y, textPaint)
+        val textStartX = x + if (ann.backgroundColor != null) padX else 0f
+        val firstBaselineY = topY + (if (ann.backgroundColor != null) padY else 0f) - fm.ascent
+        lines.forEachIndexed { index, lineText ->
+            canvas.drawText(lineText, textStartX, firstBaselineY + index * lineHeight, textPaint)
+        }
     }
 
     private fun drawSignatureOnCanvas(canvas: Canvas, pageW: Int, pageH: Int, sig: SignatureAnnotation) {
         val originX = sig.xPercent * pageW
         val originY = sig.yPercent * pageH
+        val boxW = (pageW * 0.35f * sig.scale).toInt().coerceAtLeast(40)
+        val boxH = (pageH * 0.16f * sig.scale).toInt().coerceAtLeast(24)
         canvas.save()
         canvas.translate(originX, originY)
-        canvas.scale(sig.scale, sig.scale)
 
         for (stroke in sig.strokes) {
-            drawStrokeOnCanvas(canvas, pageW, pageH, stroke)
+            drawStrokeOnCanvas(canvas, boxW, boxH, stroke)
         }
         canvas.restore()
     }

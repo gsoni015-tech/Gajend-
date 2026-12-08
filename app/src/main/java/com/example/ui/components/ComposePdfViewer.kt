@@ -61,6 +61,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -454,6 +455,9 @@ fun SmoothZoomableBox(
     maxScale: Float = PdfZoomMath.DEFAULT_MAX_SCALE,
     doubleTapScale: Float = PdfZoomMath.DEFAULT_DOUBLE_TAP_SCALE,
     isPageLocked: Boolean = false,
+    enableDoubleTapZoom: Boolean = true,
+    enableSingleFingerPan: Boolean = true,
+    allowChildDragPassthrough: Boolean = false,
     onLongPress: (() -> Unit)? = null,
     onScrollVerticalDelta: ((rawDeltaPx: Float) -> Float)? = null,
     onHorizontalEdgeSwipe: ((direction: Int) -> Boolean)? = null,
@@ -466,6 +470,12 @@ fun SmoothZoomableBox(
     val effectiveDoubleTapScale = doubleTapScale.coerceIn(effectiveMinScale, effectiveMaxScale)
     val doubleTapSlopPx = remember(density) { with(density) { 48.dp.toPx() } }
     val edgeSwipeThresholdPx = remember(density) { with(density) { 44.dp.toPx() } }
+    val currentIsPageLocked by rememberUpdatedState(isPageLocked)
+    val currentEnableDoubleTapZoom by rememberUpdatedState(enableDoubleTapZoom)
+    val currentEnableSingleFingerPan by rememberUpdatedState(enableSingleFingerPan)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val currentOnScrollVerticalDelta by rememberUpdatedState(onScrollVerticalDelta)
+    val currentOnHorizontalEdgeSwipe by rememberUpdatedState(onHorizontalEdgeSwipe)
 
     var scaleState by remember { mutableFloatStateOf(effectiveMinScale) }
     var offsetXState by remember { mutableFloatStateOf(0f) }
@@ -532,18 +542,21 @@ fun SmoothZoomableBox(
             offsetYState = split.newOffsetY
             val absorbedByOffset = abs(split.leftoverPanDeltaY - panDeltaY) > 0.01f
             var consumedByList = 0f
-            if (abs(split.leftoverPanDeltaY) > 0.01f && onScrollVerticalDelta != null) {
+            val scrollCallback = currentOnScrollVerticalDelta
+            if (abs(split.leftoverPanDeltaY) > 0.01f && scrollCallback != null) {
                 // Dragging finger UP (leftoverPanDeltaY < 0) scrolls LazyColumn forward (+delta)
                 val scrollRequest = -split.leftoverPanDeltaY / currentScale
-                consumedByList = onScrollVerticalDelta.invoke(scrollRequest)
+                consumedByList = scrollCallback.invoke(scrollRequest)
             }
             return absorbedByOffset || abs(consumedByList) > 0.01f
         }
 
+        val eventPass = if (allowChildDragPassthrough) PointerEventPass.Main else PointerEventPass.Initial
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(viewWidth, viewHeight, isPageLocked, effectiveMinScale, effectiveMaxScale) {
+                .pointerInput(viewWidth, viewHeight, effectiveMinScale, effectiveMaxScale, allowChildDragPassthrough) {
                     var lastTapTime = 0L
                     var lastTapPosition = Offset.Zero
                     val doubleTapTimeout = 320L
@@ -551,7 +564,7 @@ fun SmoothZoomableBox(
                     awaitEachGesture {
                         val down = awaitFirstDown(
                             requireUnconsumed = false,
-                            pass = PointerEventPass.Initial
+                            pass = eventPass
                         )
                         activeAnimJob?.cancel()
                         val downTime = down.uptimeMillis
@@ -563,22 +576,25 @@ fun SmoothZoomableBox(
                         var isPinchingCurrently = false
                         var pannedAfterPinch = false
                         var hasMoved = false
+                        var childConsumedSingleFinger = allowChildDragPassthrough && down.isConsumed
                         var horizontalEdgeOverscroll = 0f
                         val velocityTracker = VelocityTracker().apply {
                             addPosition(down.uptimeMillis, down.position)
                         }
 
-                        val isPotentialDoubleTap = lastTapTime > 0L &&
+                        val isPotentialDoubleTap = currentEnableDoubleTapZoom &&
+                            !childConsumedSingleFinger &&
+                            lastTapTime > 0L &&
                             (downTime - lastTapTime) in 0L..doubleTapTimeout &&
                             (downPosition - lastTapPosition).getDistance() < doubleTapSlopPx
                         var isDoubleTapDragging = false
                         var prevQuickZoomY = downPosition.y
 
-                        val longPressJob = if (!isPotentialDoubleTap) {
-                            onLongPress?.let { callback ->
+                        val longPressJob = if (!isPotentialDoubleTap && !childConsumedSingleFinger) {
+                            currentOnLongPress?.let { callback ->
                                 coroutineScope.launch {
                                     delay(500)
-                                    if (!wasMultiTouchThisGesture && !hasMoved && !isDoubleTapDragging) {
+                                    if (!wasMultiTouchThisGesture && !hasMoved && !isDoubleTapDragging && !childConsumedSingleFinger) {
                                         callback()
                                     }
                                 }
@@ -591,7 +607,7 @@ fun SmoothZoomableBox(
                         var prevCentroid = Offset.Zero
 
                         do {
-                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            val event = awaitPointerEvent(pass = eventPass)
                             val changes = event.changes
                             var pressedCount = 0
                             var firstPressed: PointerInputChange? = null
@@ -610,6 +626,7 @@ fun SmoothZoomableBox(
                                 wasMultiTouchThisGesture = true
                                 isPinchingCurrently = true
                                 isDoubleTapDragging = false
+                                childConsumedSingleFinger = false
                                 longPressJob?.cancel()
                                 val p0 = firstPressed.position
                                 val p1 = secondPressed.position
@@ -635,7 +652,7 @@ fun SmoothZoomableBox(
                                         currCentroidY = currentCentroid.y,
                                         viewWidth = viewWidth,
                                         viewHeight = viewHeight,
-                                        isPageLocked = isPageLocked
+                                        isPageLocked = currentIsPageLocked
                                     )
                                     scaleState = newScale
                                     offsetXState = clampedX
@@ -647,6 +664,10 @@ fun SmoothZoomableBox(
                             } else if (pressedCount == 1 && firstPressed != null) {
                                 prevDist = 0f
                                 val p = firstPressed
+                                if (allowChildDragPassthrough && p.isConsumed) {
+                                    childConsumedSingleFinger = true
+                                    longPressJob?.cancel()
+                                }
                                 if (isPinchingCurrently) {
                                     // Seamlessly hand off remaining finger to single-finger panning
                                     isPinchingCurrently = false
@@ -656,7 +677,7 @@ fun SmoothZoomableBox(
                                     lastSinglePosition = p.position
                                     velocityTracker.resetTracking()
                                     velocityTracker.addPosition(p.uptimeMillis, p.position)
-                                    if (scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON) {
+                                    if (currentEnableSingleFingerPan && scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON) {
                                         p.consume()
                                     }
                                 } else {
@@ -673,7 +694,7 @@ fun SmoothZoomableBox(
                                         hasMoved = true
                                         justStartedMove = true
                                         longPressJob?.cancel()
-                                        if (isPotentialDoubleTap && !wasMultiTouchThisGesture) {
+                                        if (isPotentialDoubleTap && !wasMultiTouchThisGesture && !childConsumedSingleFinger) {
                                             isDoubleTapDragging = true
                                             lastTapTime = 0L
                                             prevQuickZoomY = p.position.y
@@ -703,14 +724,19 @@ fun SmoothZoomableBox(
                                                 currCentroidY = downPosition.y,
                                                 viewWidth = viewWidth,
                                                 viewHeight = viewHeight,
-                                                isPageLocked = isPageLocked
+                                                isPageLocked = currentIsPageLocked
                                             )
                                             scaleState = newScale
                                             offsetXState = clampedX
                                             offsetYState = clampedY
                                         }
                                         p.consume()
-                                    } else if (hasMoved && scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON) {
+                                    } else if (
+                                        !childConsumedSingleFinger &&
+                                        currentEnableSingleFingerPan &&
+                                        hasMoved &&
+                                        scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON
+                                    ) {
                                         // When zoomed in above 1.0x, coordinate X pan + Y pan/page scrolling smoothly
                                         val panDelta = if (justStartedMove && !pannedAfterPinch) {
                                             p.position - downPosition
@@ -718,14 +744,14 @@ fun SmoothZoomableBox(
                                             p.position - lastSinglePosition
                                         }
 
-                                        if (!isPageLocked) {
+                                        if (!currentIsPageLocked) {
                                             val maxX = PdfZoomMath.maxPanOffset(scaleState, viewWidth)
                                             val nextX = offsetXState + panDelta.x
                                             val clampedX = nextX.coerceIn(-maxX, maxX)
                                             val leftoverX = nextX - clampedX
                                             offsetXState = clampedX
 
-                                            if (onHorizontalEdgeSwipe != null && abs(panDelta.x) > abs(panDelta.y) && abs(leftoverX) > 0.1f) {
+                                            if (currentOnHorizontalEdgeSwipe != null && abs(panDelta.x) > abs(panDelta.y) && abs(leftoverX) > 0.1f) {
                                                 horizontalEdgeOverscroll += leftoverX
                                             } else if (abs(panDelta.y) > abs(panDelta.x) * 1.5f) {
                                                 horizontalEdgeOverscroll = 0f
@@ -739,12 +765,22 @@ fun SmoothZoomableBox(
                                     }
                                     lastSinglePosition = p.position
                                 }
+                            } else if (allowChildDragPassthrough && changes.any { it.isConsumed }) {
+                                childConsumedSingleFinger = true
+                                longPressJob?.cancel()
                             }
                         } while (changes.any { it.pressed })
 
                         longPressJob?.cancel()
 
-                        if (!wasMultiTouchThisGesture && !isDoubleTapDragging && !hasMoved && (releaseTime - downTime < 280L)) {
+                        if (
+                            currentEnableDoubleTapZoom &&
+                            !childConsumedSingleFinger &&
+                            !wasMultiTouchThisGesture &&
+                            !isDoubleTapDragging &&
+                            !hasMoved &&
+                            (releaseTime - downTime < 280L)
+                        ) {
                             if (isPotentialDoubleTap) {
                                 lastTapTime = 0L
                                 if (scaleState > effectiveMinScale + 0.06f) {
@@ -761,7 +797,7 @@ fun SmoothZoomableBox(
                                         tapY = downPosition.y,
                                         viewWidth = viewWidth,
                                         viewHeight = viewHeight,
-                                        isPageLocked = isPageLocked
+                                        isPageLocked = currentIsPageLocked
                                     )
                                     animateScaleAndOffsets(
                                         targetScale = effectiveDoubleTapScale,
@@ -775,7 +811,7 @@ fun SmoothZoomableBox(
                                 lastTapPosition = downPosition
                             }
                         } else {
-                            if (isDoubleTapDragging || isPotentialDoubleTap || wasMultiTouchThisGesture) {
+                            if (!currentEnableDoubleTapZoom || childConsumedSingleFinger || isDoubleTapDragging || isPotentialDoubleTap || wasMultiTouchThisGesture) {
                                 lastTapTime = 0L
                             }
                             val restingScale = PdfZoomMath.clampScaleResting(
@@ -792,7 +828,7 @@ fun SmoothZoomableBox(
                                     viewHeight,
                                     offsetXState,
                                     offsetYState,
-                                    isPageLocked
+                                    currentIsPageLocked
                                 )
                                 animateScaleAndOffsets(restingScale, cx, cy)
                             } else {
@@ -802,7 +838,7 @@ fun SmoothZoomableBox(
                                     viewHeight,
                                     offsetXState,
                                     offsetYState,
-                                    isPageLocked
+                                    currentIsPageLocked
                                 )
                                 if (cx != offsetXState || cy != offsetYState) {
                                     offsetXState = cx
@@ -812,12 +848,13 @@ fun SmoothZoomableBox(
                                 val switchedPage = if (
                                     !isPinchingCurrently &&
                                     !isDoubleTapDragging &&
-                                    onHorizontalEdgeSwipe != null &&
+                                    !childConsumedSingleFinger &&
+                                    currentOnHorizontalEdgeSwipe != null &&
                                     abs(horizontalEdgeOverscroll) > edgeSwipeThresholdPx
                                 ) {
                                     // Swiping left (overscroll < 0) goes forward (+1); swiping right goes back (-1)
                                     val direction = if (horizontalEdgeOverscroll < 0f) 1 else -1
-                                    val turned = onHorizontalEdgeSwipe.invoke(direction)
+                                    val turned = currentOnHorizontalEdgeSwipe?.invoke(direction) == true
                                     if (turned) {
                                         val edgeX = PdfZoomMath.maxPanOffset(scaleState, viewWidth)
                                         val targetEdgeX = if (direction > 0) edgeX else -edgeX
@@ -832,16 +869,18 @@ fun SmoothZoomableBox(
                                     !switchedPage &&
                                     !isPinchingCurrently &&
                                     !isDoubleTapDragging &&
+                                    !childConsumedSingleFinger &&
+                                    currentEnableSingleFingerPan &&
                                     hasMoved &&
                                     scaleState > effectiveMinScale + PdfZoomMath.ZOOM_ACTIVE_EPSILON
                                 ) {
                                     val velocity = velocityTracker.calculateVelocity(Velocity(16_000f, 16_000f))
-                                    val vx = if (isPageLocked) 0f else velocity.x
+                                    val vx = if (currentIsPageLocked) 0f else velocity.x
                                     val vy = velocity.y
                                     val maxX = PdfZoomMath.maxPanOffset(scaleState, viewWidth)
                                     val maxY = PdfZoomMath.maxPanOffset(scaleState, viewHeight)
-                                    val canFlingX = !isPageLocked && abs(vx) > 80f && maxX > 0.5f
-                                    val canFlingY = abs(vy) > 80f && (maxY > 0.5f || onScrollVerticalDelta != null)
+                                    val canFlingX = !currentIsPageLocked && abs(vx) > 80f && maxX > 0.5f
+                                    val canFlingY = abs(vy) > 80f && (maxY > 0.5f || currentOnScrollVerticalDelta != null)
                                     if (canFlingX || canFlingY) {
                                         activeAnimJob = coroutineScope.launch {
                                             kotlinx.coroutines.coroutineScope {
@@ -1138,7 +1177,7 @@ private fun PagedHorizontalViewer(
 }
 
 @Composable
-private fun PdfPageNavigationPill(
+internal fun PdfPageNavigationPill(
     currentPage: Int,
     pageCount: Int,
     onPrevPage: () -> Unit,

@@ -53,8 +53,7 @@ sealed class UpdateCheckState {
     data class UpToDate(
         val currentVersionCode: Long,
         val currentVersionName: String,
-        val hasRemoteRelease: Boolean = false,
-        val isPlayStoreManaged: Boolean = false
+        val hasRemoteRelease: Boolean = false
     ) : UpdateCheckState()
 
     data class Downloading(
@@ -79,9 +78,13 @@ object AppUpdateManager {
     const val GOOGLE_DRIVE_UPDATE_SHARE_URL =
         "https://drive.google.com/file/d/1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R/view?usp=drivesdk"
     const val GOOGLE_DRIVE_UPDATE_FILE_ID = "1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R"
+    const val GOOGLE_DRIVE_APK_SHARE_URL =
+        "https://drive.google.com/file/d/13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn/view?usp=drivesdk"
+    const val GOOGLE_DRIVE_APK_FILE_ID = "13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn"
     private const val UPDATES_SUBDIR = "app_updates"
     private const val UPDATE_APK_FILENAME = "narayani_update.apk"
     private const val UPDATE_CHECK_TIMEOUT_MS = 10_000L
+    private const val MAX_UPDATE_TEXT_BYTES = 128 * 1024L
 
     private val managerScope by lazy {
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -263,10 +266,10 @@ object AppUpdateManager {
             ?: data["download_url"]
             ?: data["updateUrl"]
             ?: data["update_url"]
+            ?: data["driveUrl"]
+            ?: data["drive_url"]
             ?: data["url"]
-            ?: data["link"]
-            ?: data["playStoreUrl"]
-            ?: data["play_store_url"]) as? String)?.trim().orEmpty()
+            ?: data["link"]) as? String)?.trim().orEmpty()
         val releaseNotes = ((data["releaseNotes"]
             ?: data["release_notes"]
             ?: data["notes"]
@@ -331,8 +334,8 @@ object AppUpdateManager {
                     "downloadUrl", "download_url",
                     "apkUrl", "apk_url",
                     "updateUrl", "update_url",
-                    "url", "link",
-                    "playStoreUrl", "play_store_url"
+                    "driveUrl", "drive_url",
+                    "url", "link"
                 ).firstNotNullOfOrNull { key ->
                     json.optString(key).trim().takeIf { it.isNotEmpty() && !json.isNull(key) }
                 }.orEmpty()
@@ -367,55 +370,155 @@ object AppUpdateManager {
             }
         }
 
-        // 2. Plain text key=value / key: value / multi-line release notes format
+        // 2. Plain text key=value / key: value / comma- or space-separated / multi-line text format
         val kv = linkedMapOf<String, String>()
+        val unstructuredNotes = mutableListOf<String>()
         var lastKey: String? = null
+        val urlInLineRegex = Regex("""https://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+        val schemeRegex = Regex("""https?://""", RegexOption.IGNORE_CASE)
+        val spaceVersionCodeRegex = Regex(
+            """^(?:latest\s*)?(?:version\s*code|build(?:\s*number)?|code)\s+v?(\d+)$""",
+            RegexOption.IGNORE_CASE
+        )
+        val spaceVersionNameRegex = Regex(
+            """^(?:latest\s*)?(?:version\s*name|version)\s+v?([0-9]+(?:\.[0-9]+)*(?:[A-Za-z0-9._-]*)?)$""",
+            RegexOption.IGNORE_CASE
+        )
+        val spaceForceUpdateRegex = Regex(
+            """^(?:force\s*update|mandatory|required)\s+(true|false)$""",
+            RegexOption.IGNORE_CASE
+        )
+        val urlLabels = setOf(
+            "apkurl", "downloadurl", "updateurl", "driveurl", "url", "link",
+            "apklink", "downloadlink", "updatelink"
+        )
+        val noteKeys = setOf(
+            "releasenotes", "notes", "changelog", "whatsnew", "message", "description"
+        )
+
+        fun findSafeSeparatorIndex(segment: String): Int {
+            val schemeStart = schemeRegex.find(segment)?.range?.first ?: segment.length
+            val prefixPart = segment.substring(0, schemeStart)
+            val eqIdx = prefixPart.indexOf('=')
+            val colonIdx = prefixPart.indexOf(':')
+            return when {
+                eqIdx > 0 && (colonIdx <= 0 || eqIdx < colonIdx) -> eqIdx
+                colonIdx > 0 -> {
+                    val candidateKey = prefixPart.substring(0, colonIdx).trim()
+                    if (candidateKey.matches(Regex("[a-zA-Z0-9_ .-]{1,32}"))) colonIdx else -1
+                }
+                else -> -1
+            }
+        }
+
+        fun parseSegment(segment: String, allowNotesContinuation: Boolean) {
+            val trimmedSeg = segment.trim()
+            if (trimmedSeg.isEmpty()) return
+
+            val urlMatch = urlInLineRegex.find(trimmedSeg)
+            if (urlMatch != null) {
+                val prefixBeforeUrl = trimmedSeg.substring(0, urlMatch.range.first)
+                val cleanLabel = prefixBeforeUrl
+                    .trimEnd('=', ':', ' ')
+                    .lowercase()
+                    .replace(Regex("[\\s_-]+"), "")
+                if (cleanLabel.isEmpty() || cleanLabel in urlLabels) {
+                    if (urlLabels.none { kv.containsKey(it) }) {
+                        kv["downloadurl"] = urlMatch.value.trimEnd(',', ';')
+                    }
+                    lastKey = null
+                    return
+                }
+            }
+
+            val sepIdx = findSafeSeparatorIndex(trimmedSeg)
+            if (sepIdx > 0) {
+                val normalizedKey = trimmedSeg.substring(0, sepIdx)
+                    .trim()
+                    .lowercase()
+                    .replace(Regex("[\\s_-]+"), "")
+                val value = trimmedSeg.substring(sepIdx + 1).trim()
+                if (normalizedKey.isNotEmpty()) {
+                    kv[normalizedKey] = value
+                    lastKey = normalizedKey
+                }
+                return
+            }
+
+            spaceVersionCodeRegex.matchEntire(trimmedSeg)?.let { m ->
+                kv["versioncode"] = m.groupValues[1]
+                lastKey = "versioncode"
+                return
+            }
+            spaceVersionNameRegex.matchEntire(trimmedSeg)?.let { m ->
+                kv["versionname"] = m.groupValues[1]
+                lastKey = "versionname"
+                return
+            }
+            spaceForceUpdateRegex.matchEntire(trimmedSeg)?.let { m ->
+                kv["forceupdate"] = m.groupValues[1]
+                lastKey = "forceupdate"
+                return
+            }
+
+            if (allowNotesContinuation && lastKey in noteKeys) {
+                val currentKey = lastKey!!
+                kv[currentKey] = listOfNotNull(kv[currentKey]?.takeIf { it.isNotEmpty() }, trimmedSeg)
+                    .joinToString("\n")
+                return
+            }
+
+            val normalizedCandidate = trimmedSeg.removePrefix("v").removePrefix("V").trim()
+            val hasVersionCode = kv.containsKey("latestversioncode") || kv.containsKey("versioncode") ||
+                kv.containsKey("build") || kv.containsKey("buildnumber") || kv.containsKey("code")
+            val hasVersionName = kv.containsKey("latestversionname") || kv.containsKey("versionname") ||
+                kv.containsKey("latestversion") || kv.containsKey("version")
+
+            when {
+                !hasVersionCode && normalizedCandidate.matches(Regex("\\d+")) -> {
+                    kv["versioncode"] = normalizedCandidate
+                }
+                !hasVersionName && normalizedCandidate.matches(Regex("\\d+(\\.\\d+)+([A-Za-z0-9._-]*)?")) -> {
+                    kv["versionname"] = normalizedCandidate
+                }
+                else -> {
+                    unstructuredNotes.add(trimmedSeg)
+                }
+            }
+        }
+
         val lines = trimmed.lines()
         for (rawLine in lines) {
             val line = rawLine.trim()
             if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) continue
 
-            val eqIdx = line.indexOf('=')
-            val colonIdx = line.indexOf(':')
-            val sepIdx = when {
-                eqIdx > 0 && (colonIdx <= 0 || eqIdx < colonIdx) -> eqIdx
-                colonIdx > 0 && !line.startsWith("http://", true) && !line.startsWith("https://", true) -> {
-                    val candidateKey = line.substring(0, colonIdx).trim()
-                    if (candidateKey.matches(Regex("[a-zA-Z0-9_ .-]{1,32}"))) colonIdx else -1
+            val wholeSepIdx = findSafeSeparatorIndex(line)
+            val wholeKey = if (wholeSepIdx > 0) {
+                line.substring(0, wholeSepIdx).trim().lowercase().replace(Regex("[\\s_-]+"), "")
+            } else {
+                ""
+            }
+            val startsWithNotesKey = wholeKey in noteKeys
+            val inNotesContinuation = lastKey in noteKeys && wholeSepIdx <= 0 &&
+                spaceVersionCodeRegex.matchEntire(line) == null &&
+                spaceVersionNameRegex.matchEntire(line) == null &&
+                urlInLineRegex.find(line) == null
+
+            if (!startsWithNotesKey && !inNotesContinuation && line.contains(",")) {
+                val segments = line.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                val looksLikeMultiFieldLine = segments.size > 1 && segments.any { seg ->
+                    findSafeSeparatorIndex(seg) > 0 ||
+                        spaceVersionCodeRegex.matchEntire(seg) != null ||
+                        spaceVersionNameRegex.matchEntire(seg) != null ||
+                        spaceForceUpdateRegex.matchEntire(seg) != null
                 }
-                else -> -1
+                if (looksLikeMultiFieldLine) {
+                    segments.forEach { seg -> parseSegment(seg, allowNotesContinuation = false) }
+                    continue
+                }
             }
 
-            if (sepIdx > 0) {
-                val normalizedKey = line.substring(0, sepIdx)
-                    .trim()
-                    .lowercase()
-                    .replace(Regex("[\\s_-]+"), "")
-                val value = line.substring(sepIdx + 1).trim()
-                if (normalizedKey.isNotEmpty()) {
-                    kv[normalizedKey] = value
-                    lastKey = normalizedKey
-                }
-            } else if (lastKey == "releasenotes" || lastKey == "notes" || lastKey == "changelog" || lastKey == "whatsnew" || lastKey == "message") {
-                kv[lastKey] = listOfNotNull(kv[lastKey]?.takeIf { it.isNotEmpty() }, line).joinToString("\n")
-            } else if (kv.isEmpty() && lines.count { it.isNotBlank() } == 1) {
-                // Single-line version-only text file fallback (e.g. "1.1" or "2")
-                val asCode = line.toLongOrNull()
-                val resolvedUrl = if (isValidHttpsApkUrl(fallbackDownloadUrl)) fallbackDownloadUrl.trim() else ""
-                return if (asCode != null && asCode > 0L) {
-                    AppReleaseConfig(
-                        latestVersionCode = asCode,
-                        latestVersionName = asCode.toString(),
-                        apkUrl = resolvedUrl
-                    )
-                } else {
-                    AppReleaseConfig(
-                        latestVersionCode = 0L,
-                        latestVersionName = line.removePrefix("v").removePrefix("V"),
-                        apkUrl = resolvedUrl
-                    )
-                }
-            }
+            parseSegment(line, allowNotesContinuation = true)
         }
 
         val versionCode = (kv["latestversioncode"]
@@ -430,15 +533,19 @@ object AppUpdateManager {
         val rawUrl = (kv["downloadurl"]
             ?: kv["apkurl"]
             ?: kv["updateurl"]
+            ?: kv["driveurl"]
+            ?: kv["apklink"]
+            ?: kv["downloadlink"]
+            ?: kv["updatelink"]
             ?: kv["url"]
-            ?: kv["link"]
-            ?: kv["playstoreurl"]).orEmpty().trim()
-        val notes = (kv["releasenotes"]
+            ?: kv["link"]).orEmpty().trim()
+        val structuredNotes = (kv["releasenotes"]
             ?: kv["notes"]
             ?: kv["changelog"]
             ?: kv["whatsnew"]
             ?: kv["message"]
             ?: kv["description"]).orEmpty().trim().replace("\\n", "\n")
+        val notes = structuredNotes.ifEmpty { unstructuredNotes.joinToString("\n").trim() }
         val forceUpdate = (kv["forceupdate"] ?: kv["mandatory"] ?: kv["required"])
             .equals("true", ignoreCase = true)
 
@@ -480,14 +587,10 @@ object AppUpdateManager {
         return parseReleaseMap(map)
     }
 
-    fun buildPlayStoreWebUrl(packageName: String): String {
-        return "https://play.google.com/store/apps/details?id=${packageName.trim()}"
-    }
-
     fun formatUpdateErrorMessage(error: Throwable): String {
         return when (error) {
             is TimeoutCancellationException ->
-                "Update check timed out. Please check your internet connection or check Google Play Store."
+                "Update check timed out. Please check your internet connection and try again."
             else ->
                 "Unable to check for updates right now. Please check your internet connection."
         }
@@ -558,15 +661,17 @@ object AppUpdateManager {
     fun startDownloadAndInstall(context: Context, release: AppReleaseConfig) {
         resolveActivity(context)?.let { bindActivity(it) }
         val targetUrl = release.apkUrl.trim()
-        val isPlayStoreUrl = targetUrl.contains("play.google.com/store/apps/details", ignoreCase = true) ||
-            targetUrl.startsWith("market://", ignoreCase = true)
-        if (!isDirectApkUpdateEnabled() || isPlayStoreUrl) {
+        if (!isValidHttpsApkUrl(targetUrl)) {
+            _state.value = UpdateCheckState.Error(
+                message = "Download link was not found in the Google Drive update file.",
+                fallbackApkUrl = null
+            )
+            _dialogVisible.value = true
+            return
+        }
+        if (!isDirectApkUpdateEnabled()) {
             _dialogVisible.value = false
-            if (!isPlayStoreUrl && isValidHttpsApkUrl(targetUrl)) {
-                openDownloadUrlExternally(context, targetUrl)
-            } else {
-                openPlayStoreForUpdate(context)
-            }
+            openDownloadUrlExternally(context, targetUrl)
             return
         }
         if (downloadJob?.isActive == true) {
@@ -585,47 +690,132 @@ object AppUpdateManager {
         data class Failed(val error: Throwable) : RemoteReleaseLookup()
     }
 
-    private suspend fun fetchLatestReleaseFromGoogleDrive(appContext: Context): RemoteReleaseLookup {
+    internal fun extractGoogleDriveConfirmUrl(htmlBody: String): String? {
+        val formActionMatch = Regex("""<form[^>]*action="([^"]+)"[^>]*>""", RegexOption.IGNORE_CASE)
+            .find(htmlBody)
+        if (formActionMatch != null) {
+            val actionUrl = formActionMatch.groupValues[1].replace("&amp;", "&").trim()
+            if (isValidGoogleDriveDownloadHost(actionUrl)) {
+                val params = mutableListOf<String>()
+                val inputRegex = Regex("""<input[^>]*type="hidden"[^>]*>""", RegexOption.IGNORE_CASE)
+                val nameRegex = Regex("""name="([^"]+)"""", RegexOption.IGNORE_CASE)
+                val valueRegex = Regex("""value="([^"]*)"""", RegexOption.IGNORE_CASE)
+                for (inputMatch in inputRegex.findAll(htmlBody)) {
+                    val tag = inputMatch.value
+                    val name = nameRegex.find(tag)?.groupValues?.getOrNull(1) ?: continue
+                    val value = valueRegex.find(tag)?.groupValues?.getOrNull(1).orEmpty()
+                    params.add("${Uri.encode(name)}=${Uri.encode(value)}")
+                }
+                val separator = if (actionUrl.contains("?")) "&" else "?"
+                return if (params.isNotEmpty()) "$actionUrl$separator${params.joinToString("&")}" else actionUrl
+            }
+        }
+        val hrefMatch = Regex("""href="([^"]*export=download[^"]*confirm=[^"]+)"""", RegexOption.IGNORE_CASE)
+            .find(htmlBody)
+        if (hrefMatch != null) {
+            val rawHref = hrefMatch.groupValues[1].replace("&amp;", "&").trim()
+            val resolved = if (rawHref.startsWith("/")) "https://drive.google.com$rawHref" else rawHref
+            if (isValidGoogleDriveDownloadHost(resolved)) return resolved
+        }
+        return null
+    }
+
+    private fun isValidGoogleDriveDownloadHost(rawUrl: String): Boolean {
+        if (!isValidHttpsApkUrl(rawUrl)) return false
+        return try {
+            val host = URI(rawUrl).host?.lowercase().orEmpty()
+            host == "drive.google.com" ||
+                host.endsWith(".drive.google.com") ||
+                host == "drive.usercontent.google.com" ||
+                host.endsWith(".googleusercontent.com")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun executeDriveHttpGet(url: String): Triple<Int, String, String>? {
+        val request = Request.Builder()
+            .url(url)
+            .header("Cache-Control", "no-cache")
+            .header("Accept", "text/plain, application/json, */*")
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android) NarayaniPDFReader/${BuildConfig.VERSION_NAME}")
+            .get()
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            val contentType = response.header("Content-Type").orEmpty()
+            val body = response.body ?: return Triple(response.code, "", contentType)
+            val contentLength = body.contentLength()
+            val isBinaryMime = contentType.contains("package-archive", ignoreCase = true) ||
+                contentType.contains("octet-stream", ignoreCase = true) ||
+                contentType.contains("application/zip", ignoreCase = true)
+            if (isBinaryMime || contentLength > MAX_UPDATE_TEXT_BYTES) {
+                return null
+            }
+            val bytes = body.source().let { source ->
+                source.request(MAX_UPDATE_TEXT_BYTES + 1)
+                val available = minOf(source.buffer.size, MAX_UPDATE_TEXT_BYTES).toInt()
+                source.buffer.clone().readByteArray(available.toLong())
+            }
+            if (isValidApkHeader(bytes, bytes.size)) {
+                return null
+            }
+            return Triple(response.code, bytes.toString(Charsets.UTF_8), contentType)
+        }
+    }
+
+    private suspend fun fetchLatestReleaseFromGoogleDrive(): RemoteReleaseLookup {
         return withContext(Dispatchers.IO) {
-            val fallbackPlayUrl = buildPlayStoreWebUrl(appContext.packageName)
             val candidateUrls = listOf(
                 buildGoogleDriveDirectDownloadUrl(GOOGLE_DRIVE_UPDATE_SHARE_URL),
-                buildGoogleDriveUserContentUrl(GOOGLE_DRIVE_UPDATE_SHARE_URL)
+                buildGoogleDriveUserContentUrl(GOOGLE_DRIVE_UPDATE_SHARE_URL),
+                buildGoogleDriveDirectDownloadUrl(GOOGLE_DRIVE_APK_SHARE_URL),
+                buildGoogleDriveUserContentUrl(GOOGLE_DRIVE_APK_SHARE_URL)
             )
             var lastError: Throwable? = null
 
             for (url in candidateUrls) {
                 try {
-                    val request = Request.Builder()
-                        .url(url)
-                        .header("Cache-Control", "no-cache")
-                        .get()
-                        .build()
-
-                    httpClient.newCall(request).execute().use { response ->
-                        val body = response.body?.string().orEmpty()
-                        when (response.code) {
-                            in 200..299 -> {
-                                val parsed = parseDriveUpdateText(
-                                    rawBody = body,
-                                    fallbackDownloadUrl = fallbackPlayUrl
-                                )
-                                if (parsed != null) {
-                                    return@withContext RemoteReleaseLookup.Found(parsed)
-                                }
-                                val contentType = response.header("Content-Type").orEmpty()
-                                val looksHtml = contentType.contains("text/html", ignoreCase = true) ||
-                                    body.trimStart().startsWith("<", ignoreCase = true)
-                                if (looksHtml) {
-                                    lastError = IllegalStateException("Google Drive returned HTML preview instead of text content.")
-                                } else {
-                                    return@withContext RemoteReleaseLookup.MissingDocument
-                                }
+                    val result = executeDriveHttpGet(url) ?: continue
+                    val (code, body, contentType) = result
+                    when (code) {
+                        in 200..299 -> {
+                            val parsed = parseDriveUpdateText(
+                                rawBody = body,
+                                fallbackDownloadUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                            )
+                            if (parsed != null) {
+                                return@withContext RemoteReleaseLookup.Found(parsed)
                             }
-                            404 -> return@withContext RemoteReleaseLookup.MissingDocument
-                            else -> {
-                                lastError = IllegalStateException("Google Drive update check returned HTTP ${response.code}")
+                            val looksHtml = contentType.contains("text/html", ignoreCase = true) ||
+                                body.trimStart().startsWith("<", ignoreCase = true)
+                            if (looksHtml) {
+                                val confirmUrl = extractGoogleDriveConfirmUrl(body)
+                                if (confirmUrl != null) {
+                                    val confirmResult = executeDriveHttpGet(confirmUrl)
+                                    if (confirmResult != null) {
+                                        val (confirmCode, confirmBody, _) = confirmResult
+                                        if (confirmCode in 200..299) {
+                                            val confirmedParsed = parseDriveUpdateText(
+                                                rawBody = confirmBody,
+                                                fallbackDownloadUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                                            )
+                                            if (confirmedParsed != null) {
+                                                return@withContext RemoteReleaseLookup.Found(confirmedParsed)
+                                            }
+                                        }
+                                    }
+                                }
+                                lastError = IllegalStateException("Google Drive returned HTML preview instead of text content.")
+                            } else {
+                                return@withContext RemoteReleaseLookup.MissingDocument
                             }
+                        }
+                        404 -> {
+                            // Try next candidate URL
+                        }
+                        else -> {
+                            lastError = IllegalStateException("Google Drive update check returned HTTP $code")
                         }
                     }
                 } catch (ce: CancellationException) {
@@ -635,9 +825,11 @@ object AppUpdateManager {
                 }
             }
 
-            RemoteReleaseLookup.Failed(
-                lastError ?: IllegalStateException("Unable to read update file from Google Drive.")
-            )
+            if (lastError == null) {
+                RemoteReleaseLookup.MissingDocument
+            } else {
+                RemoteReleaseLookup.Failed(lastError)
+            }
         }
     }
 
@@ -653,8 +845,7 @@ object AppUpdateManager {
             _state.value = UpdateCheckState.UpToDate(
                 currentVersionCode = currentVersionCode,
                 currentVersionName = currentVersionName,
-                hasRemoteRelease = false,
-                isPlayStoreManaged = !isDirectApkUpdateEnabled()
+                hasRemoteRelease = false
             )
             AppAnalytics.logAppUpdateCheckResult(appContext, "no_remote_release")
             if (!isManual) {
@@ -675,8 +866,7 @@ object AppUpdateManager {
             _state.value = UpdateCheckState.UpToDate(
                 currentVersionCode = currentVersionCode,
                 currentVersionName = currentVersionName,
-                hasRemoteRelease = true,
-                isPlayStoreManaged = !isDirectApkUpdateEnabled()
+                hasRemoteRelease = true
             )
             AppAnalytics.logAppUpdateCheckResult(appContext, "up_to_date")
             if (!isManual) {
@@ -703,7 +893,7 @@ object AppUpdateManager {
         val appContext = context.applicationContext
         try {
             val lookupResult = withTimeout(UPDATE_CHECK_TIMEOUT_MS) {
-                fetchLatestReleaseFromGoogleDrive(appContext)
+                fetchLatestReleaseFromGoogleDrive()
             }
             when (lookupResult) {
                 is RemoteReleaseLookup.Found -> {
@@ -731,7 +921,7 @@ object AppUpdateManager {
                     AppAnalytics.logAppUpdateCheckResult(appContext, "error")
                     if (isManual) {
                         val errorMsg = if (!isNetworkConnected(appContext)) {
-                            "No internet connection. Please connect to the internet and retry, or check Google Play Store."
+                            "No internet connection. Please connect to the internet and retry."
                         } else {
                             formatUpdateErrorMessage(lookupResult.error)
                         }
@@ -761,12 +951,16 @@ object AppUpdateManager {
     suspend fun downloadAndInstallApk(context: Context, release: AppReleaseConfig) {
         resolveActivity(context)?.let { bindActivity(it) }
         if (!isDirectApkUpdateEnabled()) {
-            _dialogVisible.value = false
             val targetUrl = release.apkUrl.trim()
             if (isValidHttpsApkUrl(targetUrl)) {
+                _dialogVisible.value = false
                 openDownloadUrlExternally(context, targetUrl)
             } else {
-                openPlayStoreForUpdate(context)
+                _state.value = UpdateCheckState.Error(
+                    message = "Download link was not found in the Google Drive update file.",
+                    fallbackApkUrl = null
+                )
+                _dialogVisible.value = true
             }
             return
         }
@@ -796,8 +990,11 @@ object AppUpdateManager {
                 }
                 if (tempFile.exists()) tempFile.delete()
 
+                val resolvedDownloadUrl = extractGoogleDriveFileId(release.apkUrl)
+                    ?.let { buildGoogleDriveUserContentUrl(it) }
+                    ?: release.apkUrl.trim()
                 val request = Request.Builder()
-                    .url(release.apkUrl.trim())
+                    .url(resolvedDownloadUrl)
                     .get()
                     .build()
 
@@ -1001,52 +1198,29 @@ object AppUpdateManager {
         }
     }
 
-    fun openPlayStoreForUpdate(context: Context): Boolean {
-        val launchTarget = resolveActivity(context) ?: context.applicationContext
-        val needsNewTask = launchTarget !is Activity
-        val packageName = context.packageName
-        val marketIntent = Intent(
-            Intent.ACTION_VIEW,
-            Uri.parse("market://details?id=$packageName")
-        ).apply {
-            if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        try {
-            launchTarget.startActivity(marketIntent)
-            return true
-        } catch (_: Exception) {
-            // Fall back to HTTPS Play Store link in browser
-        }
-
-        val webIntent = Intent(
-            Intent.ACTION_VIEW,
-            Uri.parse(buildPlayStoreWebUrl(packageName))
-        ).apply {
-            if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return try {
-            launchTarget.startActivity(webIntent)
-            true
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to open Play Store: ${e.message}", e)
-            false
-        }
-    }
-
     private fun openDownloadUrlExternally(context: Context, rawUrl: String) {
-        if (!isValidHttpsApkUrl(rawUrl)) {
-            openPlayStoreForUpdate(context)
+        val trimmedUrl = rawUrl.trim()
+        if (!isValidHttpsApkUrl(trimmedUrl)) {
+            _state.value = UpdateCheckState.Error(
+                message = "Invalid update download link. Only HTTPS URLs are allowed.",
+                fallbackApkUrl = null
+            )
+            _dialogVisible.value = true
             return
         }
         val launchTarget = resolveActivity(context) ?: context.applicationContext
         try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl.trim())).apply {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmedUrl)).apply {
                 if (launchTarget !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             launchTarget.startActivity(intent)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to open download URL externally: ${e.message}", e)
-            openPlayStoreForUpdate(context)
+            _state.value = UpdateCheckState.Error(
+                message = "Unable to open the update download link in a browser.",
+                fallbackApkUrl = trimmedUrl
+            )
+            _dialogVisible.value = true
         }
     }
 

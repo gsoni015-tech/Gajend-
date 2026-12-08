@@ -350,13 +350,13 @@ class ExampleUnitTest {
     assertEquals(true, snakeCaseParsed.forceUpdate)
 
     assertFalse(com.example.update.AppUpdateManager.isDirectApkUpdateEnabled())
-    assertEquals(
-      "https://play.google.com/store/apps/details?id=com.narayani.pdfreader",
-      com.example.update.AppUpdateManager.buildPlayStoreWebUrl("com.narayani.pdfreader")
-    )
     assertTrue(
       com.example.update.AppUpdateManager.formatUpdateErrorMessage(RuntimeException("offline"))
         .contains("internet connection", ignoreCase = true)
+    )
+    assertFalse(
+      com.example.update.AppUpdateManager.formatUpdateErrorMessage(RuntimeException("offline"))
+        .contains("Play Store", ignoreCase = true)
     )
 
     // Google Drive URL & ID extraction
@@ -438,19 +438,71 @@ class ExampleUnitTest {
     assertTrue(kvRelease.releaseNotes.contains("Faster PDF rendering"))
     assertTrue(kvRelease.releaseNotes.contains("Bug fixes and stability improvements"))
 
-    // Fallback download URL + single-line version support + HTML rejection
-    val singleLineRelease = com.example.update.AppUpdateManager.parseDriveUpdateText(
-      rawBody = "1.2.0",
-      fallbackDownloadUrl = "https://play.google.com/store/apps/details?id=com.narayani.pdfreader"
+    // Simple unstructured plain-text format (bare version + bare https download link + release notes)
+    val plainMultiLine = com.example.update.AppUpdateManager.parseDriveUpdateText(
+      rawBody = """
+        v1.2
+        https://drive.google.com/file/d/NEW_APK_FILE_ID/view?usp=drivesdk
+        - Faster document loading
+        - Improved stability
+      """.trimIndent()
     )
+    assertNotNull(plainMultiLine)
+    assertEquals("1.2", plainMultiLine!!.latestVersionName)
+    assertEquals(
+      "https://drive.google.com/file/d/NEW_APK_FILE_ID/view?usp=drivesdk",
+      plainMultiLine.apkUrl
+    )
+    assertTrue(plainMultiLine.releaseNotes.contains("Faster document loading"))
+
+    // Single-line version support without forcing Play Store fallback + HTML rejection
+    val singleLineRelease = com.example.update.AppUpdateManager.parseDriveUpdateText(rawBody = "1.2.0")
     assertNotNull(singleLineRelease)
     assertEquals("1.2.0", singleLineRelease!!.latestVersionName)
-    assertEquals(
-      "https://play.google.com/store/apps/details?id=com.narayani.pdfreader",
-      singleLineRelease.apkUrl
-    )
+    assertEquals("", singleLineRelease.apkUrl)
     assertNull(
       com.example.update.AppUpdateManager.parseDriveUpdateText("<!DOCTYPE html><html><body>Login</body></html>")
+    )
+
+    // Google Drive HTML confirm link extraction
+    val confirmHtml = """
+      <html><body>
+      <a href="/uc?export=download&amp;confirm=t&amp;id=1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R">Download anyway</a>
+      </body></html>
+    """.trimIndent()
+    assertEquals(
+      "https://drive.google.com/uc?export=download&confirm=t&id=1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R",
+      com.example.update.AppUpdateManager.extractGoogleDriveConfirmUrl(confirmHtml)
+    )
+
+    // Comma-separated + space-separated version & Apk url format with the configured APK link
+    assertEquals(
+      "13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn",
+      com.example.update.AppUpdateManager.GOOGLE_DRIVE_APK_FILE_ID
+    )
+    assertEquals(
+      "https://drive.google.com/file/d/13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn/view?usp=drivesdk",
+      com.example.update.AppUpdateManager.GOOGLE_DRIVE_APK_SHARE_URL
+    )
+    val userDriveFileParsed = com.example.update.AppUpdateManager.parseDriveUpdateText(
+      rawBody = """
+        Version code=2, version name 1.1
+        Apk url https://drive.google.com/file/d/13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn/view?usp=drivesdk
+      """.trimIndent()
+    )
+    assertNotNull(userDriveFileParsed)
+    assertEquals(2L, userDriveFileParsed!!.latestVersionCode)
+    assertEquals("1.1", userDriveFileParsed.latestVersionName)
+    assertEquals(
+      "https://drive.google.com/file/d/13tNw6PJUWFdA48G6UTEYuj1YYwO1fmmn/view?usp=drivesdk",
+      userDriveFileParsed.apkUrl
+    )
+    assertTrue(
+      com.example.update.AppUpdateManager.isReleaseNewerThanCurrent(
+        currentVersionCode = 1L,
+        currentVersionName = "1.0",
+        release = userDriveFileParsed
+      )
     )
   }
 

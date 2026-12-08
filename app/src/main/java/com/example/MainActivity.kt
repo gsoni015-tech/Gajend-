@@ -547,9 +547,6 @@ fun MainAppContent(
         onDismiss = {
             AppUpdateManager.dismissDialog()
         },
-        onOpenPlayStore = {
-            AppUpdateManager.openPlayStoreForUpdate(activity ?: context)
-        },
         onRetryCheck = {
             try {
                 AppAnalytics.logCheckUpdateClicked(context)

@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.testTag
 import com.example.ui.screens.autoRevealCategoryOnTouch
 import androidx.compose.ui.test.click
@@ -14,6 +16,7 @@ import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipeDown
@@ -580,7 +583,7 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `appUpdateToolsCard error state triggers retry and play store actions and parses rest release json`() {
+  fun `appUpdateToolsCard error state triggers retry and fallback link actions and parses rest release json`() {
     val restJson = """
       {
         "name": "projects/demo/databases/db/documents/app_config/latest_release",
@@ -600,15 +603,18 @@ class ExampleRobolectricTest {
     assertEquals(true, parsedRest.forceUpdate)
 
     var retryClicked = false
-    var playStoreClicked = false
+    var fallbackUrlOpened: String? = null
 
     composeTestRule.setContent {
       com.example.ui.theme.MyApplicationTheme {
         com.example.ui.components.AppUpdateToolsCard(
-          state = com.example.update.UpdateCheckState.Error("Unable to reach update server."),
+          state = com.example.update.UpdateCheckState.Error(
+            message = "Unable to reach update server.",
+            fallbackApkUrl = "https://drive.google.com/file/d/sample/view"
+          ),
           onCheckUpdate = { retryClicked = true },
           onUpdateNow = {},
-          onOpenPlayStore = { playStoreClicked = true }
+          onOpenFallbackUrl = { fallbackUrlOpened = it }
         )
       }
     }
@@ -621,10 +627,10 @@ class ExampleRobolectricTest {
     assertEquals(true, retryClicked)
 
     composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("tools_play_store_button")
+      androidx.compose.ui.test.hasTestTag("tools_fallback_url_button")
     ).performClick()
     composeTestRule.waitForIdle()
-    assertEquals(true, playStoreClicked)
+    assertEquals("https://drive.google.com/file/d/sample/view", fallbackUrlOpened)
   }
 
   @Test
@@ -759,7 +765,7 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `permissionUtils uses document-only storage access without media permissions and Play Store update dialog routes to Play Store`() {
+  fun `permissionUtils uses document-only storage access without media permissions and up-to-date dialog dismisses cleanly`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     assertEquals(0, com.example.util.PermissionUtils.getStandardPermissions().size)
     assertEquals(true, com.example.util.PermissionUtils.requiresDocumentAccessGrant())
@@ -772,31 +778,30 @@ class ExampleRobolectricTest {
       com.example.util.PermissionUtils.hasLegacyDirectFileAccess(context)
     )
 
-    var playStoreOpened = false
+    var okDismissed = false
     composeTestRule.setContent {
       com.example.ui.theme.MyApplicationTheme {
         com.example.ui.components.AppUpdateDialog(
           state = com.example.update.UpdateCheckState.UpToDate(
-            currentVersionCode = 1L,
-            currentVersionName = "1.0",
-            isPlayStoreManaged = true
+            currentVersionCode = 2L,
+            currentVersionName = "1.1",
+            hasRemoteRelease = true
           ),
           visible = true,
           onStartDownload = {},
           onInstallApk = {},
           onOpenInstallPermission = {},
           onOpenInBrowser = {},
-          onDismiss = {},
-          onOpenPlayStore = { playStoreOpened = true }
+          onDismiss = { okDismissed = true }
         )
       }
     }
     composeTestRule.waitForIdle()
     composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("app_update_play_store_button")
+      androidx.compose.ui.test.hasTestTag("app_update_ok_button")
     ).performClick()
     composeTestRule.waitForIdle()
-    assertEquals(true, playStoreOpened)
+    assertEquals(true, okDismissed)
   }
 
   @Test
@@ -1018,5 +1023,151 @@ class ExampleRobolectricTest {
     assertEquals(true, textDoc.paragraphs[0].isHeading)
     assertEquals("अध्याय सारांश", textDoc.paragraphs[0].text)
     assertEquals("यह एक प्लेन टेक्स्ट फ़ाइल है।", textDoc.paragraphs[1].text)
+  }
+
+  @Test
+  fun `pdfEditor zoomable passthrough supports double tap zoom in and out, multi-page scroll, and movable text box`() {
+    lateinit var listState: androidx.compose.foundation.lazy.LazyListState
+    var observedScale = 1.0f
+    var textAnnState by androidx.compose.runtime.mutableStateOf(
+      com.example.pdf.TextAnnotation(
+        id = "txt_1",
+        text = "Sample Note",
+        xPercent = 0.15f,
+        yPercent = 0.20f,
+        color = 0xFF1E3A8A
+      )
+    )
+    var selectedId by androidx.compose.runtime.mutableStateOf<String?>("txt_1")
+
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        listState = androidx.compose.foundation.lazy.rememberLazyListState()
+        com.example.ui.components.SmoothZoomableBox(
+          modifier = androidx.compose.ui.Modifier.fillMaxSize(),
+          allowChildDragPassthrough = true,
+          onScrollVerticalDelta = { rawDeltaPx ->
+            listState.dispatchRawDelta(rawDeltaPx)
+          }
+        ) { currentScale ->
+          observedScale = currentScale
+          androidx.compose.foundation.lazy.LazyColumn(
+            state = listState,
+            userScrollEnabled = currentScale <= 1.02f,
+            modifier = androidx.compose.ui.Modifier.fillMaxSize()
+          ) {
+            items(12) { pageIdx ->
+              androidx.compose.foundation.layout.BoxWithConstraints(
+                modifier = androidx.compose.ui.Modifier
+                  .fillMaxWidth()
+                  .height(300.dp)
+                  .testTag("editor_test_page_$pageIdx")
+              ) {
+                if (pageIdx == 0) {
+                  val wPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                  val hPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                  com.example.ui.screens.DraggableTextAnnotationOverlay(
+                    textAnn = textAnnState,
+                    pageWidthPx = wPx,
+                    pageHeightPx = hPx,
+                    fontScaleFactor = 1f,
+                    isSelected = selectedId == textAnnState.id,
+                    isDrawingMode = false,
+                    onSelect = { selectedId = textAnnState.id },
+                    onTapWhenSelected = {},
+                    onDragStart = {},
+                    onDragCommit = { nx, ny ->
+                      textAnnState = textAnnState.copy(xPercent = nx, yPercent = ny)
+                    },
+                    onEditClick = {},
+                    onDeleteClick = {}
+                  )
+                } else {
+                  androidx.compose.material3.Text("Editor Page ${pageIdx + 1}")
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // 1. Dragging the text box moves its xPercent / yPercent cleanly
+    val textBoxNode = composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("editor_text_box_txt_1"),
+      useUnmergedTree = true
+    )
+    textBoxNode.performTouchInput {
+      down(center)
+      moveBy(androidx.compose.ui.geometry.Offset(90f, 110f))
+      up()
+    }
+    composeTestRule.waitForIdle()
+    assertEquals(true, textAnnState.xPercent > 0.15f)
+    assertEquals(true, textAnnState.yPercent > 0.20f)
+
+    // 2. Double-tap empty lower region zooms IN (2.5x), then double-tap again zooms OUT (1.0x)
+    val container = composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("pdf_zoomable_container"),
+      useUnmergedTree = true
+    )
+    container.performTouchInput {
+      doubleClick(androidx.compose.ui.geometry.Offset(center.x, bottom - 40f))
+    }
+    composeTestRule.waitForIdle()
+    assertEquals(true, observedScale > 2.0f)
+
+    container.performTouchInput {
+      doubleClick(androidx.compose.ui.geometry.Offset(center.x, bottom - 40f))
+    }
+    composeTestRule.waitForIdle()
+    assertEquals(1.0f, observedScale, 0.05f)
+
+    // 3. Multi-page scrolling reveals pages beyond page 1
+    repeat(4) {
+      container.performTouchInput {
+        swipeUp(startY = bottom - 60f, endY = top + 60f, durationMillis = 120)
+      }
+      composeTestRule.waitForIdle()
+    }
+    assertEquals(true, listState.firstVisibleItemIndex >= 2)
+  }
+
+  @Test
+  fun `textAnnotationDialog inserts text and updates formatting properties`() {
+    var savedText: String? = null
+    var savedBg: Long? = -1L
+
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        com.example.ui.screens.TextAnnotationDialog(
+          initialAnnotation = null,
+          defaultColor = 0xFF1E3A8A,
+          onDismiss = {},
+          onSave = { text, _, _, bgColor, _, _ ->
+            savedText = text
+            savedBg = bgColor
+          }
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("editor_annotation_text_field")
+    ).performClick()
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("editor_annotation_text_field")
+    ).performTextInput("Hello PDF Box")
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("editor_text_dialog_confirm_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+
+    assertEquals("Hello PDF Box", savedText)
+    assertEquals(0xFFFFFFFFL, savedBg)
   }
 }

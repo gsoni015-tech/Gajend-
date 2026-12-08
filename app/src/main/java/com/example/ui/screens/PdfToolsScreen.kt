@@ -506,9 +506,6 @@ fun PdfToolsScreen(
                                     ?: return@AppUpdateToolsCard
                             )
                         },
-                        onOpenPlayStore = {
-                            AppUpdateManager.openPlayStoreForUpdate(activity ?: context)
-                        },
                         onOpenFallbackUrl = { url ->
                             AppUpdateManager.openDownloadInBrowser(activity ?: context, url)
                         }
