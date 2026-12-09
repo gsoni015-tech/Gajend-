@@ -5,8 +5,12 @@ on:
   push:
     branches: [ main ]
 
+permissions:
+  contents: write
+
 jobs:
   build:
+    if: ${{ github.event_name == 'workflow_dispatch' || (!contains(github.event.head_commit.message, '[skip ci]') && github.actor != 'github-actions[bot]') }}
     runs-on: ubuntu-latest
 
     steps:
@@ -23,6 +27,59 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
+
+      - name: Increment versionCode and versionName in app/build.gradle.kts
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+          import sys
+
+          gradle_path = "app/build.gradle.kts"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          code_match = re.search(r'(versionCode\s*=\s*)(\d+)', content)
+          name_match = re.search(r'(versionName\s*=\s*")([^"]+)(")', content)
+          if not code_match or not name_match:
+              print("::error::Could not find versionCode or versionName in app/build.gradle.kts", file=sys.stderr)
+              sys.exit(1)
+
+          old_code = int(code_match.group(2))
+          new_code = old_code + 1
+
+          old_name = name_match.group(2)
+          num_match = re.match(r'^(.*?)(\d+)([^0-9]*)$', old_name)
+          if num_match:
+              new_name = f"{num_match.group(1)}{int(num_match.group(2)) + 1}{num_match.group(3)}"
+          else:
+              new_name = f"{old_name}.1"
+
+          content = re.sub(
+              r'(versionCode\s*=\s*)\d+',
+              rf'\g<1>{new_code}',
+              content,
+              count=1,
+          )
+          content = re.sub(
+              r'(versionName\s*=\s*")[^"]+(")',
+              rf'\g<1>{new_name}\g<2>',
+              content,
+              count=1,
+          )
+
+          with open(gradle_path, "w", encoding="utf-8") as f:
+              f.write(content)
+
+          print(f"Bumped versionCode: {old_code} -> {new_code}")
+          print(f"Bumped versionName: {old_name} -> {new_name}")
+
+          github_env = os.environ.get("GITHUB_ENV")
+          if github_env:
+              with open(github_env, "a", encoding="utf-8") as env_file:
+                  env_file.write(f"VERSION_CODE={new_code}\n")
+                  env_file.write(f"VERSION_NAME={new_name}\n")
+          EOF
 
       - name: Prepare Firebase config (google-services.json)
         env:
@@ -67,3 +124,210 @@ jobs:
         with:
           name: app-release-apk
           path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Set up Python for Google Drive Upload
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Google Drive API dependencies
+        run: python -m pip install --upgrade pip google-api-python-client google-auth
+
+      - name: Upload Release APK to Google Drive & Update Version Text File
+        env:
+          GCS_JSON: ${{ secrets.GCS_JSON }}
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          GDRIVE_APK_FILE_ID: ${{ secrets.GDRIVE_APK_FILE_ID }}
+          GDRIVE_UPDATE_TEXT_FILE_ID: ${{ secrets.GDRIVE_UPDATE_TEXT_FILE_ID }}
+          APK_PATH: app/build/outputs/apk/release/app-release.apk
+        run: |
+          python - << 'EOF'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.errors import HttpError
+          from googleapiclient.http import MediaFileUpload
+
+          apk_path = os.environ["APK_PATH"]
+          if not os.path.isfile(apk_path):
+              print(f"::error::APK file not found at {apk_path}", file=sys.stderr)
+              sys.exit(1)
+
+          raw_creds = os.environ.get("GCS_JSON", "").strip()
+          if not raw_creds:
+              print("::error::Secret GCS_JSON is missing. Add your Google Service Account JSON in repository Secrets.", file=sys.stderr)
+              sys.exit(1)
+
+          try:
+              creds_info = json.loads(raw_creds)
+          except json.JSONDecodeError:
+              creds_info = json.loads(base64.b64decode(raw_creds).decode("utf-8"))
+
+          credentials = service_account.Credentials.from_service_account_info(
+              creds_info,
+              scopes=["https://www.googleapis.com/auth/drive"],
+          )
+          drive_service = build("drive", "v3", credentials=credentials)
+
+          version_code = os.environ.get("VERSION_CODE", "").strip()
+          version_name = os.environ.get("VERSION_NAME", "").strip()
+          if not version_code or not version_name:
+              try:
+                  with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
+                      gradle_text = f.read()
+                  c_match = re.search(r'versionCode\s*=\s*(\d+)', gradle_text)
+                  n_match = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
+                  if c_match:
+                      version_code = c_match.group(1)
+                  if n_match:
+                      version_name = n_match.group(1)
+              except OSError:
+                  pass
+          version_code = version_code or "1"
+          version_name = version_name or "1.0"
+
+          upload_name = f"Narayani-PDF-Reader-v{version_name}-release.apk"
+          media = MediaFileUpload(
+              apk_path,
+              mimetype="application/vnd.android.package-archive",
+              resumable=True,
+          )
+
+          target_file_id = os.environ.get("GDRIVE_APK_FILE_ID", "").strip()
+          target_folder_id = os.environ.get("GDRIVE_FOLDER_ID", "").strip()
+          sa_email = creds_info.get("client_email", "service-account")
+
+          try:
+              if target_file_id:
+                  uploaded = (
+                      drive_service.files()
+                      .update(
+                          fileId=target_file_id,
+                          media_body=media,
+                          supportsAllDrives=True,
+                          fields="id, name, webViewLink",
+                      )
+                      .execute()
+                  )
+              else:
+                  if not target_folder_id:
+                      folders = (
+                          drive_service.files()
+                          .list(
+                              q="mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                              supportsAllDrives=True,
+                              includeItemsFromAllDrives=True,
+                              pageSize=5,
+                              fields="files(id, name)",
+                          )
+                          .execute()
+                          .get("files", [])
+                      )
+                      if folders:
+                          target_folder_id = folders[0]["id"]
+                          print(f"Detected shared Google Drive folder: {folders[0]['name']} ({target_folder_id})")
+
+                  metadata = {"name": upload_name}
+                  if target_folder_id:
+                      metadata["parents"] = [target_folder_id]
+
+                  uploaded = (
+                      drive_service.files()
+                      .create(
+                          body=metadata,
+                          media_body=media,
+                          supportsAllDrives=True,
+                          fields="id, name, webViewLink",
+                      )
+                      .execute()
+                  )
+          except HttpError as exc:
+              print(
+                  f"::error::Google Drive APK upload failed ({exc.status_code}). "
+                  f"Make sure a target Drive folder or file is shared with Editor access to {sa_email}, "
+                  f"or set GDRIVE_FOLDER_ID / GDRIVE_APK_FILE_ID secret.",
+                  file=sys.stderr,
+              )
+              raise
+
+          apk_file_id = uploaded.get("id", "")
+          apk_file_name = uploaded.get("name", upload_name)
+
+          try:
+              drive_service.permissions().create(
+                  fileId=apk_file_id,
+                  body={"type": "anyone", "role": "reader"},
+                  supportsAllDrives=True,
+              ).execute()
+          except HttpError as perm_exc:
+              print(f"::warning::Could not update public permission on uploaded APK ({perm_exc.status_code}); check folder sharing.")
+
+          apk_download_link = f"https://drive.google.com/file/d/{apk_file_id}/view?usp=drivesdk"
+          print(f"Uploaded APK to Google Drive: {apk_file_name} (ID: {apk_file_id})")
+          print(f"APK Share Link: {apk_download_link}")
+
+          update_text_file_id = (
+              os.environ.get("GDRIVE_UPDATE_TEXT_FILE_ID", "").strip()
+              or "15D6DV72m9NPirrGeqyJVO3hWm07JerAr"
+          )
+          update_text_body = (
+              f"versionCode={version_code}\n"
+              f"versionName={version_name}\n"
+              f"downloadUrl={apk_download_link}\n"
+              f"forceUpdate=false\n"
+              f"releaseNotes=Narayani PDF Reader v{version_name} (Build {version_code})\n"
+          )
+          tmp_update_file = "/tmp/drive_update_info.txt"
+          with open(tmp_update_file, "w", encoding="utf-8") as tf:
+              tf.write(update_text_body)
+
+          try:
+              text_media = MediaFileUpload(
+                  tmp_update_file,
+                  mimetype="text/plain",
+                  resumable=False,
+              )
+              updated_text = (
+                  drive_service.files()
+                  .update(
+                      fileId=update_text_file_id,
+                      media_body=text_media,
+                      supportsAllDrives=True,
+                      fields="id, name, webViewLink",
+                  )
+                  .execute()
+              )
+              print(f"Updated Google Drive version text file: {updated_text.get('name')} ({update_text_file_id})")
+              print(update_text_body.strip())
+          except HttpError as exc:
+              print(
+                  f"::error::Failed to update Google Drive text file {update_text_file_id} ({exc.status_code}). "
+                  f"Make sure the file is shared with Editor access to {sa_email}.",
+                  file=sys.stderr,
+              )
+              raise
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write("### Google Drive Release & Version Sync\n")
+                  summary.write(f"- **Version:** `v{version_name}` (`versionCode = {version_code}`)\n")
+                  summary.write(f"- **APK File:** `{apk_file_name}` (`{apk_file_id}`)\n")
+                  summary.write(f"- **APK Download Link:** {apk_download_link}\n")
+                  summary.write(f"- **Update Text File:** https://drive.google.com/file/d/{update_text_file_id}/view?usp=drivesdk\n")
+          EOF
+
+      - name: Commit and push bumped version in app/build.gradle.kts
+        if: ${{ github.ref_type == 'branch' }}
+        run: |
+          if ! git diff --quiet app/build.gradle.kts; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/build.gradle.kts
+            git commit -m "chore: bump version to v${VERSION_NAME} (${VERSION_CODE}) [skip ci]"
+            git push origin "HEAD:${{ github.ref_name }}" || echo "::warning::Could not push bumped version back to repository (check branch protection or permissions)."
+          fi
