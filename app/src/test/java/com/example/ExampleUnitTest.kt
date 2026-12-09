@@ -808,4 +808,42 @@ class ExampleUnitTest {
     assertFalse(perms.contains("android.permission.READ_MEDIA_IMAGES"))
     assertFalse(perms.contains("android.permission.READ_MEDIA_VIDEO"))
   }
+
+  @Test
+  fun documentLockUtils_requiresCurrentVerificationAndValidatesNewPin() {
+    assertTrue(com.example.ui.components.DocumentLockUtils.isLockActive(true, "1234"))
+    assertFalse(com.example.ui.components.DocumentLockUtils.isLockActive(false, "1234"))
+    assertFalse(com.example.ui.components.DocumentLockUtils.isLockActive(true, ""))
+
+    assertEquals(
+      com.example.ui.components.DocumentLockUtils.CurrentPasswordError.EMPTY,
+      com.example.ui.components.DocumentLockUtils.verifyCurrentPassword("", "1234")
+    )
+    assertEquals(
+      com.example.ui.components.DocumentLockUtils.CurrentPasswordError.INCORRECT,
+      com.example.ui.components.DocumentLockUtils.verifyCurrentPassword("9999", "1234")
+    )
+    assertNull(
+      com.example.ui.components.DocumentLockUtils.verifyCurrentPassword("1234", "1234")
+    )
+
+    assertEquals(
+      com.example.ui.components.DocumentLockUtils.NewPinError.TOO_SHORT,
+      com.example.ui.components.DocumentLockUtils.validateNewPin("123", "123")
+    )
+    assertEquals(
+      com.example.ui.components.DocumentLockUtils.NewPinError.NON_DIGIT,
+      com.example.ui.components.DocumentLockUtils.validateNewPin("12ab", "12ab")
+    )
+    assertEquals(
+      com.example.ui.components.DocumentLockUtils.NewPinError.MISMATCH,
+      com.example.ui.components.DocumentLockUtils.validateNewPin("5678", "5679")
+    )
+    assertNull(
+      com.example.ui.components.DocumentLockUtils.validateNewPin("5678", "5678")
+    )
+    assertNull(
+      com.example.ui.components.DocumentLockUtils.validateNewPin("567890", "567890")
+    )
+  }
 }

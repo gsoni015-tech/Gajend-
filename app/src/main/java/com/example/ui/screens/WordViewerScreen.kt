@@ -97,6 +97,7 @@ import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -820,7 +821,8 @@ fun WordViewerScreen(
 
                     val density = LocalDensity.current
                     val touchSlop = LocalViewConfiguration.current.touchSlop
-                    val doubleTapSlopPx = with(density) { 48.dp.toPx() }
+                    val doubleTapSlopPx = with(density) { 28.dp.toPx() }
+                    var pendingWordScrollY by remember { mutableFloatStateOf(0f) }
 
                     BoxWithConstraints(
                         modifier = Modifier
@@ -849,14 +851,44 @@ fun WordViewerScreen(
                                 livePanY = clampedY
                                 val leftoverY = deltaY - absorbedY
                                 var consumedList = 0f
+                                var keepAlive = false
                                 if (abs(leftoverY) > 0.01f) {
-                                    consumedList = wordListState.dispatchRawDelta(-leftoverY / visual)
+                                    val scrollReq = -leftoverY / visual
+                                    val dir = if (scrollReq > 0f) 1 else -1
+                                    if (pendingWordScrollY != 0f && (pendingWordScrollY > 0f) != (scrollReq > 0f)) {
+                                        pendingWordScrollY = 0f
+                                    }
+                                    pendingWordScrollY += scrollReq
+                                    consumedList = wordListState.dispatchRawDelta(pendingWordScrollY)
+                                    if (abs(consumedList) > 0.001f) {
+                                        pendingWordScrollY -= consumedList
+                                        if (abs(pendingWordScrollY) < 0.001f) pendingWordScrollY = 0f
+                                    } else if (if (dir > 0) wordListState.canScrollForward else wordListState.canScrollBackward) {
+                                        keepAlive = true
+                                    } else {
+                                        pendingWordScrollY = 0f
+                                    }
                                 }
-                                val movedY = abs(absorbedY) > 0.01f || abs(consumedList) > 0.01f
+                                val movedY = abs(absorbedY) > 0.01f || abs(consumedList) > 0.01f || keepAlive
                                 movedX to movedY
                             } else {
-                                val consumedList = wordListState.dispatchRawDelta(-deltaY / visual)
-                                false to (abs(consumedList) > 0.01f)
+                                val scrollReq = -deltaY / visual
+                                val dir = if (scrollReq > 0f) 1 else -1
+                                if (pendingWordScrollY != 0f && (pendingWordScrollY > 0f) != (scrollReq > 0f)) {
+                                    pendingWordScrollY = 0f
+                                }
+                                pendingWordScrollY += scrollReq
+                                val consumedList = wordListState.dispatchRawDelta(pendingWordScrollY)
+                                var keepAlive = false
+                                if (abs(consumedList) > 0.001f) {
+                                    pendingWordScrollY -= consumedList
+                                    if (abs(pendingWordScrollY) < 0.001f) pendingWordScrollY = 0f
+                                } else if (if (dir > 0) wordListState.canScrollForward else wordListState.canScrollBackward) {
+                                    keepAlive = true
+                                } else {
+                                    pendingWordScrollY = 0f
+                                }
+                                false to (abs(consumedList) > 0.01f || keepAlive)
                             }
                         }
 
@@ -866,7 +898,7 @@ fun WordViewerScreen(
                                 .pointerInput(viewWidthPx, viewHeightPx) {
                                     var lastTapTime = 0L
                                     var lastTapPosition = Offset.Zero
-                                    val doubleTapTimeout = 360L
+                                    val doubleTapTimeout = 260L
 
                                     awaitEachGesture {
                                         val down = awaitFirstDown(
@@ -875,6 +907,7 @@ fun WordViewerScreen(
                                         )
                                         zoomAnimationJob?.cancel()
                                         panFlingJob?.cancel()
+                                        pendingWordScrollY = 0f
                                         val downTime = SystemClock.uptimeMillis()
                                         val downPosition = down.position
                                         var activeSinglePointerId: PointerId = down.id
@@ -885,7 +918,7 @@ fun WordViewerScreen(
                                         var hasMoved = false
                                         var longPressFired = false
                                         val velocityTracker = VelocityTracker().apply {
-                                            addPosition(down.uptimeMillis, down.position)
+                                            addPointerInputChange(down)
                                         }
                                         val isPotentialDoubleTap = lastTapTime > 0L &&
                                             (downTime - lastTapTime) in 0L..doubleTapTimeout &&
@@ -992,11 +1025,12 @@ fun WordViewerScreen(
                                                     isPinchingCurrently = false
                                                     pannedAfterPinch = true
                                                     hasMoved = true
+                                                    pendingWordScrollY = 0f
                                                     activeSinglePointerId = p.id
                                                     lastSinglePosition = p.position
                                                     velocityTracker.resetTracking()
-                                                    velocityTracker.addPosition(p.uptimeMillis, p.position)
-                                                    if (abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f) {
+                                                    velocityTracker.addPointerInputChange(p)
+                                                    if (abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f || pannedAfterPinch) {
                                                         p.consume()
                                                     }
                                                 } else {
@@ -1005,7 +1039,7 @@ fun WordViewerScreen(
                                                         lastSinglePosition = p.position
                                                         velocityTracker.resetTracking()
                                                     }
-                                                    velocityTracker.addPosition(p.uptimeMillis, p.position)
+                                                    velocityTracker.addPointerInputChange(p)
 
                                                     var justStartedMove = false
                                                     if (!hasMoved && (p.position - downPosition).getDistance() > touchSlop) {
@@ -1053,7 +1087,10 @@ fun WordViewerScreen(
                                                             livePanY = gesturePanY
                                                         }
                                                         p.consume()
-                                                    } else if (hasMoved && abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f) {
+                                                    } else if (
+                                                        hasMoved &&
+                                                        (abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f || pannedAfterPinch)
+                                                    ) {
                                                         val panDelta = if (justStartedMove && !pannedAfterPinch) {
                                                             p.position - downPosition
                                                         } else {
@@ -1066,6 +1103,13 @@ fun WordViewerScreen(
                                                         p.consume()
                                                     }
                                                     lastSinglePosition = p.position
+                                                }
+                                            }
+                                            if (pressedCount == 0) {
+                                                for (i in changes.indices) {
+                                                    if (changes[i].id == activeSinglePointerId) {
+                                                        velocityTracker.addPointerInputChange(changes[i])
+                                                    }
                                                 }
                                             }
                                         } while (changes.any { it.pressed })
@@ -1141,7 +1185,7 @@ fun WordViewerScreen(
                                             }
                                         } else if (!longPressFired) {
                                             val releaseTime = SystemClock.uptimeMillis()
-                                            if (!hasMoved && (releaseTime - downTime < 300L)) {
+                                            if (!hasMoved && (releaseTime - downTime < 220L)) {
                                                 if (isPotentialDoubleTap) {
                                                     lastTapTime = 0L
                                                     val current = liveZoomScale

@@ -531,6 +531,9 @@ fun PdfEditorScreen(
                     allowChildDragPassthrough = true,
                     onScrollVerticalDelta = { rawDeltaPx ->
                         listState.dispatchRawDelta(rawDeltaPx)
+                    },
+                    canScrollVertical = { direction ->
+                        if (direction > 0) listState.canScrollForward else listState.canScrollBackward
                     }
                 ) { currentScale ->
                     LazyColumn(

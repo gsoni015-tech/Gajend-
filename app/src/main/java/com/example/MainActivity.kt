@@ -40,14 +40,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -69,7 +74,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -480,6 +490,22 @@ fun MainAppContent(
 
     // Unlock PIN Dialog
     pendingLockEntity?.let { entity ->
+        var showUnlockPin by remember(entity.path) { mutableStateOf(false) }
+        val maxUnlockLength = maxOf(16, entity.password.length)
+        val unlockKeyboardType = if (entity.password.all { it.isDigit() }) {
+            KeyboardType.NumberPassword
+        } else {
+            KeyboardType.Password
+        }
+        fun attemptUnlock() {
+            if (pinInput == entity.password) {
+                val toOpen = entity
+                pendingLockEntity = null
+                openWithInterstitialCheck(toOpen)
+            } else {
+                pinError = true
+            }
+        }
         AlertDialog(
             onDismissRequest = { pendingLockEntity = null },
             title = { Text("Enter Document PIN", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
@@ -490,13 +516,35 @@ fun MainAppContent(
                     OutlinedTextField(
                         value = pinInput,
                         onValueChange = {
-                            if (it.length <= 6) pinInput = it
+                            if (it.length <= maxUnlockLength) pinInput = it
                             pinError = false
                         },
                         singleLine = true,
                         isError = pinError,
-                        label = { Text("4-digit PIN") },
-                        modifier = Modifier.fillMaxWidth()
+                        label = { Text("4-6 Digit PIN") },
+                        visualTransformation = if (showUnlockPin) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showUnlockPin = !showUnlockPin }) {
+                                Icon(
+                                    imageVector = if (showUnlockPin) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = stringResource(
+                                        if (showUnlockPin) R.string.doc_lock_toggle_hide else R.string.doc_lock_toggle_show
+                                    )
+                                )
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = unlockKeyboardType,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(onDone = { attemptUnlock() }),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("document_unlock_pin_input")
                     )
                     if (pinError) {
                         Spacer(modifier = Modifier.height(4.dp))
@@ -506,16 +554,9 @@ fun MainAppContent(
             },
             confirmButton = {
                 Button(
-                    onClick = {
-                        if (pinInput == entity.password) {
-                            val toOpen = pendingLockEntity!!
-                            pendingLockEntity = null
-                            openWithInterstitialCheck(toOpen)
-                        } else {
-                            pinError = true
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)
+                    onClick = { attemptUnlock() },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                    modifier = Modifier.testTag("document_unlock_confirm_button")
                 ) {
                     Text("Unlock")
                 }

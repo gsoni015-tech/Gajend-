@@ -60,6 +60,7 @@ import com.example.R
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
 import com.example.pdf.PdfPrintHelper
+import com.example.ui.components.DocumentPinDialog
 import com.example.ui.components.DocumentThumbnailView
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -384,46 +385,13 @@ internal fun RecentFilesDialogs(
     }
 
     pinEntity?.let { entity ->
-        var pin by remember(entity.path) { mutableStateOf(entity.password) }
-        AlertDialog(
-            onDismissRequest = onDismissPin,
-            title = {
-                Text(
-                    text = if (entity.isLocked) "Change or Remove PIN" else "Set Security PIN",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column {
-                    Text(
-                        text = "Set 4-digit PIN to protect this document. Leave blank to unlock.",
-                        fontSize = 13.sp,
-                        color = TextSecondary
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = pin,
-                        onValueChange = { if (it.length <= 6) pin = it },
-                        singleLine = true,
-                        label = { Text("PIN Code") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { onConfirmPin(entity, pin.trim()) },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)
-                ) {
-                    Text("Save PIN")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismissPin) {
-                    Text("Cancel")
-                }
-            }
+        DocumentPinDialog(
+            documentTitle = entity.title,
+            isCurrentlyLocked = entity.isLocked,
+            savedPassword = entity.password,
+            onDismiss = onDismissPin,
+            onSavePin = { newPin -> onConfirmPin(entity, newPin) },
+            onRemoveLock = { onConfirmPin(entity, "") }
         )
     }
 }

@@ -26,4 +26,25 @@
     <string name="notif_status_disabled">Notifications are turned off</string>
     <string name="notif_enable_button">Enable</string>
     <string name="notif_settings_button">Settings</string>
+    <string name="doc_lock_title_set">Set Security PIN</string>
+    <string name="doc_lock_title_change">Change or Remove Password</string>
+    <string name="doc_lock_verify_subtitle">Enter your current password or PIN first before setting a new one or removing the lock.</string>
+    <string name="doc_lock_set_subtitle">Set a 4–6 digit security PIN. This document will require PIN verification whenever opened.</string>
+    <string name="doc_lock_verified_badge">Current password verified</string>
+    <string name="doc_lock_current_pin_label">Current Password / PIN</string>
+    <string name="doc_lock_new_pin_label">New PIN (4–6 digits)</string>
+    <string name="doc_lock_confirm_pin_label">Confirm New PIN</string>
+    <string name="doc_lock_set_pin_label">4–6 Digit PIN</string>
+    <string name="doc_lock_verify_button">Verify</string>
+    <string name="doc_lock_save_button">Save PIN</string>
+    <string name="doc_lock_update_button">Update PIN</string>
+    <string name="doc_lock_remove_button">Remove Lock</string>
+    <string name="doc_lock_cancel_button">Cancel</string>
+    <string name="doc_lock_toggle_show">Show password</string>
+    <string name="doc_lock_toggle_hide">Hide password</string>
+    <string name="doc_lock_error_current_empty">Please enter your current password or PIN.</string>
+    <string name="doc_lock_error_current_incorrect">Incorrect current password. Please try again.</string>
+    <string name="doc_lock_error_pin_length">PIN must be 4 to 6 digits.</string>
+    <string name="doc_lock_error_pin_digits">PIN must contain digits only.</string>
+    <string name="doc_lock_error_pin_mismatch">PINs do not match.</string>
 </resources>

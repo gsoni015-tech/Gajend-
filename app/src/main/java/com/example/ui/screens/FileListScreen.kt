@@ -140,6 +140,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
+import com.example.ui.components.DocumentPinDialog
 import com.example.ui.components.LazyGridFastScrollbar
 import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.theme.BrandCrimson
@@ -1043,38 +1044,18 @@ fun FileListScreen(
     }
 
     showPinDialogFor?.let { entity ->
-        var pin by remember { mutableStateOf(entity.password) }
-        AlertDialog(
-            onDismissRequest = { showPinDialogFor = null },
-            title = { Text(if (entity.isLocked) "Change or Remove PIN" else "Set Security PIN", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column {
-                    Text("Set 4-digit PIN to protect this document. Leave blank to unlock.", fontSize = 13.sp, color = TextSecondary)
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = pin,
-                        onValueChange = { if (it.length <= 6) pin = it },
-                        singleLine = true,
-                        label = { Text("PIN Code") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
+        DocumentPinDialog(
+            documentTitle = entity.title,
+            isCurrentlyLocked = entity.isLocked,
+            savedPassword = entity.password,
+            onDismiss = { showPinDialogFor = null },
+            onSavePin = { newPin ->
+                viewModel.setLockPin(entity, newPin)
+                showPinDialogFor = null
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.setLockPin(entity, pin.trim())
-                        showPinDialogFor = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)
-                ) {
-                    Text("Save PIN")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPinDialogFor = null }) {
-                    Text("Cancel")
-                }
+            onRemoveLock = {
+                viewModel.setLockPin(entity, "")
+                showPinDialogFor = null
             }
         )
     }

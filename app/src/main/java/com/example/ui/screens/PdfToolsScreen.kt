@@ -93,6 +93,7 @@ import com.example.analytics.AppAnalytics
 import com.example.notifications.PushNotificationManager
 import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.AppUpdateToolsCard
+import com.example.ui.components.DocumentPinDialog
 import com.example.ui.components.NotificationsToolsCard
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -164,9 +165,6 @@ fun PdfToolsScreen(
     var selectedDocNameForLock by remember { mutableStateOf("") }
     var isDocCurrentlyLocked by remember { mutableStateOf(false) }
     var currentPinForDoc by remember { mutableStateOf("") }
-    var lockPinInput by remember { mutableStateOf("") }
-    var lockPinConfirmInput by remember { mutableStateOf("") }
-    var lockPinError by remember { mutableStateOf<String?>(null) }
 
     var showShareAppDialog by remember { mutableStateOf(false) }
 
@@ -184,9 +182,6 @@ fun PdfToolsScreen(
             }
             isDocCurrentlyLocked = matchingEntity?.isLocked == true && matchingEntity.password.isNotBlank()
             currentPinForDoc = matchingEntity?.password ?: ""
-            lockPinInput = ""
-            lockPinConfirmInput = ""
-            lockPinError = null
             showLockDialog = true
         }
     }
@@ -934,154 +929,29 @@ fun PdfToolsScreen(
     }
 
     // Interactive Document PIN Lock / Unlock Dialog
-    if (showLockDialog && selectedUriForLock != null) {
-        AlertDialog(
-            onDismissRequest = { showLockDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = null,
-                        tint = if (isDocCurrentlyLocked) BrandCrimson else BrandPrimary,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isDocCurrentlyLocked) "Unlock / Manage PIN" else "Protect with PIN",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp
-                    )
+    val lockTargetUri = selectedUriForLock
+    if (showLockDialog && lockTargetUri != null) {
+        DocumentPinDialog(
+            documentTitle = selectedDocNameForLock,
+            isCurrentlyLocked = isDocCurrentlyLocked,
+            savedPassword = currentPinForDoc,
+            onDismiss = { showLockDialog = false },
+            onSavePin = { newPin ->
+                viewModel.lockOrUnlockPdfByUri(lockTargetUri, newPin) { success ->
+                    AppAnalytics.logToolCompleted(context, "lock_unlock", success = success)
+                }
+                showLockDialog = false
+                if (activity != null) {
+                    AdMobManager.showTaskCompletionInterstitial(activity) {}
                 }
             },
-            text = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = selectedDocNameForLock,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 13.sp,
-                        color = TextPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (isDocCurrentlyLocked)
-                            "This document is currently PIN protected. Enter current PIN to remove protection, or enter a new PIN to change it."
-                        else
-                            "Set a 4-6 digit security PIN. This document will require PIN authentication whenever opened in Narayani PDF Reader.",
-                        fontSize = 12.sp,
-                        color = TextSecondary,
-                        lineHeight = 16.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    OutlinedTextField(
-                        value = lockPinInput,
-                        onValueChange = {
-                            if (it.length <= 6 && it.all { ch -> ch.isDigit() }) {
-                                lockPinInput = it
-                                lockPinError = null
-                            }
-                        },
-                        label = { Text(if (isDocCurrentlyLocked) "Current / New PIN" else "4-6 Digit PIN") },
-                        placeholder = { Text("e.g. 1234") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                        singleLine = true,
-                        isError = lockPinError != null,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    if (!isDocCurrentlyLocked) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = lockPinConfirmInput,
-                            onValueChange = {
-                                if (it.length <= 6 && it.all { ch -> ch.isDigit() }) {
-                                    lockPinConfirmInput = it
-                                    lockPinError = null
-                                }
-                            },
-                            label = { Text("Confirm PIN") },
-                            placeholder = { Text("Re-enter PIN") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                            singleLine = true,
-                            isError = lockPinError != null,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
-                    if (lockPinError != null) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = lockPinError!!,
-                            color = BrandCrimson,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
+            onRemoveLock = {
+                viewModel.lockOrUnlockPdfByUri(lockTargetUri, "") { success ->
+                    AppAnalytics.logToolCompleted(context, "lock_unlock", success = success)
                 }
-            },
-            confirmButton = {
-                Row {
-                    if (isDocCurrentlyLocked) {
-                        TextButton(
-                            onClick = {
-                                if (lockPinInput == currentPinForDoc || currentPinForDoc.isBlank()) {
-                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, "") { success ->
-                                        AppAnalytics.logToolCompleted(context, "lock_unlock", success = success)
-                                    }
-                                    showLockDialog = false
-                                    if (activity != null) {
-                                        AdMobManager.showTaskCompletionInterstitial(activity) {}
-                                    }
-                                } else {
-                                    lockPinError = "Incorrect current PIN. Cannot unlock."
-                                }
-                            }
-                        ) {
-                            Text("Remove Lock", color = BrandCrimson)
-                        }
-                    }
-                    Button(
-                        onClick = {
-                            if (!isDocCurrentlyLocked) {
-                                if (lockPinInput.length < 4) {
-                                    lockPinError = "PIN must be at least 4 digits"
-                                } else if (lockPinInput != lockPinConfirmInput) {
-                                    lockPinError = "PINs do not match"
-                                } else {
-                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput) { success ->
-                                        AppAnalytics.logToolCompleted(context, "lock_unlock", success = success)
-                                    }
-                                    showLockDialog = false
-                                    if (activity != null) {
-                                        AdMobManager.showTaskCompletionInterstitial(activity) {}
-                                    }
-                                }
-                            } else {
-                                if (lockPinInput.length < 4) {
-                                    lockPinError = "New PIN must be at least 4 digits"
-                                } else {
-                                    viewModel.lockOrUnlockPdfByUri(selectedUriForLock!!, lockPinInput) { success ->
-                                        AppAnalytics.logToolCompleted(context, "lock_unlock", success = success)
-                                    }
-                                    showLockDialog = false
-                                    if (activity != null) {
-                                        AdMobManager.showTaskCompletionInterstitial(activity) {}
-                                    }
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)
-                    ) {
-                        Text(if (isDocCurrentlyLocked) "Update PIN" else "Set Lock")
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showLockDialog = false }) {
-                    Text("Cancel")
+                showLockDialog = false
+                if (activity != null) {
+                    AdMobManager.showTaskCompletionInterstitial(activity) {}
                 }
             }
         )

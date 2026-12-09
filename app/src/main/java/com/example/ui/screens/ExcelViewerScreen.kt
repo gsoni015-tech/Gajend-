@@ -114,6 +114,7 @@ import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -1040,7 +1041,9 @@ fun ExcelViewerScreen(
 
                                 val density = LocalDensity.current
                                 val touchSlop = LocalViewConfiguration.current.touchSlop
-                                val doubleTapSlopPx = with(density) { 48.dp.toPx() }
+                                val doubleTapSlopPx = with(density) { 28.dp.toPx() }
+                                var pendingExcelScrollX by remember { mutableFloatStateOf(0f) }
+                                var pendingExcelScrollY by remember { mutableFloatStateOf(0f) }
                                 val viewportWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                                 val viewportHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
@@ -1084,6 +1087,53 @@ fun ExcelViewerScreen(
                                     val baseCommitted = latestCommittedScale.coerceAtLeast(0.05f)
                                     val visual = (liveZoomScale / baseCommitted).coerceAtLeast(0.15f)
                                     val activeListState = if (isListView) cardListState else gridListState
+
+                                    fun dispatchH(rawDeltaX: Float): Pair<Float, Boolean> {
+                                        val scrollReq = -rawDeltaX / visual
+                                        val dir = if (scrollReq > 0f) 1 else -1
+                                        if (pendingExcelScrollX != 0f && (pendingExcelScrollX > 0f) != (scrollReq > 0f)) {
+                                            pendingExcelScrollX = 0f
+                                        }
+                                        pendingExcelScrollX += scrollReq
+                                        val consumed = horizontalScrollState.dispatchRawDelta(pendingExcelScrollX)
+                                        return if (abs(consumed) > 0.001f) {
+                                            pendingExcelScrollX -= consumed
+                                            if (abs(pendingExcelScrollX) < 0.001f) pendingExcelScrollX = 0f
+                                            consumed to true
+                                        } else {
+                                            val canScroll = if (dir > 0) {
+                                                horizontalScrollState.value < horizontalScrollState.maxValue
+                                            } else {
+                                                horizontalScrollState.value > 0
+                                            }
+                                            if (!canScroll) pendingExcelScrollX = 0f
+                                            0f to canScroll
+                                        }
+                                    }
+
+                                    fun dispatchV(rawDeltaY: Float): Pair<Float, Boolean> {
+                                        val scrollReq = -rawDeltaY / visual
+                                        val dir = if (scrollReq > 0f) 1 else -1
+                                        if (pendingExcelScrollY != 0f && (pendingExcelScrollY > 0f) != (scrollReq > 0f)) {
+                                            pendingExcelScrollY = 0f
+                                        }
+                                        pendingExcelScrollY += scrollReq
+                                        val consumed = activeListState.dispatchRawDelta(pendingExcelScrollY)
+                                        return if (abs(consumed) > 0.001f) {
+                                            pendingExcelScrollY -= consumed
+                                            if (abs(pendingExcelScrollY) < 0.001f) pendingExcelScrollY = 0f
+                                            consumed to true
+                                        } else {
+                                            val canScroll = if (dir > 0) {
+                                                activeListState.canScrollForward
+                                            } else {
+                                                activeListState.canScrollBackward
+                                            }
+                                            if (!canScroll) pendingExcelScrollY = 0f
+                                            0f to canScroll
+                                        }
+                                    }
+
                                     var movedX = false
                                     var movedY = false
                                     if (abs(visual - 1f) > 0.02f && visual >= 1f) {
@@ -1097,10 +1147,13 @@ fun ExcelViewerScreen(
                                             livePanX = clampedX
                                             val leftoverX = deltaX - absorbedX
                                             var consumedH = 0f
+                                            var keepAliveH = false
                                             if (abs(leftoverX) > 0.01f) {
-                                                consumedH = horizontalScrollState.dispatchRawDelta(-leftoverX / visual)
+                                                val (cH, kH) = dispatchH(leftoverX)
+                                                consumedH = cH
+                                                keepAliveH = kH
                                             }
-                                            movedX = abs(absorbedX) > 0.01f || abs(consumedH) > 0.01f
+                                            movedX = abs(absorbedX) > 0.01f || abs(consumedH) > 0.01f || keepAliveH
                                         } else {
                                             val nextX = (livePanX + deltaX).coerceIn(-maxX, 0f)
                                             movedX = abs(nextX - livePanX) > 0.01f
@@ -1113,17 +1166,22 @@ fun ExcelViewerScreen(
                                         livePanY = clampedY
                                         val leftoverY = deltaY - absorbedY
                                         var consumedV = 0f
+                                        var keepAliveV = false
                                         if (abs(leftoverY) > 0.01f) {
-                                            consumedV = activeListState.dispatchRawDelta(-leftoverY / visual)
+                                            val (cV, kV) = dispatchV(leftoverY)
+                                            consumedV = cV
+                                            keepAliveV = kV
                                         }
-                                        movedY = abs(absorbedY) > 0.01f || abs(consumedV) > 0.01f
+                                        movedY = abs(absorbedY) > 0.01f || abs(consumedV) > 0.01f || keepAliveV
                                     } else {
-                                        if (!isListView) {
-                                            val consumedH = horizontalScrollState.dispatchRawDelta(-deltaX / visual)
-                                            movedX = abs(consumedH) > 0.01f
+                                        if (!isListView && abs(deltaX) > 0.01f) {
+                                            val (consumedH, keepAliveH) = dispatchH(deltaX)
+                                            movedX = abs(consumedH) > 0.01f || keepAliveH
                                         }
-                                        val consumedV = activeListState.dispatchRawDelta(-deltaY / visual)
-                                        movedY = abs(consumedV) > 0.01f
+                                        if (abs(deltaY) > 0.01f) {
+                                            val (consumedV, keepAliveV) = dispatchV(deltaY)
+                                            movedY = abs(consumedV) > 0.01f || keepAliveV
+                                        }
                                     }
                                     return movedX to movedY
                                 }
@@ -1135,7 +1193,7 @@ fun ExcelViewerScreen(
                                 ) {
                                     var lastTapTime = 0L
                                     var lastTapPosition = Offset.Zero
-                                    val doubleTapTimeout = 360L
+                                    val doubleTapTimeout = 260L
 
                                     awaitEachGesture {
                                         val down = awaitFirstDown(
@@ -1144,6 +1202,8 @@ fun ExcelViewerScreen(
                                         )
                                         zoomAnimationJob?.cancel()
                                         panFlingJob?.cancel()
+                                        pendingExcelScrollX = 0f
+                                        pendingExcelScrollY = 0f
                                         val downTime = SystemClock.uptimeMillis()
                                         val downPosition = down.position
                                         var activeSinglePointerId: PointerId = down.id
@@ -1154,7 +1214,7 @@ fun ExcelViewerScreen(
                                         var hasMoved = false
                                         var longPressFired = false
                                         val velocityTracker = VelocityTracker().apply {
-                                            addPosition(down.uptimeMillis, down.position)
+                                            addPointerInputChange(down)
                                         }
                                         val isPotentialDoubleTap = lastTapTime > 0L &&
                                             (downTime - lastTapTime) in 0L..doubleTapTimeout &&
@@ -1312,11 +1372,13 @@ fun ExcelViewerScreen(
                                                     isPinchingCurrently = false
                                                     pannedAfterPinch = true
                                                     hasMoved = true
+                                                    pendingExcelScrollX = 0f
+                                                    pendingExcelScrollY = 0f
                                                     activeSinglePointerId = p.id
                                                     lastSinglePosition = p.position
                                                     velocityTracker.resetTracking()
-                                                    velocityTracker.addPosition(p.uptimeMillis, p.position)
-                                                    if (!isListView || abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f) {
+                                                    velocityTracker.addPointerInputChange(p)
+                                                    if (!isListView || abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f || pannedAfterPinch) {
                                                         p.consume()
                                                     }
                                                 } else {
@@ -1325,7 +1387,7 @@ fun ExcelViewerScreen(
                                                         lastSinglePosition = p.position
                                                         velocityTracker.resetTracking()
                                                     }
-                                                    velocityTracker.addPosition(p.uptimeMillis, p.position)
+                                                    velocityTracker.addPointerInputChange(p)
 
                                                     var justStartedMove = false
                                                     if (!hasMoved && (p.position - downPosition).getDistance() > touchSlop) {
@@ -1375,7 +1437,7 @@ fun ExcelViewerScreen(
                                                         p.consume()
                                                     } else if (
                                                         hasMoved &&
-                                                        (!isListView || abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f)
+                                                        (!isListView || abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f || pannedAfterPinch)
                                                     ) {
                                                         // Grid View always drives simultaneous X+Y scroll without single-axis lock;
                                                         // Card List View delegates pan+scroll here whenever visual zoom is active.
@@ -1391,6 +1453,13 @@ fun ExcelViewerScreen(
                                                         p.consume()
                                                     }
                                                     lastSinglePosition = p.position
+                                                }
+                                            }
+                                            if (pressedCount == 0) {
+                                                for (i in changes.indices) {
+                                                    if (changes[i].id == activeSinglePointerId) {
+                                                        velocityTracker.addPointerInputChange(changes[i])
+                                                    }
                                                 }
                                             }
                                         } while (changes.any { it.pressed })
@@ -1477,7 +1546,7 @@ fun ExcelViewerScreen(
                                             }
                                         } else if (!longPressFired) {
                                             val releaseTime = SystemClock.uptimeMillis()
-                                            if (!hasMoved && (releaseTime - downTime < 300L)) {
+                                            if (!hasMoved && (releaseTime - downTime < 220L)) {
                                                 if (isPotentialDoubleTap) {
                                                     lastTapTime = 0L
                                                     val current = liveZoomScale
