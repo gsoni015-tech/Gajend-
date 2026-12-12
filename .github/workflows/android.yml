@@ -136,9 +136,6 @@ jobs:
       - name: Upload Release APK to Google Drive & Update Version Text File
         env:
           GCS_JSON: ${{ secrets.GCS_JSON }}
-          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
-          GDRIVE_APK_FILE_ID: ${{ secrets.GDRIVE_APK_FILE_ID }}
-          GDRIVE_UPDATE_TEXT_FILE_ID: ${{ secrets.GDRIVE_UPDATE_TEXT_FILE_ID }}
           APK_PATH: app/build/outputs/apk/release/app-release.apk
         run: |
           python - << 'EOF'
@@ -190,69 +187,108 @@ jobs:
           version_code = version_code or "1"
           version_name = version_name or "1.0"
 
+          update_text_file_id = "15D6DV72m9NPirrGeqyJVO3hWm07JerAr"
           upload_name = f"Narayani-PDF-Reader-v{version_name}-release.apk"
-          media = MediaFileUpload(
-              apk_path,
-              mimetype="application/vnd.android.package-archive",
-              resumable=True,
-          )
-
-          target_file_id = os.environ.get("GDRIVE_APK_FILE_ID", "").strip()
-          target_folder_id = os.environ.get("GDRIVE_FOLDER_ID", "").strip()
           sa_email = creds_info.get("client_email", "service-account")
 
+          target_folder_id = ""
           try:
-              if target_file_id:
+              text_meta = (
+                  drive_service.files()
+                  .get(
+                      fileId=update_text_file_id,
+                      supportsAllDrives=True,
+                      fields="id, parents",
+                  )
+                  .execute()
+              )
+              parents = text_meta.get("parents") or []
+              if parents:
+                  target_folder_id = parents[0]
+                  print(f"Using parent folder of version file: {target_folder_id}")
+          except HttpError:
+              pass
+
+          if not target_folder_id:
+              try:
+                  folders = (
+                      drive_service.files()
+                      .list(
+                          q="mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                          supportsAllDrives=True,
+                          includeItemsFromAllDrives=True,
+                          pageSize=5,
+                          fields="files(id, name)",
+                      )
+                      .execute()
+                      .get("files", [])
+                  )
+                  if folders:
+                      target_folder_id = folders[0]["id"]
+                      print(f"Detected shared Google Drive folder: {folders[0]['name']} ({target_folder_id})")
+              except HttpError:
+                  pass
+
+          uploaded = None
+          try:
+              media = MediaFileUpload(
+                  apk_path,
+                  mimetype="application/vnd.android.package-archive",
+                  resumable=True,
+              )
+              metadata = {"name": upload_name}
+              if target_folder_id:
+                  metadata["parents"] = [target_folder_id]
+              uploaded = (
+                  drive_service.files()
+                  .create(
+                      body=metadata,
+                      media_body=media,
+                      supportsAllDrives=True,
+                      fields="id, name, webViewLink",
+                  )
+                  .execute()
+              )
+          except HttpError as create_exc:
+              # Fallback for personal Drive service accounts with 0 quota: update an existing shared APK file
+              existing_apks = (
+                  drive_service.files()
+                  .list(
+                      q="name contains '.apk' and trashed = false",
+                      supportsAllDrives=True,
+                      includeItemsFromAllDrives=True,
+                      pageSize=5,
+                      fields="files(id, name)",
+                  )
+                  .execute()
+                  .get("files", [])
+              )
+              if existing_apks:
+                  fallback_apk_id = existing_apks[0]["id"]
+                  print(f"Updating existing shared APK {existing_apks[0]['name']} ({fallback_apk_id})")
+                  media_retry = MediaFileUpload(
+                      apk_path,
+                      mimetype="application/vnd.android.package-archive",
+                      resumable=True,
+                  )
                   uploaded = (
                       drive_service.files()
                       .update(
-                          fileId=target_file_id,
-                          media_body=media,
+                          fileId=fallback_apk_id,
+                          body={"name": upload_name},
+                          media_body=media_retry,
                           supportsAllDrives=True,
                           fields="id, name, webViewLink",
                       )
                       .execute()
                   )
               else:
-                  if not target_folder_id:
-                      folders = (
-                          drive_service.files()
-                          .list(
-                              q="mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-                              supportsAllDrives=True,
-                              includeItemsFromAllDrives=True,
-                              pageSize=5,
-                              fields="files(id, name)",
-                          )
-                          .execute()
-                          .get("files", [])
-                      )
-                      if folders:
-                          target_folder_id = folders[0]["id"]
-                          print(f"Detected shared Google Drive folder: {folders[0]['name']} ({target_folder_id})")
-
-                  metadata = {"name": upload_name}
-                  if target_folder_id:
-                      metadata["parents"] = [target_folder_id]
-
-                  uploaded = (
-                      drive_service.files()
-                      .create(
-                          body=metadata,
-                          media_body=media,
-                          supportsAllDrives=True,
-                          fields="id, name, webViewLink",
-                      )
-                      .execute()
+                  print(
+                      f"::error::Google Drive APK upload failed ({create_exc.status_code}). "
+                      f"Share a target Drive folder or APK file with Editor access to {sa_email}.",
+                      file=sys.stderr,
                   )
-          except HttpError as exc:
-              print(
-                  f"::error::Google Drive APK upload failed ({exc.status_code}). "
-                  f"Make sure a target Drive folder or file is shared with Editor access to {sa_email}, "
-                  f"or set GDRIVE_FOLDER_ID / GDRIVE_APK_FILE_ID secret.",
-                  file=sys.stderr,
-              )
-              raise
+                  raise
 
           apk_file_id = uploaded.get("id", "")
           apk_file_name = uploaded.get("name", upload_name)
@@ -270,10 +306,6 @@ jobs:
           print(f"Uploaded APK to Google Drive: {apk_file_name} (ID: {apk_file_id})")
           print(f"APK Share Link: {apk_download_link}")
 
-          update_text_file_id = (
-              os.environ.get("GDRIVE_UPDATE_TEXT_FILE_ID", "").strip()
-              or "15D6DV72m9NPirrGeqyJVO3hWm07JerAr"
-          )
           update_text_body = (
               f"versionCode={version_code}\n"
               f"versionName={version_name}\n"
