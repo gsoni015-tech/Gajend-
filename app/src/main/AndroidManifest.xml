@@ -192,10 +192,16 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- Google Mobile Ads (AdMob) Application ID -->
+        <!-- Google Mobile Ads (AdMob) Application ID & SDK initialization optimizations -->
         <meta-data
             android:name="com.google.android.gms.ads.APPLICATION_ID"
             android:value="ca-app-pub-9152382053485083~6422928689" />
+        <meta-data
+            android:name="com.google.android.gms.ads.flag.OPTIMIZE_INITIALIZATION"
+            android:value="true" />
+        <meta-data
+            android:name="com.google.android.gms.ads.flag.OPTIMIZE_AD_LOADING"
+            android:value="true" />
 
         <!-- Firebase Cloud Messaging defaults & service -->
         <meta-data

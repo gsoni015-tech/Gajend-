@@ -848,6 +848,99 @@ class ExampleRobolectricTest {
   }
 
   @Test
+  fun `github latest release JSON parses tag_name and apk asset and renders update dialog`() {
+    val githubReleaseJson = """
+      {
+        "tag_name": "v1.5",
+        "name": "Narayani PDF Reader v1.5",
+        "draft": false,
+        "html_url": "https://github.com/gsoni015-tech/Gajend/releases/tag/v1.5",
+        "body": "- Improved PDF editor gestures\n- Added GitHub auto update check",
+        "assets": [
+          {
+            "name": "mapping.txt",
+            "content_type": "text/plain",
+            "browser_download_url": "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/mapping.txt"
+          },
+          {
+            "name": "app-release.apk",
+            "content_type": "application/vnd.android.package-archive",
+            "browser_download_url": "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/app-release.apk"
+          }
+        ]
+      }
+    """.trimIndent()
+
+    val parsedGithubRelease = com.example.update.AppUpdateManager.parseGithubReleaseJson(githubReleaseJson)
+    assertNotNull(parsedGithubRelease)
+    assertEquals("1.5", parsedGithubRelease!!.latestVersionName)
+    assertEquals(0L, parsedGithubRelease.latestVersionCode)
+    assertEquals(
+      "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/app-release.apk",
+      parsedGithubRelease.apkUrl
+    )
+    assertEquals(true, parsedGithubRelease.releaseNotes.contains("Improved PDF editor gestures"))
+    assertEquals(
+      true,
+      com.example.update.AppUpdateManager.isReleaseNewerThanCurrent(
+        currentVersionCode = 5L,
+        currentVersionName = "1.4",
+        release = parsedGithubRelease
+      )
+    )
+    assertEquals(
+      false,
+      com.example.update.AppUpdateManager.isReleaseNewerThanCurrent(
+        currentVersionCode = 5L,
+        currentVersionName = "1.5",
+        release = parsedGithubRelease
+      )
+    )
+    assertEquals(
+      null,
+      com.example.update.AppUpdateManager.parseGithubReleaseJson(
+        """{"tag_name": "v1.6", "draft": true, "assets": []}"""
+      )
+    )
+    val githubNoApkRelease = com.example.update.AppUpdateManager.parseGithubReleaseJson(
+      """{"tag_name": "v1.6", "draft": false, "html_url": "https://github.com/gsoni015-tech/Gajend/releases/tag/v1.6", "assets": []}"""
+    )
+    assertNotNull(githubNoApkRelease)
+    assertEquals(
+      "https://github.com/gsoni015-tech/Gajend/releases/tag/v1.6",
+      githubNoApkRelease!!.apkUrl
+    )
+
+    var downloadedRelease: com.example.update.AppReleaseConfig? = null
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        com.example.ui.components.AppUpdateDialog(
+          state = com.example.update.UpdateCheckState.UpdateAvailable(
+            release = parsedGithubRelease,
+            currentVersionCode = 5L,
+            currentVersionName = "1.4"
+          ),
+          visible = true,
+          onStartDownload = { downloadedRelease = it },
+          onInstallApk = {},
+          onOpenInstallPermission = {},
+          onOpenInBrowser = {},
+          onDismiss = {}
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("app_update_now_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(
+      "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/app-release.apk",
+      downloadedRelease?.apkUrl
+    )
+  }
+
+  @Test
   fun `repository bookmark CRUD saves updates and removes PDF page bookmarks`() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val dao = PdfDatabase.getInstance(context).pdfDao()

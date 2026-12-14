@@ -15,9 +15,13 @@ import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAd
 import com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAdLoadCallback
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -50,6 +54,7 @@ object AdMobManager {
     private const val PENDING_REWARDED_TIMEOUT_MS = 8_000L
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val initScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
 
     private val initStarted = AtomicBoolean(false)
     private val _isInitializedFlow = MutableStateFlow(false)
@@ -127,18 +132,20 @@ object AdMobManager {
         if (!initStarted.compareAndSet(false, true)) return
         val appContext = context.applicationContext ?: context
 
-        try {
-            MobileAds.initialize(appContext) { initializationStatus ->
-                Log.d(TAG, "AdMob MobileAds initialized: ${initializationStatus.adapterStatusMap.keys}")
-                _isInitializedFlow.value = true
-                runOnMainThread {
-                    loadInterstitial(appContext)
-                    loadRewardedInterstitial(appContext)
+        initScope.launch {
+            try {
+                MobileAds.initialize(appContext) { initializationStatus ->
+                    Log.d(TAG, "AdMob MobileAds initialized: ${initializationStatus.adapterStatusMap.keys}")
+                    _isInitializedFlow.value = true
+                    runOnMainThread {
+                        loadInterstitial(appContext)
+                        loadRewardedInterstitial(appContext)
+                    }
                 }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to initialize Google Mobile Ads SDK, continuing gracefully", t)
+                _isInitializedFlow.value = false
             }
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to initialize Google Mobile Ads SDK, continuing gracefully", t)
-            _isInitializedFlow.value = false
         }
     }
 

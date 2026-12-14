@@ -572,6 +572,23 @@ class ExampleUnitTest {
         htmlBody = "versionCode=2\nversionName=1.1"
       )
     )
+
+    // GitHub Releases latest API URL & error formatting
+    assertEquals(
+      "https://api.github.com/repos/gsoni015-tech/Gajend/releases/latest",
+      com.example.update.AppUpdateManager.GITHUB_RELEASES_LATEST_API_URL
+    )
+    assertEquals(
+      "https://github.com/gsoni015-tech/Gajend/releases/latest",
+      com.example.update.AppUpdateManager.GITHUB_RELEASES_LATEST_WEB_URL
+    )
+    val githubMsg = com.example.update.AppUpdateManager.formatUpdateErrorMessage(
+      com.example.update.AppUpdateManager.GithubApiException(
+        "GitHub API rate limit reached. You can open the releases page in your browser."
+      )
+    )
+    assertTrue(githubMsg.contains("GitHub"))
+    assertFalse(githubMsg.contains("check your internet connection", ignoreCase = true))
   }
 
   @Test

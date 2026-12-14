@@ -94,6 +94,10 @@ sealed class UpdateCheckState {
 
 object AppUpdateManager {
     private const val TAG = "AppUpdateManager"
+    const val GITHUB_RELEASES_LATEST_API_URL =
+        "https://api.github.com/repos/gsoni015-tech/Gajend/releases/latest"
+    const val GITHUB_RELEASES_LATEST_WEB_URL =
+        "https://github.com/gsoni015-tech/Gajend/releases/latest"
     const val GOOGLE_DRIVE_UPDATE_SHARE_URL =
         "https://drive.google.com/file/d/1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R/view?usp=drivesdk"
     const val GOOGLE_DRIVE_UPDATE_FILE_ID = "1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R"
@@ -107,6 +111,7 @@ object AppUpdateManager {
 
     internal class DriveAccessException(message: String) : Exception(message)
     internal class DriveResponseException(message: String) : Exception(message)
+    internal class GithubApiException(message: String) : Exception(message)
 
     private val managerScope by lazy {
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -681,14 +686,84 @@ object AppUpdateManager {
         return parseReleaseMap(map)
     }
 
+    fun parseGithubReleaseJson(jsonBody: String): AppReleaseConfig? {
+        val trimmed = jsonBody.trim().removePrefix("\uFEFF")
+        if (trimmed.isEmpty()) return null
+        return try {
+            val json = org.json.JSONObject(trimmed)
+            if (json.optBoolean("draft", false)) return null
+
+            val rawTagName = json.optString("tag_name")
+                .trim()
+                .takeIf { it.isNotEmpty() && !json.isNull("tag_name") }
+                .orEmpty()
+            val normalizedVersionName = rawTagName
+                .removePrefix("v")
+                .removePrefix("V")
+                .trim()
+            if (normalizedVersionName.isEmpty()) return null
+
+            var apkDownloadUrl = ""
+            val assets = json.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(i) ?: continue
+                    val assetName = asset.optString("name").trim()
+                    val contentType = asset.optString("content_type").trim()
+                    val browserDownloadUrl = asset.optString("browser_download_url").trim()
+                    val isApkAsset = assetName.endsWith(".apk", ignoreCase = true) ||
+                        contentType.equals("application/vnd.android.package-archive", ignoreCase = true)
+                    if (isApkAsset && isValidHttpsApkUrl(browserDownloadUrl)) {
+                        apkDownloadUrl = browserDownloadUrl
+                        break
+                    }
+                }
+            }
+
+            val htmlUrl = json.optString("html_url")
+                .trim()
+                .takeIf { it.isNotEmpty() && !json.isNull("html_url") && isValidHttpsApkUrl(it) }
+                .orEmpty()
+            val resolvedUrl = apkDownloadUrl.ifEmpty { htmlUrl }
+
+            val rawNotes = json.optString("body")
+                .trim()
+                .takeIf { it.isNotEmpty() && !json.isNull("body") }
+                .orEmpty()
+            val releaseTitle = json.optString("name")
+                .trim()
+                .takeIf { it.isNotEmpty() && !json.isNull("name") }
+                .orEmpty()
+            val notes = rawNotes.ifEmpty {
+                if (releaseTitle.isNotEmpty() && !releaseTitle.equals(rawTagName, ignoreCase = true)) {
+                    releaseTitle
+                } else {
+                    ""
+                }
+            }
+
+            AppReleaseConfig(
+                latestVersionCode = 0L,
+                latestVersionName = normalizedVersionName,
+                apkUrl = resolvedUrl,
+                releaseNotes = notes,
+                forceUpdate = false
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun formatUpdateErrorMessage(error: Throwable): String {
         return when (error) {
             is TimeoutCancellationException ->
                 "Update check timed out. Please check your internet connection and try again."
             is SocketTimeoutException ->
-                "Connection timed out while reaching Google Drive. Please check your internet connection and try again."
+                "Connection timed out while checking GitHub Releases. Please check your internet connection and try again."
             is UnknownHostException, is ConnectException, is SSLException, is IOException ->
-                "Unable to connect to Google Drive. Please check your internet connection and try again."
+                "Unable to connect to GitHub. Please check your internet connection and try again."
+            is GithubApiException ->
+                error.message ?: "Could not fetch update info from GitHub Releases. You can open the releases page in your browser."
             is DriveAccessException ->
                 error.message ?: "Google Drive update file is restricted. Set sharing to 'Anyone with the link'."
             is DriveResponseException ->
@@ -779,8 +854,8 @@ object AppUpdateManager {
         val targetUrl = release.apkUrl.trim()
         if (!isValidHttpsApkUrl(targetUrl)) {
             _state.value = UpdateCheckState.Error(
-                message = "Download link was not found in the Google Drive update file.",
-                fallbackApkUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                message = "APK download link was not found in the latest GitHub release.",
+                fallbackApkUrl = GITHUB_RELEASES_LATEST_WEB_URL
             )
             _dialogVisible.value = true
             return
@@ -956,6 +1031,56 @@ object AppUpdateManager {
         }
     }
 
+    private suspend fun fetchLatestReleaseFromGithub(): RemoteReleaseLookup {
+        return withContext(Dispatchers.IO) {
+            try {
+                val request = Request.Builder()
+                    .url(GITHUB_RELEASES_LATEST_API_URL)
+                    .addHeader("Accept", "application/vnd.github+json")
+                    .addHeader("User-Agent", "NarayaniPDFReader/${BuildConfig.VERSION_NAME}")
+                    .header("Cache-Control", "no-cache")
+                    .get()
+                    .build()
+
+                httpClient.newCall(request).awaitResponse().use { response ->
+                    val responseBody = response.body?.string().orEmpty()
+                    when (response.code) {
+                        in 200..299 -> {
+                            val parsed = parseGithubReleaseJson(responseBody)
+                            if (parsed != null) {
+                                RemoteReleaseLookup.Found(parsed)
+                            } else {
+                                RemoteReleaseLookup.MissingDocument
+                            }
+                        }
+                        404 -> RemoteReleaseLookup.MissingDocument
+                        403, 429 -> {
+                            val rateLimitRemaining = response.header("X-RateLimit-Remaining")
+                            val message = if (rateLimitRemaining == "0" || response.code == 429) {
+                                "GitHub API rate limit reached. You can open the releases page in your browser."
+                            } else {
+                                "GitHub denied access (HTTP ${response.code}). You can open the releases page in your browser."
+                            }
+                            RemoteReleaseLookup.Failed(GithubApiException(message))
+                        }
+                        else -> {
+                            RemoteReleaseLookup.Failed(
+                                GithubApiException(
+                                    "GitHub returned HTTP ${response.code}. Please try again or open the releases page in your browser."
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                RemoteReleaseLookup.Failed(e)
+            }
+        }
+    }
+
+    @Suppress("unused")
     private suspend fun fetchLatestReleaseFromGoogleDrive(): RemoteReleaseLookup {
         return withContext(Dispatchers.IO) {
             val candidateUrls = buildUpdateMetadataCandidateUrls(GOOGLE_DRIVE_UPDATE_SHARE_URL)
@@ -1109,7 +1234,7 @@ object AppUpdateManager {
         val appContext = context.applicationContext
         try {
             val lookupResult = withTimeout(UPDATE_CHECK_TIMEOUT_MS) {
-                fetchLatestReleaseFromGoogleDrive()
+                fetchLatestReleaseFromGithub()
             }
             when (lookupResult) {
                 is RemoteReleaseLookup.Found -> {
@@ -1133,7 +1258,7 @@ object AppUpdateManager {
                     )
                 }
                 is RemoteReleaseLookup.Failed -> {
-                    Log.w(TAG, "Google Drive update check failed: ${lookupResult.error.message}", lookupResult.error)
+                    Log.w(TAG, "GitHub update check failed: ${lookupResult.error.message}", lookupResult.error)
                     AppAnalytics.logAppUpdateCheckResult(appContext, "error")
                     if (isManual) {
                         val errorMsg = if (
@@ -1146,7 +1271,7 @@ object AppUpdateManager {
                         }
                         _state.value = UpdateCheckState.Error(
                             message = errorMsg,
-                            fallbackApkUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                            fallbackApkUrl = GITHUB_RELEASES_LATEST_WEB_URL
                         )
                         _dialogVisible.value = true
                     } else if (_state.value is UpdateCheckState.Checking) {
@@ -1161,12 +1286,12 @@ object AppUpdateManager {
             if (_state.value is UpdateCheckState.Checking) {
                 _state.value = UpdateCheckState.Idle
             }
-            Log.w(TAG, "Google Drive update check timed out", ce)
+            Log.w(TAG, "GitHub update check timed out", ce)
             AppAnalytics.logAppUpdateCheckResult(appContext, "timeout")
             if (isManual) {
                 _state.value = UpdateCheckState.Error(
                     message = formatUpdateErrorMessage(ce),
-                    fallbackApkUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                    fallbackApkUrl = GITHUB_RELEASES_LATEST_WEB_URL
                 )
                 _dialogVisible.value = true
             }
@@ -1175,23 +1300,32 @@ object AppUpdateManager {
 
     suspend fun downloadAndInstallApk(context: Context, release: AppReleaseConfig) {
         resolveActivity(context)?.let { bindActivity(it) }
+        val targetUrl = release.apkUrl.trim()
         if (!isDirectApkUpdateEnabled()) {
-            val targetUrl = release.apkUrl.trim()
             if (isValidHttpsApkUrl(targetUrl)) {
                 _dialogVisible.value = false
                 openDownloadUrlExternally(context, targetUrl)
             } else {
                 _state.value = UpdateCheckState.Error(
-                    message = "Download link was not found in the Google Drive update file.",
-                    fallbackApkUrl = GOOGLE_DRIVE_APK_SHARE_URL
+                    message = "APK download link was not found in the latest GitHub release.",
+                    fallbackApkUrl = GITHUB_RELEASES_LATEST_WEB_URL
                 )
                 _dialogVisible.value = true
             }
             return
         }
-        if (!isValidHttpsApkUrl(release.apkUrl)) {
+        if (!isValidHttpsApkUrl(targetUrl)) {
             _state.value = UpdateCheckState.Error("Invalid APK download URL. Only HTTPS links are allowed.")
             _dialogVisible.value = true
+            return
+        }
+        val lowerTargetUrl = targetUrl.lowercase()
+        val isGithubReleaseWebPage = lowerTargetUrl.startsWith("https://github.com/") &&
+            (lowerTargetUrl.contains("/releases/tag/") || lowerTargetUrl.endsWith("/releases/latest")) &&
+            !lowerTargetUrl.endsWith(".apk")
+        if (isGithubReleaseWebPage) {
+            _dialogVisible.value = false
+            openDownloadUrlExternally(context, targetUrl)
             return
         }
 

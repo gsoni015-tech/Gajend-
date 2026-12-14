@@ -168,8 +168,13 @@ fun AppUpdateDialog(
                     Column(
                         modifier = Modifier.verticalScroll(rememberScrollState())
                     ) {
+                        val newVersionLabel = if (release.latestVersionCode > 0L) {
+                            "v${release.latestVersionName} (Build ${release.latestVersionCode})"
+                        } else {
+                            "v${release.latestVersionName}"
+                        }
                         Text(
-                            text = "Installed: v${state.currentVersionName} (Build ${state.currentVersionCode}) → New: v${release.latestVersionName} (Build ${release.latestVersionCode})",
+                            text = "Installed: v${state.currentVersionName} (Build ${state.currentVersionCode}) → New: $newVersionLabel",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = BrandPrimary
