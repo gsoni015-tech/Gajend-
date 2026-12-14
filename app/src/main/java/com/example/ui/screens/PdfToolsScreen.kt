@@ -503,6 +503,9 @@ fun PdfToolsScreen(
                         },
                         onOpenFallbackUrl = { url ->
                             AppUpdateManager.openDownloadInBrowser(activity ?: context, url)
+                        },
+                        onShowChangelog = {
+                            AppUpdateManager.showDialog()
                         }
                     )
                 }

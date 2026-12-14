@@ -57,7 +57,9 @@ data class AppReleaseConfig(
     val latestVersionName: String = "",
     val apkUrl: String = "",
     val releaseNotes: String = "",
-    val forceUpdate: Boolean = false
+    val forceUpdate: Boolean = false,
+    val releaseTitle: String = "",
+    val publishedAt: String = ""
 )
 
 sealed class UpdateCheckState {
@@ -72,7 +74,8 @@ sealed class UpdateCheckState {
     data class UpToDate(
         val currentVersionCode: Long,
         val currentVersionName: String,
-        val hasRemoteRelease: Boolean = false
+        val hasRemoteRelease: Boolean = false,
+        val latestRelease: AppReleaseConfig? = null
     ) : UpdateCheckState()
 
     data class Downloading(
@@ -96,6 +99,10 @@ object AppUpdateManager {
     private const val TAG = "AppUpdateManager"
     const val GITHUB_RELEASES_LATEST_API_URL =
         "https://api.github.com/repos/gsoni015-tech/Gajend/releases/latest"
+    const val GITHUB_RELEASES_LIST_API_URL =
+        "https://api.github.com/repos/gsoni015-tech/Gajend/releases?per_page=3"
+    const val GITHUB_COMMITS_API_URL =
+        "https://api.github.com/repos/gsoni015-tech/Gajend/commits?per_page=5"
     const val GITHUB_RELEASES_LATEST_WEB_URL =
         "https://github.com/gsoni015-tech/Gajend/releases/latest"
     const val GOOGLE_DRIVE_UPDATE_SHARE_URL =
@@ -686,71 +693,166 @@ object AppUpdateManager {
         return parseReleaseMap(map)
     }
 
+    fun formatGithubChangelog(rawBody: String): String {
+        val cleaned = rawBody
+            .replace("\r\n", "\n")
+            .replace(Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL), "")
+            .trim()
+        if (cleaned.isEmpty()) return ""
+
+        val markdownLinkRegex = Regex("""\[([^]]+)]\((https?://[^)]+)\)""")
+        val formattedLines = mutableListOf<String>()
+        for (rawLine in cleaned.lines()) {
+            var line = rawLine.trim()
+            if (line.isEmpty()) {
+                if (formattedLines.isNotEmpty() && formattedLines.last().isNotEmpty()) {
+                    formattedLines.add("")
+                }
+                continue
+            }
+            if (line.startsWith("**Full Changelog**", ignoreCase = true) ||
+                line.startsWith("Full Changelog:", ignoreCase = true)
+            ) {
+                continue
+            }
+            line = markdownLinkRegex.replace(line) { match -> match.groupValues[1].trim() }
+            line = line
+                .replace(Regex("""^#{1,6}\s*"""), "")
+                .replace(Regex("""^[-*+]\s+"""), "• ")
+                .replace("**", "")
+                .replace("__", "")
+                .replace("`", "")
+                .trim()
+            if (line.isNotEmpty()) {
+                formattedLines.add(line)
+            }
+        }
+        return formattedLines
+            .joinToString("\n")
+            .trim()
+            .replace(Regex("\n{3,}"), "\n\n")
+    }
+
+    private fun parseGithubReleaseJsonObject(json: org.json.JSONObject): AppReleaseConfig? {
+        if (json.optBoolean("draft", false)) return null
+
+        val rawTagName = json.optString("tag_name")
+            .trim()
+            .takeIf { it.isNotEmpty() && !json.isNull("tag_name") }
+            .orEmpty()
+        val normalizedVersionName = rawTagName
+            .removePrefix("v")
+            .removePrefix("V")
+            .trim()
+        if (normalizedVersionName.isEmpty()) return null
+
+        var apkDownloadUrl = ""
+        val assets = json.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val assetName = asset.optString("name").trim()
+                val contentType = asset.optString("content_type").trim()
+                val browserDownloadUrl = asset.optString("browser_download_url").trim()
+                val isApkAsset = assetName.endsWith(".apk", ignoreCase = true) ||
+                    contentType.equals("application/vnd.android.package-archive", ignoreCase = true)
+                if (isApkAsset && isValidHttpsApkUrl(browserDownloadUrl)) {
+                    apkDownloadUrl = browserDownloadUrl
+                    break
+                }
+            }
+        }
+
+        val htmlUrl = json.optString("html_url")
+            .trim()
+            .takeIf { it.isNotEmpty() && !json.isNull("html_url") && isValidHttpsApkUrl(it) }
+            .orEmpty()
+        val resolvedUrl = apkDownloadUrl.ifEmpty { htmlUrl }
+
+        val rawNotes = json.optString("body")
+            .trim()
+            .takeIf { it.isNotEmpty() && !json.isNull("body") }
+            .orEmpty()
+        val releaseTitle = json.optString("name")
+            .trim()
+            .takeIf { it.isNotEmpty() && !json.isNull("name") }
+            .orEmpty()
+        val distinctTitle = if (
+            releaseTitle.isNotEmpty() &&
+            !releaseTitle.equals(rawTagName, ignoreCase = true) &&
+            !releaseTitle.equals("v$normalizedVersionName", ignoreCase = true)
+        ) {
+            releaseTitle
+        } else {
+            ""
+        }
+        val formattedBody = formatGithubChangelog(rawNotes)
+        val notes = formattedBody.ifEmpty { distinctTitle }
+        val publishedDate = json.optString("published_at")
+            .trim()
+            .takeIf { it.length >= 10 && !json.isNull("published_at") }
+            ?.substring(0, 10)
+            .orEmpty()
+
+        return AppReleaseConfig(
+            latestVersionCode = 0L,
+            latestVersionName = normalizedVersionName,
+            apkUrl = resolvedUrl,
+            releaseNotes = notes,
+            forceUpdate = false,
+            releaseTitle = distinctTitle,
+            publishedAt = publishedDate
+        )
+    }
+
     fun parseGithubReleaseJson(jsonBody: String): AppReleaseConfig? {
         val trimmed = jsonBody.trim().removePrefix("\uFEFF")
         if (trimmed.isEmpty()) return null
         return try {
-            val json = org.json.JSONObject(trimmed)
-            if (json.optBoolean("draft", false)) return null
-
-            val rawTagName = json.optString("tag_name")
-                .trim()
-                .takeIf { it.isNotEmpty() && !json.isNull("tag_name") }
-                .orEmpty()
-            val normalizedVersionName = rawTagName
-                .removePrefix("v")
-                .removePrefix("V")
-                .trim()
-            if (normalizedVersionName.isEmpty()) return null
-
-            var apkDownloadUrl = ""
-            val assets = json.optJSONArray("assets")
-            if (assets != null) {
-                for (i in 0 until assets.length()) {
-                    val asset = assets.optJSONObject(i) ?: continue
-                    val assetName = asset.optString("name").trim()
-                    val contentType = asset.optString("content_type").trim()
-                    val browserDownloadUrl = asset.optString("browser_download_url").trim()
-                    val isApkAsset = assetName.endsWith(".apk", ignoreCase = true) ||
-                        contentType.equals("application/vnd.android.package-archive", ignoreCase = true)
-                    if (isApkAsset && isValidHttpsApkUrl(browserDownloadUrl)) {
-                        apkDownloadUrl = browserDownloadUrl
-                        break
-                    }
-                }
-            }
-
-            val htmlUrl = json.optString("html_url")
-                .trim()
-                .takeIf { it.isNotEmpty() && !json.isNull("html_url") && isValidHttpsApkUrl(it) }
-                .orEmpty()
-            val resolvedUrl = apkDownloadUrl.ifEmpty { htmlUrl }
-
-            val rawNotes = json.optString("body")
-                .trim()
-                .takeIf { it.isNotEmpty() && !json.isNull("body") }
-                .orEmpty()
-            val releaseTitle = json.optString("name")
-                .trim()
-                .takeIf { it.isNotEmpty() && !json.isNull("name") }
-                .orEmpty()
-            val notes = rawNotes.ifEmpty {
-                if (releaseTitle.isNotEmpty() && !releaseTitle.equals(rawTagName, ignoreCase = true)) {
-                    releaseTitle
-                } else {
-                    ""
-                }
-            }
-
-            AppReleaseConfig(
-                latestVersionCode = 0L,
-                latestVersionName = normalizedVersionName,
-                apkUrl = resolvedUrl,
-                releaseNotes = notes,
-                forceUpdate = false
-            )
+            parseGithubReleaseJsonObject(org.json.JSONObject(trimmed))
         } catch (_: Exception) {
             null
+        }
+    }
+
+    fun parseGithubReleasesListJson(jsonArrayBody: String): AppReleaseConfig? {
+        val trimmed = jsonArrayBody.trim().removePrefix("\uFEFF")
+        if (trimmed.isEmpty()) return null
+        return try {
+            val array = org.json.JSONArray(trimmed)
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val parsed = parseGithubReleaseJsonObject(obj)
+                if (parsed != null) return parsed
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun parseGithubCommitsChangelog(jsonArrayBody: String): String {
+        val trimmed = jsonArrayBody.trim().removePrefix("\uFEFF")
+        if (trimmed.isEmpty()) return ""
+        return try {
+            val array = org.json.JSONArray(trimmed)
+            val entries = mutableListOf<String>()
+            for (i in 0 until array.length()) {
+                val commitItem = array.optJSONObject(i) ?: continue
+                val commitObj = commitItem.optJSONObject("commit") ?: continue
+                val firstLine = commitObj.optString("message")
+                    .lineSequence()
+                    .firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (firstLine.isNotEmpty() && !firstLine.contains("[skip ci]", ignoreCase = true)) {
+                    entries.add("• $firstLine")
+                }
+                if (entries.size >= 5) break
+            }
+            entries.joinToString("\n")
+        } catch (_: Exception) {
+            ""
         }
     }
 
@@ -1031,6 +1133,58 @@ object AppUpdateManager {
         }
     }
 
+    private suspend fun fetchGithubRecentCommitsChangelog(): String {
+        return try {
+            val request = Request.Builder()
+                .url(GITHUB_COMMITS_API_URL)
+                .addHeader("Accept", "application/vnd.github+json")
+                .addHeader("User-Agent", "NarayaniPDFReader/${BuildConfig.VERSION_NAME}")
+                .header("Cache-Control", "no-cache")
+                .get()
+                .build()
+            httpClient.newCall(request).awaitResponse().use { response ->
+                if (!response.isSuccessful) return ""
+                parseGithubCommitsChangelog(response.body?.string().orEmpty())
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private suspend fun fetchReleaseListFallbackFromGithub(): RemoteReleaseLookup {
+        val request = Request.Builder()
+            .url(GITHUB_RELEASES_LIST_API_URL)
+            .addHeader("Accept", "application/vnd.github+json")
+            .addHeader("User-Agent", "NarayaniPDFReader/${BuildConfig.VERSION_NAME}")
+            .header("Cache-Control", "no-cache")
+            .get()
+            .build()
+
+        return httpClient.newCall(request).awaitResponse().use { response ->
+            val responseBody = response.body?.string().orEmpty()
+            when (response.code) {
+                in 200..299 -> {
+                    val parsed = parseGithubReleasesListJson(responseBody)
+                    if (parsed != null) {
+                        val enriched = if (parsed.releaseNotes.isBlank()) {
+                            val commitNotes = fetchGithubRecentCommitsChangelog()
+                            if (commitNotes.isNotBlank()) parsed.copy(releaseNotes = commitNotes) else parsed
+                        } else {
+                            parsed
+                        }
+                        RemoteReleaseLookup.Found(enriched)
+                    } else {
+                        RemoteReleaseLookup.MissingDocument
+                    }
+                }
+                404 -> RemoteReleaseLookup.MissingDocument
+                else -> RemoteReleaseLookup.MissingDocument
+            }
+        }
+    }
+
     private suspend fun fetchLatestReleaseFromGithub(): RemoteReleaseLookup {
         return withContext(Dispatchers.IO) {
             try {
@@ -1048,12 +1202,18 @@ object AppUpdateManager {
                         in 200..299 -> {
                             val parsed = parseGithubReleaseJson(responseBody)
                             if (parsed != null) {
-                                RemoteReleaseLookup.Found(parsed)
+                                val enriched = if (parsed.releaseNotes.isBlank()) {
+                                    val commitNotes = fetchGithubRecentCommitsChangelog()
+                                    if (commitNotes.isNotBlank()) parsed.copy(releaseNotes = commitNotes) else parsed
+                                } else {
+                                    parsed
+                                }
+                                RemoteReleaseLookup.Found(enriched)
                             } else {
                                 RemoteReleaseLookup.MissingDocument
                             }
                         }
-                        404 -> RemoteReleaseLookup.MissingDocument
+                        404 -> fetchReleaseListFallbackFromGithub()
                         403, 429 -> {
                             val rateLimitRemaining = response.header("X-RateLimit-Remaining")
                             val message = if (rateLimitRemaining == "0" || response.code == 429) {
@@ -1207,7 +1367,8 @@ object AppUpdateManager {
             _state.value = UpdateCheckState.UpToDate(
                 currentVersionCode = currentVersionCode,
                 currentVersionName = currentVersionName,
-                hasRemoteRelease = true
+                hasRemoteRelease = true,
+                latestRelease = release
             )
             AppAnalytics.logAppUpdateCheckResult(appContext, "up_to_date")
             if (!isManual) {
@@ -1626,6 +1787,12 @@ object AppUpdateManager {
             launchTarget.startActivity(intent)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to open browser URL: ${e.message}", e)
+        }
+    }
+
+    fun showDialog() {
+        if (_state.value !is UpdateCheckState.Idle) {
+            _dialogVisible.value = true
         }
     }
 

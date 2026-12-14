@@ -931,6 +931,9 @@ class ExampleRobolectricTest {
     }
     composeTestRule.waitForIdle()
     composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("app_update_changelog_card")
+    ).fetchSemanticsNode()
+    composeTestRule.onNode(
       androidx.compose.ui.test.hasTestTag("app_update_now_button")
     ).performClick()
     composeTestRule.waitForIdle()
@@ -938,6 +941,52 @@ class ExampleRobolectricTest {
       "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/app-release.apk",
       downloadedRelease?.apkUrl
     )
+
+    // Commits fallback changelog parser & releases list fallback
+    val commitsChangelog = com.example.update.AppUpdateManager.parseGithubCommitsChangelog(
+      """
+        [
+          {"commit": {"message": "Add smooth zoom support\n\nDetailed body"}},
+          {"commit": {"message": "Bump version [skip ci]"}},
+          {"commit": {"message": "Fix document lock dialog"}}
+        ]
+      """.trimIndent()
+    )
+    assertEquals("• Add smooth zoom support\n• Fix document lock dialog", commitsChangelog)
+
+    val listParsed = com.example.update.AppUpdateManager.parseGithubReleasesListJson(
+      """
+        [
+          {"tag_name": "v1.6-draft", "draft": true},
+          {"tag_name": "v1.5", "published_at": "2026-12-14T10:00:00Z", "body": "- Fast startup", "assets": []}
+        ]
+      """.trimIndent()
+    )
+    assertNotNull(listParsed)
+    assertEquals("2026-12-14", listParsed!!.publishedAt)
+    assertEquals("• Fast startup", listParsed.releaseNotes)
+
+    // Changelog remains visible inside Downloading state during update
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        com.example.ui.components.AppUpdateDialog(
+          state = com.example.update.UpdateCheckState.Downloading(
+            progressPercent = 45,
+            release = parsedGithubRelease
+          ),
+          visible = true,
+          onStartDownload = {},
+          onInstallApk = {},
+          onOpenInstallPermission = {},
+          onOpenInBrowser = {},
+          onDismiss = {}
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("app_update_changelog_card")
+    ).fetchSemanticsNode()
   }
 
   @Test

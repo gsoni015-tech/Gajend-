@@ -12,12 +12,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.NewReleases
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -120,15 +123,24 @@ fun AppUpdateDialog(
                     )
                 },
                 text = {
-                    Text(
-                        text = if (state.hasRemoteRelease) {
-                            "You are running the latest version (v${state.currentVersionName} • Build ${state.currentVersionCode})."
-                        } else {
-                            "You are using v${state.currentVersionName} (Build ${state.currentVersionCode}). No newer update is available right now."
-                        },
-                        fontSize = 13.sp,
-                        color = TextSecondary
-                    )
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = if (state.hasRemoteRelease) {
+                                "You are running the latest version (v${state.currentVersionName} • Build ${state.currentVersionCode})."
+                            } else {
+                                "You are using v${state.currentVersionName} (Build ${state.currentVersionCode}). No newer update is available right now."
+                            },
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
+                        val latestRelease = state.latestRelease
+                        if (latestRelease != null && latestRelease.releaseNotes.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            ReleaseChangelogCard(release = latestRelease)
+                        }
+                    }
                 },
                 confirmButton = {
                     Button(
@@ -173,34 +185,21 @@ fun AppUpdateDialog(
                         } else {
                             "v${release.latestVersionName}"
                         }
-                        Text(
-                            text = "Installed: v${state.currentVersionName} (Build ${state.currentVersionCode}) → New: $newVersionLabel",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = BrandPrimary
-                        )
-                        if (release.releaseNotes.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(10.dp))
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = BrandPrimaryContainer.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Text(
-                                text = "Release Notes:",
+                                text = "Installed: v${state.currentVersionName} (${state.currentVersionCode}) → New: $newVersionLabel",
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = release.releaseNotes,
-                                fontSize = 13.sp,
-                                color = TextSecondary
-                            )
-                        } else {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = "A newer version of Narayani PDF Reader is available. Tap Download Update to continue.",
-                                fontSize = 13.sp,
-                                color = TextSecondary
+                                fontWeight = FontWeight.SemiBold,
+                                color = BrandPrimary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                             )
                         }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        ReleaseChangelogCard(release = release)
                     }
                 },
                 confirmButton = {
@@ -243,7 +242,7 @@ fun AppUpdateDialog(
                 },
                 title = {
                     Text(
-                        text = "Downloading Update v${state.release.latestVersionName}",
+                        text = "Updating to v${state.release.latestVersionName}",
                         fontWeight = FontWeight.Bold,
                         fontSize = 17.sp
                     )
@@ -260,7 +259,8 @@ fun AppUpdateDialog(
                             Text(
                                 text = "${state.progressPercent}% downloaded...",
                                 fontSize = 12.sp,
-                                color = TextSecondary
+                                fontWeight = FontWeight.Medium,
+                                color = BrandPrimary
                             )
                         } else {
                             LinearProgressIndicator(
@@ -274,6 +274,8 @@ fun AppUpdateDialog(
                                 color = TextSecondary
                             )
                         }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        ReleaseChangelogCard(release = state.release)
                     }
                 },
                 confirmButton = {}
@@ -302,15 +304,21 @@ fun AppUpdateDialog(
                     )
                 },
                 text = {
-                    Text(
-                        text = if (state.needsInstallPermission) {
-                            "Update v${state.release.latestVersionName} is downloaded. Tap \"Allow Permission\" and turn on \"Allow from this source\", then return here to install."
-                        } else {
-                            "Update v${state.release.latestVersionName} is ready. Tap Install to update over your existing app."
-                        },
-                        fontSize = 13.sp,
-                        color = TextSecondary
-                    )
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = if (state.needsInstallPermission) {
+                                "Update v${state.release.latestVersionName} is downloaded. Tap \"Allow Permission\" and turn on \"Allow from this source\", then return here to install."
+                            } else {
+                                "Update v${state.release.latestVersionName} is ready. Tap Install to update over your existing app."
+                            },
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
+                        if (state.release.releaseNotes.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            ReleaseChangelogCard(release = state.release)
+                        }
+                    }
                 },
                 confirmButton = {
                     if (state.needsInstallPermission) {
@@ -407,6 +415,91 @@ fun AppUpdateDialog(
 }
 
 @Composable
+private fun ReleaseChangelogCard(
+    release: AppReleaseConfig,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("app_update_changelog_card"),
+        shape = RoundedCornerShape(12.dp),
+        color = WhiteMixCard,
+        border = BorderStroke(1.dp, BrandPrimary.copy(alpha = 0.24f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.NewReleases,
+                        contentDescription = null,
+                        tint = BrandPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "What's New in v${release.latestVersionName}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (release.publishedAt.isNotBlank()) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = release.publishedAt,
+                        fontSize = 11.sp,
+                        color = TextSecondary
+                    )
+                }
+            }
+
+            if (release.releaseTitle.isNotBlank() &&
+                !release.releaseNotes.equals(release.releaseTitle, ignoreCase = true)
+            ) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = release.releaseTitle,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BrandPrimary
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 190.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = release.releaseNotes.ifBlank {
+                        "Bug fixes, performance enhancements, and stability improvements."
+                    },
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                    color = TextSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun AppUpdateToolsCard(
     state: UpdateCheckState,
     onCheckUpdate: () -> Unit,
@@ -414,7 +507,8 @@ fun AppUpdateToolsCard(
     modifier: Modifier = Modifier,
     onInstallReady: (UpdateCheckState.ReadyToInstall) -> Unit = {},
     onOpenDownloadingDialog: () -> Unit = {},
-    onOpenFallbackUrl: (String) -> Unit = {}
+    onOpenFallbackUrl: (String) -> Unit = {},
+    onShowChangelog: () -> Unit = {}
 ) {
     val isChecking = state is UpdateCheckState.Checking
     val isDownloading = state is UpdateCheckState.Downloading
@@ -422,9 +516,17 @@ fun AppUpdateToolsCard(
     val readyToInstall = state as? UpdateCheckState.ReadyToInstall
     val errorState = state as? UpdateCheckState.Error
     val isError = errorState != null
+    val canOpenChangelog = state is UpdateCheckState.UpdateAvailable ||
+        (state is UpdateCheckState.UpToDate && state.latestRelease?.releaseNotes?.isNotBlank() == true)
 
     val subtitleText = when (state) {
-        is UpdateCheckState.UpdateAvailable -> "New update v${state.release.latestVersionName} available!"
+        is UpdateCheckState.UpdateAvailable -> {
+            if (state.release.releaseNotes.isNotBlank()) {
+                "New update v${state.release.latestVersionName} available • Tap for changelog"
+            } else {
+                "New update v${state.release.latestVersionName} available!"
+            }
+        }
         is UpdateCheckState.Downloading -> {
             if (state.progressPercent > 0) {
                 "Downloading v${state.release.latestVersionName} (${state.progressPercent}%)..."
@@ -441,7 +543,11 @@ fun AppUpdateToolsCard(
         }
         is UpdateCheckState.UpToDate -> {
             if (state.hasRemoteRelease) {
-                "You are on the latest version (v${BuildConfig.VERSION_NAME})"
+                if (state.latestRelease?.releaseNotes?.isNotBlank() == true) {
+                    "Latest (v${BuildConfig.VERSION_NAME}) • Tap to view release notes"
+                } else {
+                    "You are on the latest version (v${BuildConfig.VERSION_NAME})"
+                }
             } else {
                 "Checked • On v${BuildConfig.VERSION_NAME}"
             }
@@ -463,6 +569,13 @@ fun AppUpdateToolsCard(
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .then(
+                if (canOpenChangelog) {
+                    Modifier.clickable(onClick = onShowChangelog)
+                } else {
+                    Modifier
+                }
+            )
             .testTag("tools_app_update_card"),
         shape = RoundedCornerShape(14.dp),
         color = WhiteMixCard,

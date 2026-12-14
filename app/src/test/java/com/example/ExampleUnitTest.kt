@@ -589,6 +589,20 @@ class ExampleUnitTest {
     )
     assertTrue(githubMsg.contains("GitHub"))
     assertFalse(githubMsg.contains("check your internet connection", ignoreCase = true))
+
+    val formattedChangelog = com.example.update.AppUpdateManager.formatGithubChangelog(
+      """
+        ## What's Changed
+        - **PDF Editor**: Smoother zoom and drag controls
+        * Fixed [document lock](https://example.com) dialog
+        **Full Changelog**: https://github.com/gsoni015-tech/Gajend/compare/v1.4...v1.5
+      """.trimIndent()
+    )
+    assertTrue(formattedChangelog.contains("What's Changed"))
+    assertTrue(formattedChangelog.contains("• PDF Editor: Smoother zoom and drag controls"))
+    assertTrue(formattedChangelog.contains("• Fixed document lock dialog"))
+    assertFalse(formattedChangelog.contains("**"))
+    assertFalse(formattedChangelog.contains("Full Changelog"))
   }
 
   @Test
