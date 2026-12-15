@@ -49,8 +49,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -165,8 +163,6 @@ fun PdfToolsScreen(
     var selectedDocNameForLock by remember { mutableStateOf("") }
     var isDocCurrentlyLocked by remember { mutableStateOf(false) }
     var currentPinForDoc by remember { mutableStateOf("") }
-
-    var showShareAppDialog by remember { mutableStateOf(false) }
 
     val allPdfsList by viewModel.allPdfs.collectAsState()
 
@@ -292,14 +288,6 @@ fun PdfToolsScreen(
                 icon = Icons.Default.Lock,
                 iconColor = BrandCrimson,
                 iconBg = Color(0xFFFEE2E2)
-            ),
-            ToolItem(
-                id = "share_app",
-                title = "Share App",
-                description = "Refer Narayani PDF Reader to friends, team, and family",
-                icon = Icons.Default.Share,
-                iconColor = Color(0xFF8B5CF6),
-                iconBg = Color(0xFFEDE9FE)
             )
         )
     }
@@ -354,22 +342,6 @@ fun PdfToolsScreen(
                             }
 
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = { showShareAppDialog = true },
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .testTag("tools_share_app_icon_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Share,
-                                        contentDescription = "Share App",
-                                        tint = Color(0xFF8B5CF6),
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.width(4.dp))
-
                                 // Rewarded Ad trigger to unlock Pro tools
                                 if (!isProUnlocked) {
                                     OutlinedButton(
@@ -464,7 +436,6 @@ fun PdfToolsScreen(
                                 "compress_pdf" -> pdfPickerForCompress.launch(arrayOf("application/pdf"))
                                 "split_pdf" -> pdfPickerForSplit.launch(arrayOf("application/pdf"))
                                 "lock_pdf" -> pdfPickerForLock.launch(arrayOf("application/pdf"))
-                                "share_app" -> showShareAppDialog = true
                             }
                         }
                     )
@@ -960,163 +931,6 @@ fun PdfToolsScreen(
         )
     }
 
-    // Interactive Share App & Referral Dialog
-    if (showShareAppDialog) {
-        val packageName = context.packageName
-        val appName = "Narayani PDF Reader"
-        val referralLink = "https://play.google.com/store/apps/details?id=$packageName"
-        val shareMessage = "🚀 Check out $appName - The ultimate All-in-One Document Reader & PDF Toolkit!\n\n" +
-                "✨ Features:\n" +
-                "• Read PDF, Word & Excel files lightning fast\n" +
-                "• PDF to JPG & Image to PDF converter\n" +
-                "• Compress & Split PDF files\n" +
-                "• 4-Digit PIN Security for confidential docs\n" +
-                "• Annotate, Sign & Draw on documents\n\n" +
-                "📲 Download now from Google Play:\n$referralLink"
-
-        AlertDialog(
-            onDismissRequest = { showShareAppDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xFFEDE9FE),
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Share,
-                                contentDescription = null,
-                                tint = Color(0xFF8B5CF6),
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = "Share App • रेफर करें",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 17.sp,
-                            color = TextPrimary
-                        )
-                        Text(
-                            text = "Invite friends & family to $appName",
-                            fontSize = 11.sp,
-                            color = TextSecondary
-                        )
-                    }
-                }
-            },
-            text = {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFFF9FAFB),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFE5E7EB))
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Image(
-                                    painter = painterResource(id = R.drawable.narayani_pdf_logo_1793504887925),
-                                    contentDescription = null,
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(RoundedCornerShape(6.dp)),
-                                    contentScale = ContentScale.Crop
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column {
-                                    Text(
-                                        text = appName,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp,
-                                        color = TextPrimary
-                                    )
-                                    Text(
-                                        text = "Fast, Secure & Pro Tools",
-                                        fontSize = 11.sp,
-                                        color = TextSecondary
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = "अपने दोस्तों और परिवार के साथ Narayani PDF Reader शेयर करें ताकि वे भी आसानी से सभी PDF, Word, Excel पढ़ सकें और टूल्स का लाभ उठा सकें।",
-                                fontSize = 11.sp,
-                                color = TextSecondary,
-                                lineHeight = 16.sp
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // Invite Link Preview Box
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xFFEFF6FF),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFFBFDBFE))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = referralLink,
-                                fontSize = 11.sp,
-                                color = BrandPrimary,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            IconButton(
-                                onClick = {
-                                    copyToClipboard(context, "App Link", referralLink)
-                                    Toast.makeText(context, "Link copied to clipboard! (लिंक कॉपी हो गया)", Toast.LENGTH_SHORT).show()
-                                },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.ContentCopy,
-                                    contentDescription = "Copy Link",
-                                    tint = BrandPrimary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showShareAppDialog = false
-                        launchAppShareIntent(context, shareMessage)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8B5CF6)),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Icon(imageVector = Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Share Now (शेयर करें)", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showShareAppDialog = false }) {
-                    Text("Close", color = TextSecondary)
-                }
-            }
-        )
-    }
-
     // On-Demand Rewarded Ad Loading Dialog
     if (isRewardedAdLoading) {
         AlertDialog(
@@ -1157,29 +971,6 @@ fun PdfToolsScreen(
             }
         )
     }
-}
-
-private fun launchAppShareIntent(context: Context, message: String) {
-    try {
-        val sendIntent = Intent().apply {
-            action = Intent.ACTION_SEND
-            putExtra(Intent.EXTRA_TEXT, message)
-            type = "text/plain"
-        }
-        val shareIntent = Intent.createChooser(sendIntent, "Share Narayani PDF Reader via")
-        shareIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(shareIntent)
-    } catch (e: Exception) {
-        Toast.makeText(context, "Unable to launch share sheet", Toast.LENGTH_SHORT).show()
-    }
-}
-
-private fun copyToClipboard(context: Context, label: String, text: String) {
-    try {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        val clip = android.content.ClipData.newPlainText(label, text)
-        clipboard.setPrimaryClip(clip)
-    } catch (e: Exception) {}
 }
 
 private fun getFileNameFromUri(context: Context, uri: Uri): String {

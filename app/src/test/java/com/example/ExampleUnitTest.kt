@@ -349,7 +349,7 @@ class ExampleUnitTest {
     assertEquals("1.2", snakeCaseParsed.latestVersionName)
     assertEquals(true, snakeCaseParsed.forceUpdate)
 
-    assertFalse(com.example.update.AppUpdateManager.isDirectApkUpdateEnabled())
+    assertTrue(com.example.update.AppUpdateManager.isDirectApkUpdateEnabled())
     assertTrue(
       com.example.update.AppUpdateManager.formatUpdateErrorMessage(RuntimeException("offline"))
         .contains("internet connection", ignoreCase = true)

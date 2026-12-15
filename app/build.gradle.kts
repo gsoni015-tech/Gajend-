@@ -19,10 +19,10 @@ android {
     versionCode = 8
     versionName = "1.7"
 
-    // Google Play Store compliance: disable external APK self-update download/install by default.
-    // Pass -PENABLE_DIRECT_APK_UPDATE=true only when building a standalone direct-APK release.
+    // Default to direct in-app APK update for GitHub Releases distribution.
+    // Pass -PENABLE_DIRECT_APK_UPDATE=false when building a Google Play Store bundle.
     val enableDirectApkUpdate = (project.findProperty("ENABLE_DIRECT_APK_UPDATE") as? String)
-      ?.toBooleanStrictOrNull() ?: false
+      ?.toBooleanStrictOrNull() ?: true
     buildConfigField("boolean", "ENABLE_DIRECT_APK_UPDATE", enableDirectApkUpdate.toString())
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

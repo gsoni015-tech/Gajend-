@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Cookie
@@ -794,8 +795,14 @@ object AppUpdateManager {
             ?.substring(0, 10)
             .orEmpty()
 
+        val extractedBuildCode = Regex("""\b(?:build|versionCode|version_code)\s*[:=#]?\s*(\d+)\b""", RegexOption.IGNORE_CASE)
+            .find("$releaseTitle\n$rawNotes")
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toLongOrNull() ?: 0L
+
         return AppReleaseConfig(
-            latestVersionCode = 0L,
+            latestVersionCode = extractedBuildCode,
             latestVersionName = normalizedVersionName,
             apkUrl = resolvedUrl,
             releaseNotes = notes,
@@ -1156,7 +1163,9 @@ object AppUpdateManager {
     private suspend fun fetchReleaseListFallbackFromGithub(): RemoteReleaseLookup {
         val request = Request.Builder()
             .url(GITHUB_RELEASES_LIST_API_URL)
+            .cacheControl(CacheControl.FORCE_NETWORK)
             .addHeader("Accept", "application/vnd.github+json")
+            .addHeader("X-GitHub-Api-Version", "2022-11-28")
             .addHeader("User-Agent", "NarayaniPDFReader/${BuildConfig.VERSION_NAME}")
             .header("Cache-Control", "no-cache")
             .get()
@@ -1179,8 +1188,21 @@ object AppUpdateManager {
                         RemoteReleaseLookup.MissingDocument
                     }
                 }
-                404 -> RemoteReleaseLookup.MissingDocument
-                else -> RemoteReleaseLookup.MissingDocument
+                404 -> RemoteReleaseLookup.Failed(
+                    GithubApiException(
+                        "GitHub repository (gsoni015-tech/Gajend) returned 404. If the repository is Private, make it Public or publish a release so the app can check updates."
+                    )
+                )
+                403, 429 -> RemoteReleaseLookup.Failed(
+                    GithubApiException(
+                        "GitHub API rate limit reached or access denied (HTTP ${response.code}). You can open the releases page in your browser."
+                    )
+                )
+                else -> RemoteReleaseLookup.Failed(
+                    GithubApiException(
+                        "GitHub returned HTTP ${response.code}. Please try again or open the releases page in your browser."
+                    )
+                )
             }
         }
     }
@@ -1190,7 +1212,9 @@ object AppUpdateManager {
             try {
                 val request = Request.Builder()
                     .url(GITHUB_RELEASES_LATEST_API_URL)
+                    .cacheControl(CacheControl.FORCE_NETWORK)
                     .addHeader("Accept", "application/vnd.github+json")
+                    .addHeader("X-GitHub-Api-Version", "2022-11-28")
                     .addHeader("User-Agent", "NarayaniPDFReader/${BuildConfig.VERSION_NAME}")
                     .header("Cache-Control", "no-cache")
                     .get()

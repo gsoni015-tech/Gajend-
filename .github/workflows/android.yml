@@ -117,7 +117,7 @@ jobs:
           STORE_PASSWORD: android
           KEY_PASSWORD: android
           KEY_ALIAS: upload
-        run: gradle assembleRelease --no-configuration-cache
+        run: gradle assembleRelease -PENABLE_DIRECT_APK_UPDATE=true --no-configuration-cache
 
       - name: Upload Signed Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -135,3 +135,14 @@ jobs:
             git commit -m "chore: bump version to v${VERSION_NAME} (${VERSION_CODE}) [skip ci]"
             git push origin "HEAD:${{ github.ref_name }}" || echo "::warning::Could not push bumped version back to repository (check branch protection or permissions)."
           fi
+
+      - name: Publish GitHub Release with Signed APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION_NAME }}
+          name: Narayani PDF Reader v${{ env.VERSION_NAME }} (Build ${{ env.VERSION_CODE }})
+          generate_release_notes: true
+          make_latest: true
+          files: app/build/outputs/apk/release/app-release.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

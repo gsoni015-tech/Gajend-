@@ -104,20 +104,21 @@ fun AppUpdateDialog(
         }
 
         is UpdateCheckState.UpToDate -> {
+            val latestRelease = state.latestRelease
             AlertDialog(
                 onDismissRequest = onDismiss,
                 modifier = Modifier.testTag("app_update_dialog"),
                 icon = {
                     Icon(
-                        imageVector = Icons.Default.CheckCircle,
+                        imageVector = if (state.hasRemoteRelease) Icons.Default.CheckCircle else Icons.Default.NewReleases,
                         contentDescription = null,
-                        tint = Color(0xFF16A34A),
+                        tint = if (state.hasRemoteRelease) Color(0xFF16A34A) else BrandPrimary,
                         modifier = Modifier.size(32.dp)
                     )
                 },
                 title = {
                     Text(
-                        text = "App is Up to Date",
+                        text = if (state.hasRemoteRelease) "App is Up to Date" else "No GitHub Release Found",
                         fontWeight = FontWeight.Bold,
                         fontSize = 17.sp
                     )
@@ -126,16 +127,18 @@ fun AppUpdateDialog(
                     Column(
                         modifier = Modifier.verticalScroll(rememberScrollState())
                     ) {
+                        val remoteTagText = latestRelease?.latestVersionName?.takeIf { it.isNotBlank() }
+                            ?.let { " Latest on GitHub: v$it." }
+                            .orEmpty()
                         Text(
                             text = if (state.hasRemoteRelease) {
-                                "You are running the latest version (v${state.currentVersionName} • Build ${state.currentVersionCode})."
+                                "You are running the latest version (v${state.currentVersionName} • Build ${state.currentVersionCode}).$remoteTagText"
                             } else {
-                                "You are using v${state.currentVersionName} (Build ${state.currentVersionCode}). No newer update is available right now."
+                                "Installed: v${state.currentVersionName} (Build ${state.currentVersionCode}). No published Release was found on GitHub yet—push to main to auto-publish a Release with an APK."
                             },
                             fontSize = 13.sp,
                             color = TextSecondary
                         )
-                        val latestRelease = state.latestRelease
                         if (latestRelease != null && latestRelease.releaseNotes.isNotBlank()) {
                             Spacer(modifier = Modifier.height(10.dp))
                             ReleaseChangelogCard(release = latestRelease)
@@ -149,6 +152,18 @@ fun AppUpdateDialog(
                         modifier = Modifier.testTag("app_update_ok_button")
                     ) {
                         Text("OK")
+                    }
+                },
+                dismissButton = {
+                    if (!state.hasRemoteRelease) {
+                        TextButton(
+                            onClick = {
+                                onOpenInBrowser(com.example.update.AppUpdateManager.GITHUB_RELEASES_LATEST_WEB_URL)
+                            },
+                            modifier = Modifier.testTag("app_update_open_releases_button")
+                        ) {
+                            Text("Open Releases")
+                        }
                     }
                 }
             )
@@ -543,13 +558,16 @@ fun AppUpdateToolsCard(
         }
         is UpdateCheckState.UpToDate -> {
             if (state.hasRemoteRelease) {
+                val remoteTag = state.latestRelease?.latestVersionName?.takeIf { it.isNotBlank() }
                 if (state.latestRelease?.releaseNotes?.isNotBlank() == true) {
                     "Latest (v${BuildConfig.VERSION_NAME}) • Tap to view release notes"
+                } else if (remoteTag != null) {
+                    "Up to date (v${BuildConfig.VERSION_NAME} • GitHub v$remoteTag)"
                 } else {
                     "You are on the latest version (v${BuildConfig.VERSION_NAME})"
                 }
             } else {
-                "Checked • On v${BuildConfig.VERSION_NAME}"
+                "No GitHub release published yet • On v${BuildConfig.VERSION_NAME}"
             }
         }
         is UpdateCheckState.Checking -> "Checking for updates..."

@@ -803,6 +803,37 @@ class ExampleRobolectricTest {
     ).performClick()
     composeTestRule.waitForIdle()
     assertEquals(true, okDismissed)
+
+    var openedReleasesUrl: String? = null
+    composeTestRule.setContent {
+      com.example.ui.theme.MyApplicationTheme {
+        com.example.ui.components.AppUpdateDialog(
+          state = com.example.update.UpdateCheckState.UpToDate(
+            currentVersionCode = 6L,
+            currentVersionName = "1.5",
+            hasRemoteRelease = false
+          ),
+          visible = true,
+          onStartDownload = {},
+          onInstallApk = {},
+          onOpenInstallPermission = {},
+          onOpenInBrowser = { openedReleasesUrl = it },
+          onDismiss = {}
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasText("No GitHub Release Found")
+    ).fetchSemanticsNode()
+    composeTestRule.onNode(
+      androidx.compose.ui.test.hasTestTag("app_update_open_releases_button")
+    ).performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(
+      com.example.update.AppUpdateManager.GITHUB_RELEASES_LATEST_WEB_URL,
+      openedReleasesUrl
+    )
   }
 
   @Test
@@ -987,6 +1018,35 @@ class ExampleRobolectricTest {
     composeTestRule.onNode(
       androidx.compose.ui.test.hasTestTag("app_update_changelog_card")
     ).fetchSemanticsNode()
+
+    val githubReleaseWithBuild = com.example.update.AppUpdateManager.parseGithubReleaseJson(
+      """
+        {
+          "tag_name": "v1.6",
+          "name": "Narayani PDF Reader v1.6 (Build 7)",
+          "draft": false,
+          "html_url": "https://github.com/gsoni015-tech/Gajend/releases/tag/v1.6",
+          "body": "versionCode=7\n- Direct APK install",
+          "assets": [
+            {
+              "name": "app-release.apk",
+              "content_type": "application/vnd.android.package-archive",
+              "browser_download_url": "https://github.com/gsoni015-tech/Gajend/releases/download/v1.6/app-release.apk"
+            }
+          ]
+        }
+      """.trimIndent()
+    )
+    assertNotNull(githubReleaseWithBuild)
+    assertEquals(7L, githubReleaseWithBuild!!.latestVersionCode)
+    assertEquals(
+      true,
+      com.example.update.AppUpdateManager.isReleaseNewerThanCurrent(
+        currentVersionCode = 6L,
+        currentVersionName = "1.6",
+        release = githubReleaseWithBuild
+      )
+    )
   }
 
   @Test
