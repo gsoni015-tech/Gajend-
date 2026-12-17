@@ -319,7 +319,7 @@ fun ExcelViewerScreen(
             zoomAnim.snapTo(startScale)
             panXAnim.snapTo(startPanX)
             panYAnim.snapTo(startPanY)
-            val animSpec = tween<Float>(durationMillis = 220, easing = FastOutSlowInEasing)
+            val animSpec = tween<Float>(durationMillis = 160, easing = FastOutSlowInEasing)
             val j1 = launch {
                 zoomAnim.animateTo(clampedTarget, animSpec) { liveZoomScale = value }
             }
@@ -1083,13 +1083,21 @@ fun ExcelViewerScreen(
                                 val latestMinZoomScale by rememberUpdatedState(minZoomScale)
                                 val latestMaxZoomScale by rememberUpdatedState(maxZoomScale)
 
-                                fun applyExcel2DPanAndScroll(deltaX: Float, deltaY: Float): Pair<Boolean, Boolean> {
+                                fun applyExcel2DPanAndScroll(
+                                    deltaX: Float,
+                                    deltaY: Float,
+                                    isFling: Boolean = false
+                                ): Pair<Boolean, Boolean> {
                                     val baseCommitted = latestCommittedScale.coerceAtLeast(0.05f)
                                     val visual = (liveZoomScale / baseCommitted).coerceAtLeast(0.15f)
                                     val activeListState = if (isListView) cardListState else gridListState
 
                                     fun dispatchH(rawDeltaX: Float): Pair<Float, Boolean> {
-                                        val scrollReq = -rawDeltaX / visual
+                                        val scrollReq = com.example.ui.components.PdfZoomMath.computeScrollRequestPx(
+                                            leftoverPanDelta = rawDeltaX,
+                                            currentScale = visual,
+                                            isFling = isFling
+                                        )
                                         val dir = if (scrollReq > 0f) 1 else -1
                                         if (pendingExcelScrollX != 0f && (pendingExcelScrollX > 0f) != (scrollReq > 0f)) {
                                             pendingExcelScrollX = 0f
@@ -1112,7 +1120,11 @@ fun ExcelViewerScreen(
                                     }
 
                                     fun dispatchV(rawDeltaY: Float): Pair<Float, Boolean> {
-                                        val scrollReq = -rawDeltaY / visual
+                                        val scrollReq = com.example.ui.components.PdfZoomMath.computeScrollRequestPx(
+                                            leftoverPanDelta = rawDeltaY,
+                                            currentScale = visual,
+                                            isFling = isFling
+                                        )
                                         val dir = if (scrollReq > 0f) 1 else -1
                                         if (pendingExcelScrollY != 0f && (pendingExcelScrollY > 0f) != (scrollReq > 0f)) {
                                             pendingExcelScrollY = 0f
@@ -1193,7 +1205,7 @@ fun ExcelViewerScreen(
                                 ) {
                                     var lastTapTime = 0L
                                     var lastTapPosition = Offset.Zero
-                                    val doubleTapTimeout = 260L
+                                    val doubleTapTimeout = 280L
 
                                     awaitEachGesture {
                                         val down = awaitFirstDown(
@@ -1483,10 +1495,23 @@ fun ExcelViewerScreen(
                                             val currentScale = liveZoomScale
                                             val settledScale = currentScale.coerceIn(latestMinZoomScale, latestMaxZoomScale)
                                             val velocity = if (shouldFling2D) {
-                                                velocityTracker.calculateVelocity(Velocity(16_000f, 16_000f))
+                                                velocityTracker.calculateVelocity(
+                                                    Velocity(
+                                                        com.example.ui.components.PdfZoomMath.ZOOM_FLING_MAX_VELOCITY,
+                                                        com.example.ui.components.PdfZoomMath.ZOOM_FLING_MAX_VELOCITY
+                                                    )
+                                                )
                                             } else {
                                                 Velocity.Zero
                                             }
+                                            val boostedVx = com.example.ui.components.PdfZoomMath.computeZoomFlingVelocity(
+                                                velocity.x,
+                                                visualAtEnd
+                                            )
+                                            val boostedVy = com.example.ui.components.PdfZoomMath.computeZoomFlingVelocity(
+                                                velocity.y,
+                                                visualAtEnd
+                                            )
                                             zoomAnimationJob?.cancel()
                                             panFlingJob?.cancel()
                                             zoomAnimationJob = coroutineScope.launch {
@@ -1494,39 +1519,43 @@ fun ExcelViewerScreen(
                                                     zoomAnim.snapTo(currentScale)
                                                     zoomAnim.animateTo(
                                                         settledScale,
-                                                        spring(stiffness = Spring.StiffnessMediumLow)
+                                                        spring(stiffness = Spring.StiffnessMedium)
                                                     ) {
                                                         liveZoomScale = value
                                                     }
                                                 }
                                                 if (
                                                     shouldFling2D &&
-                                                    (abs(velocity.x) > 80f || abs(velocity.y) > 80f)
+                                                    (abs(boostedVx) > 50f || abs(boostedVy) > 50f)
                                                 ) {
                                                     panFlingJob = launch {
                                                         kotlinx.coroutines.coroutineScope {
-                                                            if (!isListView && abs(velocity.x) > 80f) {
+                                                            if (!isListView && abs(boostedVx) > 50f) {
                                                                 launch {
                                                                     var prevX = 0f
-                                                                    AnimationState(0f, velocity.x).animateDecay(
-                                                                        exponentialDecay(frictionMultiplier = 0.85f)
+                                                                    AnimationState(0f, boostedVx).animateDecay(
+                                                                        exponentialDecay(
+                                                                            frictionMultiplier = com.example.ui.components.PdfZoomMath.ZOOM_FLING_FRICTION_MULTIPLIER
+                                                                        )
                                                                     ) {
                                                                         val dx = value - prevX
                                                                         prevX = value
-                                                                        val (movedX, _) = applyExcel2DPanAndScroll(dx, 0f)
+                                                                        val (movedX, _) = applyExcel2DPanAndScroll(dx, 0f, isFling = true)
                                                                         if (!movedX) cancelAnimation()
                                                                     }
                                                                 }
                                                             }
-                                                            if (abs(velocity.y) > 80f) {
+                                                            if (abs(boostedVy) > 50f) {
                                                                 launch {
                                                                     var prevY = 0f
-                                                                    AnimationState(0f, velocity.y).animateDecay(
-                                                                        exponentialDecay(frictionMultiplier = 0.85f)
+                                                                    AnimationState(0f, boostedVy).animateDecay(
+                                                                        exponentialDecay(
+                                                                            frictionMultiplier = com.example.ui.components.PdfZoomMath.ZOOM_FLING_FRICTION_MULTIPLIER
+                                                                        )
                                                                     ) {
                                                                         val dy = value - prevY
                                                                         prevY = value
-                                                                        val (_, movedY) = applyExcel2DPanAndScroll(0f, dy)
+                                                                        val (_, movedY) = applyExcel2DPanAndScroll(0f, dy, isFling = true)
                                                                         if (!movedY) cancelAnimation()
                                                                     }
                                                                 }
@@ -1546,7 +1575,7 @@ fun ExcelViewerScreen(
                                             }
                                         } else if (!longPressFired) {
                                             val releaseTime = SystemClock.uptimeMillis()
-                                            if (!hasMoved && (releaseTime - downTime < 220L)) {
+                                            if (!hasMoved && (releaseTime - downTime < 240L)) {
                                                 if (isPotentialDoubleTap) {
                                                     lastTapTime = 0L
                                                     val current = liveZoomScale

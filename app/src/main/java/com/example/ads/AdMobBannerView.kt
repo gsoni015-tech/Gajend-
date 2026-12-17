@@ -1,9 +1,9 @@
 package com.example.ads
 
-import android.util.Log
+import android.view.Gravity
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,10 +25,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -48,25 +44,12 @@ import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.WhiteMixSurface
 import com.example.ui.theme.WhiteMixSurfaceVariant
-import com.google.android.gms.ads.AdListener
-import com.google.android.gms.ads.AdRequest
-import com.google.android.gms.ads.AdSize
-import com.google.android.gms.ads.AdView
-import com.google.android.gms.ads.LoadAdError
-import kotlinx.coroutines.delay
-
-enum class BannerAdState {
-    LOADING,
-    LOADED,
-    RETRYING,
-    FAILED
-}
 
 /**
- * Policy-compliant anchored AdMob Banner container with:
- * - Standard 320x50 [AdSize.BANNER] inside Compose [AndroidView]
- * - Reserved height slot to prevent layout shift and accidental clicks
- * - Bounded failure retry and lifecycle-aware pause/resume/destroy handling
+ * Policy-compliant anchored AdMob Banner container backed by a single shared [AdMobManager] AdView:
+ * - Waits passively on the background preload instead of hammering AdMob with rapid retries
+ * - Reuses the already-filled AdView across all screens so impressions are preserved without extra requests
+ * - Reserved height slot prevents layout shift and accidental clicks
  */
 @Composable
 fun AdMobBannerView(
@@ -76,64 +59,25 @@ fun AdMobBannerView(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val isSdkInitialized by AdMobManager.isInitializedFlow.collectAsState()
+    val bannerState by AdMobManager.bannerStateFlow.collectAsState()
 
-    var adViewRef by remember { mutableStateOf<AdView?>(null) }
-    var bannerState by remember { mutableStateOf(BannerAdState.LOADING) }
-    var retryCount by remember { mutableIntStateOf(0) }
-    var lastFailureTimestampMs by remember { mutableStateOf(0L) }
-
-    LaunchedEffect(bannerState, retryCount, isSdkInitialized) {
-        if (isSdkInitialized &&
-            bannerState == BannerAdState.RETRYING &&
-            retryCount in 1..AdMobManager.MAX_LOAD_RETRIES
-        ) {
-            val delayMs = AdMobManager.retryDelayForAttempt(retryCount - 1)
-            delay(delayMs)
-            val currentAdView = adViewRef
-            if (currentAdView != null && bannerState == BannerAdState.RETRYING) {
-                bannerState = BannerAdState.LOADING
-                try {
-                    currentAdView.loadAd(AdRequest.Builder().build())
-                } catch (t: Throwable) {
-                    bannerState = BannerAdState.FAILED
-                    Log.e("AdMobBannerView", "AdMob banner retry error", t)
-                }
-            }
+    LaunchedEffect(isSdkInitialized) {
+        if (isSdkInitialized) {
+            AdMobManager.preloadBannerAd(context)
         }
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> {
-                    try { adViewRef?.resume() } catch (_: Throwable) {}
-                    val now = System.currentTimeMillis()
-                    if (bannerState == BannerAdState.FAILED &&
-                        (now - lastFailureTimestampMs) >= AdMobManager.INTERSTITIAL_COOLDOWN_MS
-                    ) {
-                        retryCount = 0
-                        bannerState = BannerAdState.LOADING
-                        try {
-                            adViewRef?.loadAd(AdRequest.Builder().build())
-                        } catch (_: Throwable) {
-                            lastFailureTimestampMs = System.currentTimeMillis()
-                            bannerState = BannerAdState.FAILED
-                        }
-                    }
-                }
-                Lifecycle.Event.ON_PAUSE -> {
-                    try { adViewRef?.pause() } catch (_: Throwable) {}
-                }
+                Lifecycle.Event.ON_RESUME -> AdMobManager.onBannerScreenResumed(context)
+                Lifecycle.Event.ON_PAUSE -> AdMobManager.onBannerScreenPaused()
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            try {
-                adViewRef?.destroy()
-                adViewRef = null
-            } catch (_: Throwable) {}
         }
     }
 
@@ -169,14 +113,6 @@ fun AdMobBannerView(
                         Surface(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .clickable(enabled = bannerState == BannerAdState.FAILED) {
-                                    retryCount = 0
-                                    bannerState = BannerAdState.LOADING
-                                    try {
-                                        AdMobManager.initialize(context)
-                                        adViewRef?.loadAd(AdRequest.Builder().build())
-                                    } catch (_: Throwable) {}
-                                }
                                 .testTag("banner_ad_placeholder"),
                             shape = RoundedCornerShape(8.dp),
                             color = WhiteMixSurface,
@@ -204,13 +140,13 @@ fun AdMobBannerView(
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = when (bannerState) {
-                                        BannerAdState.RETRYING -> "Ad Space • Retrying ($retryCount/${AdMobManager.MAX_LOAD_RETRIES})..."
-                                        BannerAdState.FAILED -> "Ad Space • Unavailable • Tap to retry"
-                                        else -> "Ad Space • Loading..."
+                                    text = if (bannerState == BannerAdState.LOADING) {
+                                        "Sponsored • Waiting for ad..."
+                                    } else {
+                                        "Narayani PDF Reader • Ad Space"
                                     },
                                     fontSize = 12.sp,
-                                    color = if (bannerState == BannerAdState.FAILED) BrandPrimary else TextSecondary,
+                                    color = TextSecondary,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -218,47 +154,36 @@ fun AdMobBannerView(
                             }
                         }
                     }
-                }
-
-                if (isSdkInitialized) {
+                } else {
                     AndroidView(
-                        modifier = Modifier.defaultMinSize(minHeight = 50.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 50.dp),
                         factory = { ctx ->
-                            AdView(ctx).apply {
-                                setAdSize(AdSize.BANNER)
-                                adUnitId = AdMobManager.BANNER_AD_UNIT_ID
+                            FrameLayout(ctx).apply {
                                 layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.WRAP_CONTENT
                                 )
-                                adListener = object : AdListener() {
-                                    override fun onAdLoaded() {
-                                        bannerState = BannerAdState.LOADED
-                                        retryCount = 0
-                                        lastFailureTimestampMs = 0L
-                                        Log.d("AdMobBannerView", "AdMob banner loaded")
-                                    }
-
-                                    override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                                        Log.w("AdMobBannerView", "AdMob banner failed to load: ${loadAdError.message}")
-                                        lastFailureTimestampMs = System.currentTimeMillis()
-                                        if (retryCount < AdMobManager.MAX_LOAD_RETRIES) {
-                                            retryCount += 1
-                                            bannerState = BannerAdState.RETRYING
-                                        } else {
-                                            bannerState = BannerAdState.FAILED
-                                        }
-                                    }
-                                }
-                                adViewRef = this
-                                try {
-                                    loadAd(AdRequest.Builder().build())
-                                } catch (t: Throwable) {
-                                    lastFailureTimestampMs = System.currentTimeMillis()
-                                    bannerState = BannerAdState.FAILED
-                                    Log.e("AdMobBannerView", "Failed to start banner ad load", t)
-                                }
                             }
+                        },
+                        update = { host ->
+                            val sharedAdView = AdMobManager.acquireSharedBannerAdView()
+                            if (sharedAdView != null && sharedAdView.parent !== host) {
+                                host.removeAllViews()
+                                (sharedAdView.parent as? ViewGroup)?.removeView(sharedAdView)
+                                host.addView(
+                                    sharedAdView,
+                                    FrameLayout.LayoutParams(
+                                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                                        Gravity.CENTER
+                                    )
+                                )
+                            }
+                        },
+                        onRelease = { host ->
+                            host.removeAllViews()
                         }
                     )
                 }

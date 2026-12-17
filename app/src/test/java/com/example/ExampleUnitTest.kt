@@ -50,6 +50,49 @@ class ExampleUnitTest {
   }
 
   @Test
+  fun adMobManager_bannerCooldownPreventsRetrySpamAndRespectsNetwork() {
+    AdMobManager.resetForTesting()
+    assertEquals(180_000L, AdMobManager.BANNER_RETRY_COOLDOWN_MS)
+    assertEquals(com.example.ads.BannerAdState.LOADING, AdMobManager.bannerStateFlow.value)
+
+    // Allowed when online, not loaded, not loading, and no prior failure
+    assertTrue(
+      AdMobManager.canAttemptBannerLoad(
+        isLoaded = false,
+        isLoading = false,
+        nowMs = 10_000L,
+        lastFailureMs = 0L,
+        hasNetwork = true
+      )
+    )
+
+    // Blocked when offline, already loaded, or already loading
+    assertFalse(AdMobManager.canAttemptBannerLoad(false, false, 10_000L, 0L, hasNetwork = false))
+    assertFalse(AdMobManager.canAttemptBannerLoad(isLoaded = true, false, 10_000L, 0L, hasNetwork = true))
+    assertFalse(AdMobManager.canAttemptBannerLoad(false, isLoading = true, 10_000L, 0L, hasNetwork = true))
+
+    // Blocked within 3-minute cooldown after a failed/no-fill attempt; allowed once 180s elapses
+    assertFalse(
+      AdMobManager.canAttemptBannerLoad(
+        isLoaded = false,
+        isLoading = false,
+        nowMs = 100_000L + 179_999L,
+        lastFailureMs = 100_000L,
+        hasNetwork = true
+      )
+    )
+    assertTrue(
+      AdMobManager.canAttemptBannerLoad(
+        isLoaded = false,
+        isLoading = false,
+        nowMs = 100_000L + 180_000L,
+        lastFailureMs = 100_000L,
+        hasNetwork = true
+      )
+    )
+  }
+
+  @Test
   fun resolveFromWordFontName_mapsCommonWordAndHindiFonts() {
     assertEquals(AppFonts.SupportedFont.KRUTI_DEV, AppFonts.resolveFromWordFontName("Kruti Dev 010"))
     assertEquals(AppFonts.SupportedFont.KRUTI_DEV, AppFonts.resolveFromWordFontName("DevLys 010"))
@@ -293,6 +336,32 @@ class ExampleUnitTest {
       com.example.ui.components.PdfZoomMath.computeQuickZoomScale(1.0f, -900f, 3.0f),
       0.001f
     )
+
+    // 120Hz double-tap zoom scrolling & fling speed: zoomed deltas are NOT divided by full 2.5x/4.0x scale
+    val dragScrollAt2_5x = com.example.ui.components.PdfZoomMath.computeScrollRequestPx(
+      leftoverPanDelta = -250f,
+      currentScale = 2.5f,
+      isFling = false
+    )
+    // Legacy would be 250 / 2.5 = 100f; new damped divisor (1 + 1.5 * 0.25 = 1.375) gives ~181.8f
+    assertTrue(dragScrollAt2_5x > 170f)
+
+    val flingScrollAt2_5x = com.example.ui.components.PdfZoomMath.computeScrollRequestPx(
+      leftoverPanDelta = -250f,
+      currentScale = 2.5f,
+      isFling = true
+    )
+    // Fling damping 0.12 -> divisor 1.18 -> ~211.8f (over 2x faster than legacy 100f)
+    assertTrue(flingScrollAt2_5x > dragScrollAt2_5x)
+    assertEquals(100f, com.example.ui.components.PdfZoomMath.computeScrollRequestPx(-100f, 1.0f, false), 0.01f)
+
+    // Fling velocity is boosted proportionally on zoomed pages and clamped to ±28,000 px/s
+    val unzoomedVel = com.example.ui.components.PdfZoomMath.computeZoomFlingVelocity(4000f, 1.0f)
+    val zoomedVel = com.example.ui.components.PdfZoomMath.computeZoomFlingVelocity(4000f, 2.5f)
+    assertEquals(4000f, unzoomedVel, 0.01f)
+    assertTrue(zoomedVel > 6500f)
+    assertEquals(28_000f, com.example.ui.components.PdfZoomMath.computeZoomFlingVelocity(25_000f, 3.0f), 0.01f)
+    assertEquals(-28_000f, com.example.ui.components.PdfZoomMath.computeZoomFlingVelocity(-25_000f, 3.0f), 0.01f)
   }
 
   @Test

@@ -147,9 +147,44 @@ class MainActivity : ComponentActivity() {
     private val viewModel: PdfViewModel by viewModels()
     private val pendingNotificationTarget = MutableStateFlow<NotificationTarget?>(null)
 
+    private fun configureHighRefreshRate() {
+        try {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager?.defaultDisplay
+            } ?: return
+            val currentMode = activeDisplay.mode ?: return
+            val bestMode = activeDisplay.supportedModes
+                ?.filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                ?.maxByOrNull { it.refreshRate }
+                ?: currentMode
+            val layoutParams = window.attributes
+            var changed = false
+            if (layoutParams.preferredDisplayModeId != bestMode.modeId) {
+                layoutParams.preferredDisplayModeId = bestMode.modeId
+                changed = true
+            }
+            if (layoutParams.preferredRefreshRate != bestMode.refreshRate) {
+                layoutParams.preferredRefreshRate = bestMode.refreshRate
+                changed = true
+            }
+            if (changed) {
+                window.attributes = layoutParams
+            }
+        } catch (t: Throwable) {
+            Log.w(MAIN_ACTIVITY_TAG, "Unable to configure high refresh rate display mode", t)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        configureHighRefreshRate()
 
         isFirebaseReady(this)
         try {

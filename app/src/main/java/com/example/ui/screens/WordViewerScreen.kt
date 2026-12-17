@@ -250,17 +250,17 @@ fun WordViewerScreen(
             panYAnim.snapTo(livePanY)
             coroutineScope {
                 launch {
-                    zoomAnim.animateTo(clampedTarget, tween(240, easing = FastOutSlowInEasing)) {
+                    zoomAnim.animateTo(clampedTarget, tween(160, easing = FastOutSlowInEasing)) {
                         liveZoomScale = value
                     }
                 }
                 launch {
-                    panXAnim.animateTo(targetPanX, tween(240, easing = FastOutSlowInEasing)) {
+                    panXAnim.animateTo(targetPanX, tween(160, easing = FastOutSlowInEasing)) {
                         livePanX = value
                     }
                 }
                 launch {
-                    panYAnim.animateTo(targetPanY, tween(240, easing = FastOutSlowInEasing)) {
+                    panYAnim.animateTo(targetPanY, tween(160, easing = FastOutSlowInEasing)) {
                         livePanY = value
                     }
                 }
@@ -835,7 +835,11 @@ fun WordViewerScreen(
                         val latestWordDoc by rememberUpdatedState(wordDoc)
                         val latestCommittedScale by rememberUpdatedState(committedScale)
 
-                        fun applyWordPanAndScroll(deltaX: Float, deltaY: Float): Pair<Boolean, Boolean> {
+                        fun applyWordPanAndScroll(
+                            deltaX: Float,
+                            deltaY: Float,
+                            isFling: Boolean = false
+                        ): Pair<Boolean, Boolean> {
                             val baseCommitted = latestCommittedScale.coerceAtLeast(0.1f)
                             val visual = (liveZoomScale / baseCommitted).coerceAtLeast(0.2f)
                             return if (visual >= 1f) {
@@ -853,7 +857,11 @@ fun WordViewerScreen(
                                 var consumedList = 0f
                                 var keepAlive = false
                                 if (abs(leftoverY) > 0.01f) {
-                                    val scrollReq = -leftoverY / visual
+                                    val scrollReq = com.example.ui.components.PdfZoomMath.computeScrollRequestPx(
+                                        leftoverPanDelta = leftoverY,
+                                        currentScale = visual,
+                                        isFling = isFling
+                                    )
                                     val dir = if (scrollReq > 0f) 1 else -1
                                     if (pendingWordScrollY != 0f && (pendingWordScrollY > 0f) != (scrollReq > 0f)) {
                                         pendingWordScrollY = 0f
@@ -898,7 +906,7 @@ fun WordViewerScreen(
                                 .pointerInput(viewWidthPx, viewHeightPx) {
                                     var lastTapTime = 0L
                                     var lastTapPosition = Offset.Zero
-                                    val doubleTapTimeout = 260L
+                                    val doubleTapTimeout = 280L
 
                                     awaitEachGesture {
                                         val down = awaitFirstDown(
@@ -1128,10 +1136,23 @@ fun WordViewerScreen(
                                             val currentScale = liveZoomScale
                                             val settledScale = currentScale.coerceIn(minZoomScale, maxZoomScale)
                                             val velocity = if (hasMoved && !isDoubleTapDragging) {
-                                                velocityTracker.calculateVelocity(Velocity(16_000f, 16_000f))
+                                                velocityTracker.calculateVelocity(
+                                                    Velocity(
+                                                        com.example.ui.components.PdfZoomMath.ZOOM_FLING_MAX_VELOCITY,
+                                                        com.example.ui.components.PdfZoomMath.ZOOM_FLING_MAX_VELOCITY
+                                                    )
+                                                )
                                             } else {
                                                 Velocity.Zero
                                             }
+                                            val boostedVx = com.example.ui.components.PdfZoomMath.computeZoomFlingVelocity(
+                                                velocity.x,
+                                                visualAtEnd
+                                            )
+                                            val boostedVy = com.example.ui.components.PdfZoomMath.computeZoomFlingVelocity(
+                                                velocity.y,
+                                                visualAtEnd
+                                            )
                                             zoomAnimationJob?.cancel()
                                             panFlingJob?.cancel()
                                             zoomAnimationJob = coroutineScope.launch {
@@ -1139,7 +1160,7 @@ fun WordViewerScreen(
                                                     zoomAnim.snapTo(currentScale)
                                                     zoomAnim.animateTo(
                                                         settledScale,
-                                                        spring(stiffness = Spring.StiffnessMediumLow)
+                                                        spring(stiffness = Spring.StiffnessMedium)
                                                     ) {
                                                         liveZoomScale = value
                                                     }
@@ -1147,32 +1168,36 @@ fun WordViewerScreen(
                                                 if (
                                                     !isDoubleTapDragging &&
                                                     hasMoved &&
-                                                    (abs(velocity.x) > 80f || abs(velocity.y) > 80f)
+                                                    (abs(boostedVx) > 50f || abs(boostedVy) > 50f)
                                                 ) {
                                                     panFlingJob = launch {
                                                         kotlinx.coroutines.coroutineScope {
-                                                            if (abs(velocity.x) > 80f) {
+                                                            if (abs(boostedVx) > 50f) {
                                                                 launch {
                                                                     var prevX = 0f
-                                                                    AnimationState(0f, velocity.x).animateDecay(
-                                                                        exponentialDecay(frictionMultiplier = 0.85f)
+                                                                    AnimationState(0f, boostedVx).animateDecay(
+                                                                        exponentialDecay(
+                                                                            frictionMultiplier = com.example.ui.components.PdfZoomMath.ZOOM_FLING_FRICTION_MULTIPLIER
+                                                                        )
                                                                     ) {
                                                                         val dx = value - prevX
                                                                         prevX = value
-                                                                        val (movedX, _) = applyWordPanAndScroll(dx, 0f)
+                                                                        val (movedX, _) = applyWordPanAndScroll(dx, 0f, isFling = true)
                                                                         if (!movedX) cancelAnimation()
                                                                     }
                                                                 }
                                                             }
-                                                            if (abs(velocity.y) > 80f) {
+                                                            if (abs(boostedVy) > 50f) {
                                                                 launch {
                                                                     var prevY = 0f
-                                                                    AnimationState(0f, velocity.y).animateDecay(
-                                                                        exponentialDecay(frictionMultiplier = 0.85f)
+                                                                    AnimationState(0f, boostedVy).animateDecay(
+                                                                        exponentialDecay(
+                                                                            frictionMultiplier = com.example.ui.components.PdfZoomMath.ZOOM_FLING_FRICTION_MULTIPLIER
+                                                                        )
                                                                     ) {
                                                                         val dy = value - prevY
                                                                         prevY = value
-                                                                        val (_, movedY) = applyWordPanAndScroll(0f, dy)
+                                                                        val (_, movedY) = applyWordPanAndScroll(0f, dy, isFling = true)
                                                                         if (!movedY) cancelAnimation()
                                                                     }
                                                                 }
@@ -1185,7 +1210,7 @@ fun WordViewerScreen(
                                             }
                                         } else if (!longPressFired) {
                                             val releaseTime = SystemClock.uptimeMillis()
-                                            if (!hasMoved && (releaseTime - downTime < 220L)) {
+                                            if (!hasMoved && (releaseTime - downTime < 240L)) {
                                                 if (isPotentialDoubleTap) {
                                                     lastTapTime = 0L
                                                     val current = liveZoomScale

@@ -3,11 +3,17 @@ package com.example.ads
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.ViewGroup
 import com.google.android.gms.ads.AdError
+import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdRequest
+import com.google.android.gms.ads.AdSize
+import com.google.android.gms.ads.AdView
 import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
@@ -25,6 +31,12 @@ import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 
+enum class BannerAdState {
+    LOADING,
+    LOADED,
+    UNAVAILABLE
+}
+
 private data class PendingRewardedUnlockRequest(
     val activityRef: WeakReference<Activity>,
     val onRewardEarned: () -> Unit,
@@ -34,6 +46,7 @@ private data class PendingRewardedUnlockRequest(
 /**
  * Centralized Google Mobile Ads (AdMob) manager handling:
  * - Safe startup initialization wrapped in try-catch
+ * - Single shared background-loaded Banner AdView reused across all screens (zero retry spam)
  * - Preloading & 60-second cooldown-gated Interstitial ads on document open / task completion
  * - Preloading & on-demand Rewarded Interstitial ads for unlocking Pro PDF tools
  */
@@ -47,6 +60,9 @@ object AdMobManager {
 
     // Strict 60-second cooldown between Interstitial displays
     const val INTERSTITIAL_COOLDOWN_MS = 60_000L
+
+    // Long 3-minute cooldown after a banner no-fill/error; never rapid-retry failing banner slots
+    const val BANNER_RETRY_COOLDOWN_MS = 180_000L
 
     // Bounded retry backoff schedule
     const val MAX_LOAD_RETRIES = 3
@@ -68,6 +84,18 @@ object AdMobManager {
 
     private val _isRewardedLoadingFlow = MutableStateFlow(false)
     val isRewardedLoadingFlow: StateFlow<Boolean> = _isRewardedLoadingFlow.asStateFlow()
+
+    private val _bannerStateFlow = MutableStateFlow(BannerAdState.LOADING)
+    val bannerStateFlow: StateFlow<BannerAdState> = _bannerStateFlow.asStateFlow()
+
+    @Volatile
+    private var sharedBannerAdView: AdView? = null
+    @Volatile
+    private var isBannerLoading = false
+    @Volatile
+    private var isBannerLoaded = false
+    @Volatile
+    private var lastBannerFailureMs: Long = 0L
 
     @Volatile
     private var currentActivityRef: WeakReference<Activity>? = null
@@ -127,6 +155,115 @@ object AdMobManager {
         }
     }
 
+    private fun isNetworkAvailable(context: Context): Boolean {
+        return try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return true
+            val network = cm.activeNetwork ?: return false
+            val capabilities = cm.getNetworkCapabilities(network) ?: return false
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    fun canAttemptBannerLoad(
+        isLoaded: Boolean,
+        isLoading: Boolean,
+        nowMs: Long,
+        lastFailureMs: Long,
+        hasNetwork: Boolean
+    ): Boolean {
+        if (isLoaded || isLoading || !hasNetwork) return false
+        if (lastFailureMs > 0L && (nowMs - lastFailureMs) < BANNER_RETRY_COOLDOWN_MS) return false
+        return true
+    }
+
+    fun preloadBannerAd(context: Context) {
+        val appContext = context.applicationContext ?: context
+        if (!_isInitializedFlow.value) return
+        runOnMainThread {
+            if (isBannerLoaded && sharedBannerAdView != null) {
+                if (_bannerStateFlow.value != BannerAdState.LOADED) {
+                    _bannerStateFlow.value = BannerAdState.LOADED
+                }
+                return@runOnMainThread
+            }
+            val now = System.currentTimeMillis()
+            val hasNetwork = isNetworkAvailable(appContext)
+            if (!hasNetwork) {
+                if (!isBannerLoaded && !isBannerLoading) {
+                    _bannerStateFlow.value = BannerAdState.UNAVAILABLE
+                }
+                return@runOnMainThread
+            }
+            if (!canAttemptBannerLoad(isBannerLoaded, isBannerLoading, now, lastBannerFailureMs, hasNetwork)) {
+                return@runOnMainThread
+            }
+
+            isBannerLoading = true
+            _bannerStateFlow.value = BannerAdState.LOADING
+            try {
+                val adView = sharedBannerAdView ?: AdView(appContext).apply {
+                    setAdSize(AdSize.BANNER)
+                    adUnitId = BANNER_AD_UNIT_ID
+                    adListener = object : AdListener() {
+                        override fun onAdLoaded() {
+                            isBannerLoading = false
+                            isBannerLoaded = true
+                            lastBannerFailureMs = 0L
+                            _bannerStateFlow.value = BannerAdState.LOADED
+                            Log.d(TAG, "Shared AdMob banner loaded")
+                        }
+
+                        override fun onAdFailedToLoad(loadAdError: LoadAdError) {
+                            isBannerLoading = false
+                            isBannerLoaded = false
+                            lastBannerFailureMs = System.currentTimeMillis()
+                            _bannerStateFlow.value = BannerAdState.UNAVAILABLE
+                            Log.w(TAG, "AdMob banner unavailable (${loadAdError.message}); skipping rapid retries")
+                        }
+                    }
+                    sharedBannerAdView = this
+                }
+                adView.loadAd(AdRequest.Builder().build())
+            } catch (t: Throwable) {
+                isBannerLoading = false
+                isBannerLoaded = false
+                lastBannerFailureMs = System.currentTimeMillis()
+                _bannerStateFlow.value = BannerAdState.UNAVAILABLE
+                Log.e(TAG, "Failed to preload shared AdMob banner", t)
+            }
+        }
+    }
+
+    fun acquireSharedBannerAdView(): AdView? {
+        val adView = sharedBannerAdView ?: return null
+        if (!isBannerLoaded) return null
+        try {
+            (adView.parent as? ViewGroup)?.removeView(adView)
+            adView.resume()
+        } catch (_: Throwable) {}
+        return adView
+    }
+
+    fun onBannerScreenResumed(context: Context) {
+        val appContext = context.applicationContext ?: context
+        try {
+            if (isBannerLoaded) {
+                sharedBannerAdView?.resume()
+            } else {
+                preloadBannerAd(appContext)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    fun onBannerScreenPaused() {
+        try {
+            sharedBannerAdView?.pause()
+        } catch (_: Throwable) {}
+    }
+
     fun initialize(context: Context) {
         rememberActivityIfAvailable(context)
         if (!initStarted.compareAndSet(false, true)) return
@@ -138,6 +275,7 @@ object AdMobManager {
                     Log.d(TAG, "AdMob MobileAds initialized: ${initializationStatus.adapterStatusMap.keys}")
                     _isInitializedFlow.value = true
                     runOnMainThread {
+                        preloadBannerAd(appContext)
                         loadInterstitial(appContext)
                         loadRewardedInterstitial(appContext)
                     }
@@ -157,6 +295,11 @@ object AdMobManager {
             return
         }
         runOnMainThread {
+            if (isBannerLoaded) {
+                try { sharedBannerAdView?.resume() } catch (_: Throwable) {}
+            } else {
+                preloadBannerAd(appContext)
+            }
             val now = System.currentTimeMillis()
             if (interstitialAd == null && !isInterstitialLoading && interstitialRetryRunnable == null) {
                 if (interstitialRetryCount < MAX_LOAD_RETRIES) {
@@ -184,6 +327,7 @@ object AdMobManager {
             return
         }
         runOnMainThread {
+            preloadBannerAd(appContext)
             loadInterstitial(appContext)
             loadRewardedInterstitial(appContext)
         }
@@ -229,6 +373,14 @@ object AdMobManager {
         lastRewardedFailureMs = 0L
         isShowingFullScreenAd = false
         lastInterstitialShownTimestampMs = 0L
+        try {
+            sharedBannerAdView?.destroy()
+        } catch (_: Throwable) {}
+        sharedBannerAdView = null
+        isBannerLoading = false
+        isBannerLoaded = false
+        lastBannerFailureMs = 0L
+        _bannerStateFlow.value = BannerAdState.LOADING
         pendingRewardedRequest = null
         initStarted.set(false)
         _isInitializedFlow.value = false
