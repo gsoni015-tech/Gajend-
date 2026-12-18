@@ -18,7 +18,8 @@ data class TextSearchMatch(
     val pageNumber: Int,
     val matchSnippet: String,
     val occurrenceIndex: Int,
-    val totalMatchesOnPage: Int
+    val totalMatchesOnPage: Int,
+    val highlightRects: List<NormalizedTextRect> = emptyList()
 )
 
 data class PageTextContent(
@@ -38,7 +39,7 @@ private data class PdfIndirectObject(
     val decodedStreamBytes: ByteArray?
 )
 
-private class PdfToUnicodeCMap {
+internal class PdfToUnicodeCMap {
     val twoByteMap = HashMap<Int, String>()
     val oneByteMap = HashMap<Int, String>()
 
@@ -50,13 +51,15 @@ private class PdfToUnicodeCMap {
     fun isEmpty(): Boolean = twoByteMap.isEmpty() && oneByteMap.isEmpty()
 }
 
-private data class PdfFontInfo(
+internal data class PdfFontInfo(
     val alias: String,
     val baseFont: String = "",
     val cmap: PdfToUnicodeCMap? = null,
     val differences: Map<Int, String> = emptyMap(),
     val isMacRoman: Boolean = false,
-    val isKrutiFont: Boolean = false
+    val isKrutiFont: Boolean = false,
+    val widths: Map<Int, Float> = emptyMap(),
+    val defaultWidth: Float = 520f
 )
 
 object PdfTextExtractor {
@@ -81,6 +84,12 @@ object PdfTextExtractor {
         }
     }
 
+    private val layoutCache = object : LinkedHashMap<String, Map<Int, PageTextLayout>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<Int, PageTextLayout>>?): Boolean {
+            return size > 12
+        }
+    }
+
     /**
      * Extracts text from all pages in the PDF file asynchronously.
      * Supports uncompressed, FlateDecode, ASCIIHexDecode, and ASCII85Decode streams,
@@ -92,20 +101,36 @@ object PdfTextExtractor {
         file: File,
         context: Context? = null,
         uriString: String? = null
-    ): Map<Int, String> = withContext(Dispatchers.IO) {
+    ): Map<Int, String> = extractAllTextWithLayouts(file, context, uriString).first
+
+    /**
+     * Extracts both per-page plain text AND word-level bounding-box layouts so search matches
+     * can render exact highlight boxes directly behind matched words on the rendered PDF page.
+     */
+    suspend fun extractAllTextWithLayouts(
+        file: File,
+        context: Context? = null,
+        uriString: String? = null
+    ): Pair<Map<Int, String>, Map<Int, PageTextLayout>> = withContext(Dispatchers.IO) {
         val cacheKey = "${file.absolutePath}_${file.lastModified()}_${uriString.orEmpty()}"
         synchronized(textCache) {
-            textCache[cacheKey]?.let { return@withContext it }
+            val cachedText = textCache[cacheKey]
+            val cachedLayout = layoutCache[cacheKey]
+            if (cachedText != null && cachedLayout != null) {
+                return@withContext cachedText to cachedLayout
+            }
         }
 
-        val bytes = readPdfBytes(file, context, uriString) ?: return@withContext emptyMap()
-        val (extracted, krutiPages) = extractAllTextWithMetadataFromBytes(bytes)
+        val bytes = readPdfBytes(file, context, uriString)
+            ?: return@withContext emptyMap<Int, String>() to emptyMap()
+        val (extracted, krutiPages, layouts) = extractAllTextWithMetadataFromBytes(bytes)
 
         synchronized(textCache) {
             textCache[cacheKey] = extracted
             krutiPageCache[cacheKey] = krutiPages
+            layoutCache[cacheKey] = layouts
         }
-        extracted
+        extracted to layouts
     }
 
     /**
@@ -115,10 +140,21 @@ object PdfTextExtractor {
         return extractAllTextWithMetadataFromBytes(bytes).first
     }
 
-    private fun extractAllTextWithMetadataFromBytes(bytes: ByteArray): Pair<Map<Int, String>, Set<Int>> {
-        if (bytes.isEmpty()) return emptyMap<Int, String>() to emptySet()
+    /**
+     * Pure-Kotlin entry point returning both extracted text and per-page normalized bounding-box layouts.
+     */
+    fun extractAllTextWithLayoutsFromBytes(bytes: ByteArray): Pair<Map<Int, String>, Map<Int, PageTextLayout>> {
+        val triple = extractAllTextWithMetadataFromBytes(bytes)
+        return triple.first to triple.third
+    }
+
+    private fun extractAllTextWithMetadataFromBytes(
+        bytes: ByteArray
+    ): Triple<Map<Int, String>, Set<Int>, Map<Int, PageTextLayout>> {
+        if (bytes.isEmpty()) return Triple(emptyMap(), emptySet(), emptyMap())
         val pageTextMap = linkedMapOf<Int, String>()
         val krutiPages = linkedSetOf<Int>()
+        val pageLayoutMap = linkedMapOf<Int, PageTextLayout>()
 
         try {
             val objects = parseIndirectObjects(bytes)
@@ -133,12 +169,15 @@ object PdfTextExtractor {
                     orderedPageIds.forEachIndexed { pageIdx, pageObjId ->
                         val pageObj = objects[pageObjId] ?: return@forEachIndexed
                         val pageFonts = resolvePageFonts(pageObj, objects, cmapsByObjId)
+                        val geometry = resolvePageGeometry(pageObj, objects)
                         val contentStreamIds = resolvePageContentObjectIds(pageObj, objects)
+                        val contentByteList = mutableListOf<ByteArray>()
                         val sb = StringBuilder()
 
                         for (streamId in contentStreamIds) {
                             val streamObj = objects[streamId] ?: continue
                             val streamBytes = streamObj.decodedStreamBytes ?: streamObj.rawStreamBytes ?: continue
+                            contentByteList.add(streamBytes)
                             val text = extractTextFromContentStream(
                                 contentBytes = streamBytes,
                                 fonts = pageFonts,
@@ -152,11 +191,18 @@ object PdfTextExtractor {
 
                         // Include Form XObjects referenced by the page if any extra text lives there
                         val formXObjects = resolvePageFormXObjectIds(pageObj, objects)
+                        val formLayoutEntries = mutableListOf<Pair<ByteArray, PdfTextBoundsExtractor.PdfFormTransform>>()
                         for (formId in formXObjects) {
                             val formObj = objects[formId] ?: continue
                             val formBytes = formObj.decodedStreamBytes ?: formObj.rawStreamBytes ?: continue
                             val formFonts = resolvePageFonts(formObj, objects, cmapsByObjId)
                                 .ifEmpty { pageFonts }
+                            formLayoutEntries.add(
+                                formBytes to PdfTextBoundsExtractor.PdfFormTransform(
+                                    matrix = parseFormMatrix(formObj.dict),
+                                    fonts = formFonts
+                                )
+                            )
                             val text = extractTextFromContentStream(
                                 contentBytes = formBytes,
                                 fonts = formFonts,
@@ -174,11 +220,24 @@ object PdfTextExtractor {
                             if (pageFonts.values.any { it.isKrutiFont } || KrutiDevConverter.isLikelyKrutiDev(clean)) {
                                 krutiPages.add(pageIdx)
                             }
+                            runCatching {
+                                val layout = PdfTextBoundsExtractor.extractPageLayout(
+                                    pageIndex = pageIdx,
+                                    geometry = geometry,
+                                    contentStreams = contentByteList,
+                                    formStreams = formLayoutEntries,
+                                    fonts = pageFonts,
+                                    fallbackCMap = globalCMap
+                                )
+                                if (layout.spans.isNotEmpty()) {
+                                    pageLayoutMap[pageIdx] = layout
+                                }
+                            }
                         }
                     }
 
                     if (pageTextMap.isNotEmpty()) {
-                        return pageTextMap to krutiPages
+                        return Triple(pageTextMap, krutiPages, pageLayoutMap)
                     }
                 }
 
@@ -207,7 +266,7 @@ object PdfTextExtractor {
                     }
                 }
                 if (pageTextMap.isNotEmpty()) {
-                    return pageTextMap to krutiPages
+                    return Triple(pageTextMap, krutiPages, pageLayoutMap)
                 }
             }
 
@@ -228,7 +287,7 @@ object PdfTextExtractor {
             e.printStackTrace()
         }
 
-        return pageTextMap to krutiPages
+        return Triple(pageTextMap, krutiPages, pageLayoutMap)
     }
 
     suspend fun extractPageText(
@@ -276,17 +335,39 @@ object PdfTextExtractor {
         pageTextMap: Map<Int, String>,
         query: String,
         totalPages: Int = 1
+    ): List<TextSearchMatch> = searchWithBounds(
+        pageTextMap = pageTextMap,
+        pageLayoutMap = emptyMap(),
+        query = query,
+        totalPages = totalPages
+    )
+
+    /**
+     * Searches across all extracted PDF pages (Unicode Hindi, Kruti Dev, English, or any language)
+     * and attaches normalized bounding boxes for each matched occurrence when layout data is available.
+     */
+    fun searchWithBounds(
+        pageTextMap: Map<Int, String>,
+        pageLayoutMap: Map<Int, PageTextLayout>,
+        query: String,
+        totalPages: Int = 1
     ): List<TextSearchMatch> {
         if (!DocumentSearchUtils.isSearchableQuery(query)) return emptyList()
         val results = mutableListOf<TextSearchMatch>()
 
         for ((pageIdx, rawText) in pageTextMap.entries.sortedBy { it.key }) {
-            val text = DocumentSearchUtils.normalizeUnicode(rawText)
+            val layout = pageLayoutMap[pageIdx]
+            val useLayoutText = layout != null && layout.indexedText.isNotBlank() && layout.spans.isNotEmpty()
+            val text = if (useLayoutText) {
+                DocumentSearchUtils.normalizeUnicode(layout!!.indexedText)
+            } else {
+                DocumentSearchUtils.normalizeUnicode(rawText)
+            }
             if (text.isBlank()) continue
             val isPageKruti = KrutiDevConverter.isLikelyKrutiDev(text)
             val pageNum = (pageIdx + 1).coerceAtLeast(1)
             var startIndex = 0
-            val tempSnippets = mutableListOf<String>()
+            val tempMatches = mutableListOf<Pair<String, List<NormalizedTextRect>>>()
 
             while (startIndex < text.length) {
                 val (matchIdx, matchLen) = DocumentSearchUtils.indexOfMultilingual(
@@ -296,6 +377,12 @@ object PdfTextExtractor {
                     assumeKrutiDev = isPageKruti
                 )
                 if (matchIdx < 0 || matchLen <= 0) break
+
+                val rects = if (useLayoutText && layout != null) {
+                    layout.findRectsForRange(matchIdx, matchLen)
+                } else {
+                    emptyList()
+                }
 
                 val snippetStart = (matchIdx - 32).coerceAtLeast(0)
                 val snippetEnd = (matchIdx + matchLen + 40).coerceAtMost(text.length)
@@ -309,18 +396,19 @@ object PdfTextExtractor {
                     readableSnippet +
                     (if (snippetEnd < text.length) "..." else "")
 
-                tempSnippets.add(snippet)
+                tempMatches.add(snippet to rects)
                 startIndex = (matchIdx + matchLen).coerceAtLeast(startIndex + 1)
             }
 
-            tempSnippets.forEachIndexed { occIdx, snippet ->
+            tempMatches.forEachIndexed { occIdx, (snippet, rects) ->
                 results.add(
                     TextSearchMatch(
                         pageIndex = pageIdx,
                         pageNumber = pageNum,
                         matchSnippet = snippet,
                         occurrenceIndex = occIdx + 1,
-                        totalMatchesOnPage = tempSnippets.size
+                        totalMatchesOnPage = tempMatches.size,
+                        highlightRects = rects
                     )
                 )
             }
@@ -755,14 +843,182 @@ object PdfTextExtractor {
             Regex("/Encoding\\s*/MacRomanEncoding").containsMatchIn(fontDict)
         val differences = parseDifferencesArray(encodingDictBody)
 
+        val (widths, defaultWidth) = parseFontWidths(fontDict, objects)
+
         return PdfFontInfo(
             alias = alias,
             baseFont = baseFont,
             cmap = cmap,
             differences = differences,
             isMacRoman = isMacRoman,
-            isKrutiFont = isKruti
+            isKrutiFont = isKruti,
+            widths = widths,
+            defaultWidth = defaultWidth
         )
+    }
+
+    private fun parseFontWidths(
+        fontDict: String,
+        objects: Map<Int, PdfIndirectObject>
+    ): Pair<Map<Int, Float>, Float> {
+        val widths = HashMap<Int, Float>()
+        var defaultWidth = 520f
+
+        // 1. Simple single-byte font: /FirstChar N /Widths [ ... ]
+        val firstChar = Regex("/FirstChar\\s+(\\d+)").find(fontDict)?.groupValues?.get(1)?.toIntOrNull()
+        val widthsArrayBody = extractArrayBody(fontDict, "/Widths", objects)
+        if (firstChar != null && widthsArrayBody != null) {
+            val nums = Regex("[+-]?(?:\\d+\\.?\\d*|\\.\\d+)").findAll(widthsArrayBody)
+                .mapNotNull { it.value.toFloatOrNull() }
+                .toList()
+            nums.forEachIndexed { offset, w ->
+                if (w >= 0f) widths[firstChar + offset] = w
+            }
+        }
+
+        // 2. Type0 / CIDFont descendant: /DescendantFonts [ id 0 R ] -> /DW, /W
+        val descBody = extractArrayBody(fontDict, "/DescendantFonts", objects)
+        if (descBody != null) {
+            val descId = Regex("(\\d+)\\s+\\d+\\s+R").find(descBody)?.groupValues?.get(1)?.toIntOrNull()
+            val descDict = descId?.let { objects[it]?.dict }.orEmpty()
+            if (descDict.isNotBlank()) {
+                Regex("/DW\\s+([+-]?\\d+(?:\\.\\d+)?)").find(descDict)
+                    ?.groupValues?.get(1)?.toFloatOrNull()
+                    ?.let { if (it > 0f) defaultWidth = it }
+
+                val wBody = extractArrayBody(descDict, "/W", objects)
+                if (wBody != null) {
+                    parseCidWidthsArray(wBody, widths)
+                }
+            }
+        }
+
+        return widths to defaultWidth
+    }
+
+    private fun parseCidWidthsArray(wBody: String, out: MutableMap<Int, Float>) {
+        var i = 0
+        val tokens = mutableListOf<String>()
+        while (i < wBody.length) {
+            val c = wBody[i]
+            when {
+                c.isWhitespace() -> i++
+                c == '[' || c == ']' -> { tokens.add(c.toString()); i++ }
+                else -> {
+                    var end = i
+                    while (end < wBody.length && !wBody[end].isWhitespace() && wBody[end] != '[' && wBody[end] != ']') {
+                        end++
+                    }
+                    tokens.add(wBody.substring(i, end))
+                    i = end
+                }
+            }
+        }
+
+        var idx = 0
+        while (idx < tokens.size) {
+            val startCid = tokens[idx].toIntOrNull() ?: break
+            idx++
+            if (idx >= tokens.size) break
+            if (tokens[idx] == "[") {
+                idx++
+                var cid = startCid
+                while (idx < tokens.size && tokens[idx] != "]") {
+                    tokens[idx].toFloatOrNull()?.let { if (it >= 0f) out[cid] = it }
+                    cid++
+                    idx++
+                }
+                if (idx < tokens.size && tokens[idx] == "]") idx++
+            } else {
+                val endCid = tokens[idx].toIntOrNull() ?: break
+                val width = tokens.getOrNull(idx + 1)?.toFloatOrNull() ?: break
+                if (endCid >= startCid && endCid - startCid <= 4096 && width >= 0f) {
+                    for (cid in startCid..endCid) {
+                        out[cid] = width
+                    }
+                }
+                idx += 2
+            }
+        }
+    }
+
+    private fun extractArrayBody(
+        dict: String,
+        key: String,
+        objects: Map<Int, PdfIndirectObject>
+    ): String? {
+        val escaped = Regex.escape(key)
+        val inline = Regex("$escaped\\s*\\[([\\s\\S]*?)\\]").find(dict)
+        if (inline != null) return inline.groupValues[1]
+        val ref = Regex("$escaped\\s+(\\d+)\\s+\\d+\\s+R").find(dict)
+        if (ref != null) {
+            val objId = ref.groupValues[1].toIntOrNull() ?: return null
+            val target = objects[objId]?.dict ?: return null
+            val inner = Regex("\\[([\\s\\S]*?)\\]").find(target)
+            return inner?.groupValues?.get(1)
+        }
+        return null
+    }
+
+    private fun resolvePageGeometry(
+        pageObj: PdfIndirectObject,
+        objects: Map<Int, PdfIndirectObject>
+    ): PdfPageGeometry {
+        var box: PdfBox? = null
+        var rotate: Int? = null
+        var current: PdfIndirectObject? = pageObj
+        val visited = HashSet<Int>()
+        var depth = 0
+        while (current != null && depth < 12 && visited.add(current.id)) {
+            if (box == null) {
+                box = parsePdfBox(current.dict, "/CropBox", objects)
+                    ?: parsePdfBox(current.dict, "/MediaBox", objects)
+            }
+            if (rotate == null) {
+                rotate = Regex("/Rotate\\s+(-?\\d+)").find(current.dict)
+                    ?.groupValues?.get(1)?.toIntOrNull()
+            }
+            if (box != null && rotate != null) break
+            val parentId = Regex("/Parent\\s+(\\d+)\\s+\\d+\\s+R")
+                .find(current.dict)?.groupValues?.get(1)?.toIntOrNull()
+            current = parentId?.let { objects[it] }
+            depth++
+        }
+        return PdfPageGeometry(
+            box = box ?: PdfBox(0f, 0f, 612f, 792f),
+            rotateDegrees = rotate ?: 0
+        )
+    }
+
+    private fun parsePdfBox(
+        dict: String,
+        key: String,
+        objects: Map<Int, PdfIndirectObject>
+    ): PdfBox? {
+        val body = extractArrayBody(dict, key, objects) ?: return null
+        val nums = Regex("[+-]?(?:\\d+\\.?\\d*|\\.\\d+)").findAll(body)
+            .mapNotNull { it.value.toFloatOrNull() }
+            .toList()
+        if (nums.size < 4) return null
+        val x0 = minOf(nums[0], nums[2])
+        val y0 = minOf(nums[1], nums[3])
+        val x1 = maxOf(nums[0], nums[2])
+        val y1 = maxOf(nums[1], nums[3])
+        if (x1 - x0 <= 1f || y1 - y0 <= 1f) return null
+        return PdfBox(x0, y0, x1, y1)
+    }
+
+    private fun parseFormMatrix(formDict: String): FloatArray {
+        val match = Regex("/Matrix\\s*\\[([\\s\\S]*?)\\]").find(formDict)
+            ?: return floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f)
+        val nums = Regex("[+-]?(?:\\d+\\.?\\d*|\\.\\d+)").findAll(match.groupValues[1])
+            .mapNotNull { it.value.toFloatOrNull() }
+            .toList()
+        return if (nums.size >= 6) {
+            floatArrayOf(nums[0], nums[1], nums[2], nums[3], nums[4], nums[5])
+        } else {
+            floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f)
+        }
     }
 
     private fun resolveEncodingDict(fontDict: String, objects: Map<Int, PdfIndirectObject>): String {
@@ -1160,6 +1416,21 @@ object PdfTextExtractor {
         }
         return sb.toString() to i
     }
+
+    internal fun readPdfLiteralStringBytesInternal(content: String, openParenIdx: Int): Pair<ByteArray, Int> =
+        readPdfLiteralStringBytes(content, openParenIdx)
+
+    internal fun decodeLiteralBytesInternal(
+        rawBytes: ByteArray,
+        fontInfo: PdfFontInfo?,
+        cmap: PdfToUnicodeCMap?
+    ): String = decodeLiteralBytes(rawBytes, fontInfo, cmap)
+
+    internal fun decodeHexStringInternal(
+        rawHex: String,
+        fontInfo: PdfFontInfo?,
+        cmap: PdfToUnicodeCMap?
+    ): String = decodeHexString(rawHex, fontInfo, cmap)
 
     private fun readPdfLiteralStringBytes(content: String, openParenIdx: Int): Pair<ByteArray, Int> {
         val out = ArrayList<Byte>()

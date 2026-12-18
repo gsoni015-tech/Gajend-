@@ -871,6 +871,71 @@ class ExampleUnitTest {
   }
 
   @Test
+  fun pdfTextBoundsExtractor_returnsAccurateWordBoxesAndHandlesRotation() {
+    val cmapContent = """
+      begincmap
+      beginbfchar
+      <0001> <092D>
+      <0002> <093E>
+      <0003> <0930>
+      <0004> <0924>
+      endbfchar
+      endcmap
+    """.trimIndent()
+
+    val page1Stream = """
+      BT
+      /F1 12 Tf
+      1 0 0 1 50 700 Tm
+      (Total invoice amount due) Tj
+      1 0 0 1 50 120 Tm
+      <0001000200030004> Tj
+      ET
+    """.trimIndent()
+
+    val page2Stream = "BT /F1 12 Tf 1 0 0 1 100 650 Tm (TargetWord) Tj ET"
+
+    val syntheticPdf = buildString {
+      append("%PDF-1.4\n")
+      append("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n")
+      append("2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 600 800] >> endobj\n")
+      append("3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >> endobj\n")
+      append("4 0 obj << /Type /Page /Parent 2 0 R /Rotate 90 /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >> endobj\n")
+      append("5 0 obj << /Length ${page1Stream.length} >>\nstream\n$page1Stream\nendstream\nendobj\n")
+      append("6 0 obj << /Length ${page2Stream.length} >>\nstream\n$page2Stream\nendstream\nendobj\n")
+      append("7 0 obj << /Type /Font /Subtype /Type0 /ToUnicode 8 0 R >> endobj\n")
+      append("8 0 obj << /Length ${cmapContent.length} >>\nstream\n$cmapContent\nendstream\nendobj\n")
+      append("%%EOF")
+    }.toByteArray(Charsets.ISO_8859_1)
+
+    val (texts, layouts) = com.example.pdf.text.PdfTextExtractor.extractAllTextWithLayoutsFromBytes(syntheticPdf)
+    assertEquals(2, texts.size)
+    assertEquals(2, layouts.size)
+
+    val invoiceMatch = com.example.pdf.text.PdfTextExtractor.searchWithBounds(texts, layouts, "invoice", 2)
+    assertEquals(1, invoiceMatch.size)
+    val invoiceRect = invoiceMatch.first().highlightRects.single()
+    assertTrue("invoice box should be near top of page 1", invoiceRect.top in 0.05f..0.2f)
+    assertTrue("invoice box should start right of line margin", invoiceRect.left > 0.1f)
+    assertTrue("invoice box should be valid width", invoiceRect.width in 0.03f..0.2f)
+
+    val fullLineMatch = com.example.pdf.text.PdfTextExtractor.searchWithBounds(texts, layouts, "Total invoice amount due", 2)
+    val fullLineRect = fullLineMatch.first().highlightRects.single()
+    assertTrue("word highlight box should be narrower than entire line", invoiceRect.width < fullLineRect.width)
+
+    val hindiMatch = com.example.pdf.text.PdfTextExtractor.searchWithBounds(texts, layouts, "भारत", 2)
+    assertEquals(1, hindiMatch.size)
+    val hindiRect = hindiMatch.first().highlightRects.single()
+    assertTrue("Hindi match near bottom should have larger top than invoice", hindiRect.top > invoiceRect.top + 0.5f)
+
+    val rotatedMatch = com.example.pdf.text.PdfTextExtractor.searchWithBounds(texts, layouts, "TargetWord", 2)
+    assertEquals(1, rotatedMatch.size)
+    assertEquals(2, rotatedMatch.first().pageNumber)
+    val rotatedRect = rotatedMatch.first().highlightRects.single()
+    assertTrue("Rotate 90 moves top (y=650/800) to right side of page", rotatedRect.left > 0.7f)
+  }
+
+  @Test
   fun documentType_resolvesPdfWordExcelPowerPointAndTextExtensions() {
     assertEquals(
       com.example.data.local.DocumentType.PDF,

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
@@ -52,6 +53,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -145,7 +148,7 @@ fun PdfSearchResultsListOverlay(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = current.matchSnippet,
+                                text = highlightSearchSnippet(current.matchSnippet, query, isActive = true),
                                 color = Color.White,
                                 fontSize = 12.sp,
                                 maxLines = 1,
@@ -178,8 +181,7 @@ fun PdfSearchResultsListOverlay(
                                 .padding(top = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            items(matches.take(80)) { match ->
-                                val idx = matches.indexOf(match)
+                            itemsIndexed(matches.take(80)) { idx, match ->
                                 val isActive = idx == currentMatchIndex
                                 Row(
                                     modifier = Modifier
@@ -190,7 +192,8 @@ fun PdfSearchResultsListOverlay(
                                             onSelectMatch(idx)
                                             isExpanded = false
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                        .testTag("pdf_search_result_item_$idx"),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Surface(
@@ -207,7 +210,7 @@ fun PdfSearchResultsListOverlay(
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = match.matchSnippet,
+                                        text = highlightSearchSnippet(match.matchSnippet, query, isActive = isActive),
                                         color = Color(0xFFE2E8F0),
                                         fontSize = 11.5.sp,
                                         maxLines = 2,
@@ -645,6 +648,24 @@ fun AllSavedBookmarksDialog(
             }
         }
     )
+}
+
+private fun highlightSearchSnippet(snippet: String, query: String, isActive: Boolean) = buildAnnotatedString {
+    append(snippet)
+    if (!DocumentSearchUtils.isSearchableQuery(query)) return@buildAnnotatedString
+    val (idx, len) = DocumentSearchUtils.indexOfMultilingual(snippet, query)
+    if (idx >= 0 && len > 0) {
+        val end = (idx + len).coerceAtMost(snippet.length)
+        addStyle(
+            style = SpanStyle(
+                background = if (isActive) Color(0xFFFBBF24) else Color(0xFFFDE047).copy(alpha = 0.78f),
+                color = Color(0xFF0F172A),
+                fontWeight = FontWeight.Bold
+            ),
+            start = idx,
+            end = end
+        )
+    }
 }
 
 private fun formatBookmarkDate(timestamp: Long): String {

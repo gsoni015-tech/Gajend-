@@ -36,7 +36,9 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.TextFields
+import com.example.pdf.text.NormalizedTextRect
 import com.example.pdf.text.PageTextContent
+import com.example.pdf.text.PageTextLayout
 import com.example.pdf.text.PdfTextExtractor
 import com.example.pdf.text.TextSearchMatch
 import com.example.ui.components.DocumentLongPressSheet
@@ -166,11 +168,14 @@ fun PdfViewerScreen(
     var targetPageToJump by remember(entity.path) {
         mutableStateOf<Int?>(if (initialPage > 1) initialPage else null)
     }
+    var targetPageJumpTrigger by remember(entity.path) { mutableIntStateOf(0) }
+    var targetPageScrollFractionY by remember(entity.path) { mutableStateOf<Float?>(null) }
 
     val coroutineScope = rememberCoroutineScope()
     var isSearchActive by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var allPdfTextMap by remember(entity.path) { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var allPdfTextLayoutMap by remember(entity.path) { mutableStateOf<Map<Int, PageTextLayout>>(emptyMap()) }
     var isIndexingPdfText by remember(entity.path) { mutableStateOf(false) }
     var searchMatches by remember { mutableStateOf<List<TextSearchMatch>>(emptyList()) }
     var currentMatchIndex by remember { mutableIntStateOf(0) }
@@ -183,11 +188,36 @@ fun PdfViewerScreen(
 
     var showBookmarksSheet by remember { mutableStateOf(false) }
 
+    val jumpToMatch: (TextSearchMatch) -> Unit = { match ->
+        targetPageToJump = match.pageNumber
+        targetPageScrollFractionY = match.highlightRects.firstOrNull()?.centerY
+        targetPageJumpTrigger++
+        currentPage = match.pageNumber
+    }
+
+    val searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = remember(searchMatches, isSearchActive) {
+        if (!isSearchActive || searchMatches.isEmpty()) {
+            emptyMap()
+        } else {
+            val map = HashMap<Int, MutableList<NormalizedTextRect>>()
+            for (match in searchMatches) {
+                if (match.highlightRects.isNotEmpty()) {
+                    map.getOrPut(match.pageIndex) { mutableListOf() }.addAll(match.highlightRects)
+                }
+            }
+            map
+        }
+    }
+
+    val activeSearchMatch = if (isSearchActive) searchMatches.getOrNull(currentMatchIndex) else null
+
     LaunchedEffect(file.absolutePath, isSearchActive, showExtractDialog) {
         if ((isSearchActive || showExtractDialog) && allPdfTextMap.isEmpty()) {
             isIndexingPdfText = true
             try {
-                allPdfTextMap = PdfTextExtractor.extractAllText(file, context, entity.uriString)
+                val (textMap, layoutMap) = PdfTextExtractor.extractAllTextWithLayouts(file, context, entity.uriString)
+                allPdfTextMap = textMap
+                allPdfTextLayoutMap = layoutMap
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
@@ -196,18 +226,23 @@ fun PdfViewerScreen(
         }
     }
 
-    LaunchedEffect(searchQuery, allPdfTextMap) {
+    LaunchedEffect(searchQuery, allPdfTextMap, allPdfTextLayoutMap) {
         if (DocumentSearchUtils.isSearchableQuery(searchQuery)) {
-            val matches = PdfTextExtractor.search(allPdfTextMap, searchQuery, totalPages)
+            val matches = PdfTextExtractor.searchWithBounds(
+                pageTextMap = allPdfTextMap,
+                pageLayoutMap = allPdfTextLayoutMap,
+                query = searchQuery,
+                totalPages = totalPages
+            )
             searchMatches = matches
             currentMatchIndex = 0
             if (matches.isNotEmpty()) {
-                targetPageToJump = matches[0].pageNumber
-                currentPage = matches[0].pageNumber
+                jumpToMatch(matches[0])
             }
         } else {
             searchMatches = emptyList()
             currentMatchIndex = 0
+            targetPageScrollFractionY = null
         }
     }
 
@@ -360,9 +395,7 @@ fun PdfViewerScreen(
                                     onClick = {
                                         if (searchMatches.isNotEmpty()) {
                                             currentMatchIndex = if (currentMatchIndex > 0) currentMatchIndex - 1 else searchMatches.size - 1
-                                            val match = searchMatches[currentMatchIndex]
-                                            targetPageToJump = match.pageNumber
-                                            currentPage = match.pageNumber
+                                            jumpToMatch(searchMatches[currentMatchIndex])
                                         }
                                     },
                                     modifier = Modifier.size(32.dp)
@@ -379,9 +412,7 @@ fun PdfViewerScreen(
                                     onClick = {
                                         if (searchMatches.isNotEmpty()) {
                                             currentMatchIndex = (currentMatchIndex + 1) % searchMatches.size
-                                            val match = searchMatches[currentMatchIndex]
-                                            targetPageToJump = match.pageNumber
-                                            currentPage = match.pageNumber
+                                            jumpToMatch(searchMatches[currentMatchIndex])
                                         }
                                     },
                                     modifier = Modifier.size(32.dp)
@@ -662,6 +693,11 @@ fun PdfViewerScreen(
                 scrollMode = PdfViewerScrollMode.CONTINUOUS_VERTICAL,
                 readerTheme = readerTheme,
                 targetPage = targetPageToJump,
+                targetPageJumpTrigger = targetPageJumpTrigger,
+                targetPageScrollFractionY = targetPageScrollFractionY,
+                searchHighlightsByPage = searchHighlightsByPage,
+                activeSearchHighlightPageIndex = activeSearchMatch?.pageIndex,
+                activeSearchHighlightRects = activeSearchMatch?.highlightRects.orEmpty(),
                 showThumbnailBottomSheet = showThumbnailBottomSheet,
                 showThumbnailDrawer = showThumbnailDrawer,
                 showThumbnailStrip = showThumbnailStrip,
@@ -671,6 +707,8 @@ fun PdfViewerScreen(
                 onCloseThumbnailStrip = { showThumbnailStrip = false },
                 onThumbnailPageSelected = { page ->
                     targetPageToJump = page
+                    targetPageScrollFractionY = null
+                    targetPageJumpTrigger++
                     currentPage = page
                 },
                 onPagePillClick = { showThumbnailBottomSheet = true },
@@ -696,8 +734,7 @@ fun PdfViewerScreen(
                     onSelectMatch = { idx ->
                         val match = searchMatches.getOrNull(idx) ?: return@PdfSearchResultsListOverlay
                         currentMatchIndex = idx
-                        targetPageToJump = match.pageNumber
-                        currentPage = match.pageNumber
+                        jumpToMatch(match)
                     },
                     modifier = Modifier.align(Alignment.TopCenter)
                 )
@@ -719,6 +756,8 @@ fun PdfViewerScreen(
         },
         onJumpToPage = { page ->
             targetPageToJump = page
+            targetPageScrollFractionY = null
+            targetPageJumpTrigger++
             currentPage = page
         },
         onDismiss = { showBookmarksSheet = false }
@@ -787,6 +826,8 @@ fun PdfViewerScreen(
                         val target = inputPageText.toIntOrNull() ?: sliderValue.toInt()
                         val clamped = target.coerceIn(1, totalPages)
                         targetPageToJump = clamped
+                        targetPageScrollFractionY = null
+                        targetPageJumpTrigger++
                         showGoToPageDialog = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)

@@ -5,6 +5,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -16,6 +17,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -68,11 +70,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
@@ -89,6 +96,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.pdf.render.PdfRenderEngine
+import com.example.pdf.text.NormalizedTextRect
 import com.example.ui.viewmodel.ReaderThemeMode
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -124,6 +132,11 @@ fun ComposePdfViewer(
     scrollMode: PdfViewerScrollMode = PdfViewerScrollMode.CONTINUOUS_VERTICAL,
     readerTheme: ReaderThemeMode = ReaderThemeMode.LIGHT,
     targetPage: Int? = null,
+    targetPageJumpTrigger: Int = 0,
+    targetPageScrollFractionY: Float? = null,
+    searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = emptyMap(),
+    activeSearchHighlightPageIndex: Int? = null,
+    activeSearchHighlightRects: List<NormalizedTextRect> = emptyList(),
     showThumbnailBottomSheet: Boolean = false,
     showThumbnailDrawer: Boolean = false,
     showThumbnailStrip: Boolean = false,
@@ -231,13 +244,21 @@ fun ComposePdfViewer(
         onPageChanged(page, total)
     }
 
+    val isDarkTheme = readerTheme == ReaderThemeMode.DARK
+
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         if (scrollMode == PdfViewerScrollMode.CONTINUOUS_VERTICAL) {
             ContinuousVerticalViewer(
                 renderEngine = renderEngine!!,
                 pageCount = pageCount,
                 colorFilter = colorFilter,
+                isDarkTheme = isDarkTheme,
                 targetPage = targetPage,
+                targetPageJumpTrigger = targetPageJumpTrigger,
+                targetPageScrollFractionY = targetPageScrollFractionY,
+                searchHighlightsByPage = searchHighlightsByPage,
+                activeSearchHighlightPageIndex = activeSearchHighlightPageIndex,
+                activeSearchHighlightRects = activeSearchHighlightRects,
                 isPageLocked = isPageLocked,
                 onPageLongPress = onPageLongPress,
                 onPagePillClick = onPagePillClick,
@@ -248,7 +269,12 @@ fun ComposePdfViewer(
                 renderEngine = renderEngine!!,
                 pageCount = pageCount,
                 colorFilter = colorFilter,
+                isDarkTheme = isDarkTheme,
                 targetPage = targetPage,
+                targetPageJumpTrigger = targetPageJumpTrigger,
+                searchHighlightsByPage = searchHighlightsByPage,
+                activeSearchHighlightPageIndex = activeSearchHighlightPageIndex,
+                activeSearchHighlightRects = activeSearchHighlightRects,
                 isPageLocked = isPageLocked,
                 onPageLongPress = onPageLongPress,
                 onPagePillClick = onPagePillClick,
@@ -1068,7 +1094,13 @@ private fun ContinuousVerticalViewer(
     renderEngine: PdfRenderEngine,
     pageCount: Int,
     colorFilter: ColorFilter?,
+    isDarkTheme: Boolean = false,
     targetPage: Int? = null,
+    targetPageJumpTrigger: Int = 0,
+    targetPageScrollFractionY: Float? = null,
+    searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = emptyMap(),
+    activeSearchHighlightPageIndex: Int? = null,
+    activeSearchHighlightRects: List<NormalizedTextRect> = emptyList(),
     isPageLocked: Boolean = false,
     onPageLongPress: (Int) -> Unit = {},
     onPagePillClick: () -> Unit = {},
@@ -1077,9 +1109,23 @@ private fun ContinuousVerticalViewer(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
-    LaunchedEffect(targetPage) {
+    LaunchedEffect(targetPage, targetPageJumpTrigger) {
         if (targetPage != null && targetPage in 1..pageCount) {
-            listState.scrollToItem(targetPage - 1)
+            val pageIdx = targetPage - 1
+            listState.scrollToItem(pageIdx)
+            val focusFracY = targetPageScrollFractionY
+            if (focusFracY != null && focusFracY > 0.08f) {
+                // Wait one layout pass so the target page height is known, then center the matched word
+                androidx.compose.runtime.withFrameNanos { }
+                val itemInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == pageIdx }
+                if (itemInfo != null && itemInfo.size > 0) {
+                    val viewportH = listState.layoutInfo.viewportSize.height
+                    val wordY = (itemInfo.size * focusFracY).roundToInt()
+                    val desiredOffset = (wordY - (viewportH * 0.34f).roundToInt())
+                        .coerceIn(0, (itemInfo.size - viewportH / 3).coerceAtLeast(0))
+                    listState.scrollToItem(pageIdx, desiredOffset)
+                }
+            }
         }
     }
 
@@ -1137,10 +1183,19 @@ private fun ContinuousVerticalViewer(
                     key = { it },
                     contentType = { "pdf_page" }
                 ) { index ->
+                    val pageActiveRects = if (activeSearchHighlightPageIndex == index) {
+                        activeSearchHighlightRects
+                    } else {
+                        emptyList()
+                    }
                     PdfPageItem(
                         renderEngine = renderEngine,
                         pageIndex = index,
-                        colorFilter = colorFilter
+                        colorFilter = colorFilter,
+                        isDarkTheme = isDarkTheme,
+                        highlightRects = searchHighlightsByPage[index].orEmpty(),
+                        activeHighlightRects = pageActiveRects,
+                        activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                 }
@@ -1189,7 +1244,12 @@ private fun PagedHorizontalViewer(
     renderEngine: PdfRenderEngine,
     pageCount: Int,
     colorFilter: ColorFilter?,
+    isDarkTheme: Boolean = false,
     targetPage: Int? = null,
+    targetPageJumpTrigger: Int = 0,
+    searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = emptyMap(),
+    activeSearchHighlightPageIndex: Int? = null,
+    activeSearchHighlightRects: List<NormalizedTextRect> = emptyList(),
     isPageLocked: Boolean = false,
     onPageLongPress: (Int) -> Unit = {},
     onPagePillClick: () -> Unit = {},
@@ -1198,7 +1258,7 @@ private fun PagedHorizontalViewer(
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { pageCount })
     val coroutineScope = rememberCoroutineScope()
 
-    LaunchedEffect(targetPage) {
+    LaunchedEffect(targetPage, targetPageJumpTrigger) {
         if (targetPage != null && targetPage in 1..pageCount) {
             pagerState.scrollToPage(targetPage - 1)
         }
@@ -1244,10 +1304,19 @@ private fun PagedHorizontalViewer(
                         .padding(6.dp),
                     contentAlignment = Alignment.Center
                 ) {
+                    val pageActiveRects = if (activeSearchHighlightPageIndex == pageIndex) {
+                        activeSearchHighlightRects
+                    } else {
+                        emptyList()
+                    }
                     PdfPageItem(
                         renderEngine = renderEngine,
                         pageIndex = pageIndex,
-                        colorFilter = colorFilter
+                        colorFilter = colorFilter,
+                        isDarkTheme = isDarkTheme,
+                        highlightRects = searchHighlightsByPage[pageIndex].orEmpty(),
+                        activeHighlightRects = pageActiveRects,
+                        activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0
                     )
                 }
             }
@@ -1355,7 +1424,11 @@ fun PdfPageItem(
     renderEngine: PdfRenderEngine,
     pageIndex: Int,
     colorFilter: ColorFilter?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isDarkTheme: Boolean = false,
+    highlightRects: List<NormalizedTextRect> = emptyList(),
+    activeHighlightRects: List<NormalizedTextRect> = emptyList(),
+    activePulseKey: Int = 0
 ) {
     var bitmap by remember(renderEngine, pageIndex) {
         mutableStateOf(
@@ -1387,6 +1460,21 @@ fun PdfPageItem(
         }
     }
 
+    val pulseProgress = remember { Animatable(0f) }
+    LaunchedEffect(activeHighlightRects, activePulseKey) {
+        if (activeHighlightRects.isNotEmpty()) {
+            pulseProgress.snapTo(1f)
+            pulseProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 900, easing = FastOutSlowInEasing)
+            )
+        } else {
+            pulseProgress.snapTo(0f)
+        }
+    }
+
+    val hasHighlights = highlightRects.isNotEmpty() || activeHighlightRects.isNotEmpty()
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -1401,13 +1489,116 @@ fun PdfPageItem(
         val currentBitmap = bitmap
         if (currentBitmap != null) {
             val imageBitmap = remember(currentBitmap) { currentBitmap.asImageBitmap() }
-            Image(
-                bitmap = imageBitmap,
-                contentDescription = "Page ${pageIndex + 1}",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit,
-                colorFilter = colorFilter
-            )
+            val layerModifier = if (hasHighlights && !isDarkTheme) {
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+            } else {
+                Modifier.fillMaxSize()
+            }
+            Box(modifier = layerModifier) {
+                Image(
+                    bitmap = imageBitmap,
+                    contentDescription = "Page ${pageIndex + 1}",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit,
+                    colorFilter = colorFilter
+                )
+
+                if (hasHighlights) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val bmpW = imageBitmap.width.toFloat().coerceAtLeast(1f)
+                        val bmpH = imageBitmap.height.toFloat().coerceAtLeast(1f)
+                        val scale = minOf(size.width / bmpW, size.height / bmpH)
+                        val drawW = bmpW * scale
+                        val drawH = bmpH * scale
+                        val offsetX = (size.width - drawW) * 0.5f
+                        val offsetY = (size.height - drawH) * 0.5f
+
+                        val padX = (drawW * 0.0045f).coerceIn(2f, 8f)
+                        val padY = (drawH * 0.0022f).coerceIn(1.5f, 6f)
+                        val corner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                        val activeStrokePx = 2.dp.toPx()
+                        val passiveStrokePx = 1.dp.toPx()
+                        val pulse = pulseProgress.value
+
+                        fun toCanvasRect(norm: NormalizedTextRect, extraPad: Float = 0f): Pair<Offset, Size> {
+                            val l = (offsetX + norm.left * drawW - padX - extraPad).coerceAtLeast(offsetX)
+                            val t = (offsetY + norm.top * drawH - padY - extraPad).coerceAtLeast(offsetY)
+                            val r = (offsetX + norm.right * drawW + padX + extraPad).coerceAtMost(offsetX + drawW)
+                            val b = (offsetY + norm.bottom * drawH + padY + extraPad).coerceAtMost(offsetY + drawH)
+                            return Offset(l, t) to Size((r - l).coerceAtLeast(1f), (b - t).coerceAtLeast(1f))
+                        }
+
+                        // 1. All other matches on this page: soft highlighter fill behind dark text
+                        for (rect in highlightRects) {
+                            if (!rect.isValid()) continue
+                            val (pos, boxSize) = toCanvasRect(rect)
+                            drawRoundRect(
+                                color = if (isDarkTheme) {
+                                    Color(0xFFFDE047).copy(alpha = 0.24f)
+                                } else {
+                                    Color(0xFFFEF08A)
+                                },
+                                topLeft = pos,
+                                size = boxSize,
+                                cornerRadius = corner,
+                                blendMode = if (isDarkTheme) BlendMode.SrcOver else BlendMode.Multiply
+                            )
+                            drawRoundRect(
+                                color = if (isDarkTheme) {
+                                    Color(0xFFFDE047).copy(alpha = 0.5f)
+                                } else {
+                                    Color(0xFFEAB308).copy(alpha = 0.45f)
+                                },
+                                topLeft = pos,
+                                size = boxSize,
+                                cornerRadius = corner,
+                                style = Stroke(width = passiveStrokePx)
+                            )
+                        }
+
+                        // 2. Active selected match: vibrant amber highlight + crisp bounding box + subtle pulse ring
+                        for (rect in activeHighlightRects) {
+                            if (!rect.isValid()) continue
+                            val (pos, boxSize) = toCanvasRect(rect)
+                            if (pulse > 0.01f) {
+                                val expand = pulse * 6.dp.toPx()
+                                val (ringPos, ringSize) = toCanvasRect(rect, extraPad = expand)
+                                drawRoundRect(
+                                    color = if (isDarkTheme) {
+                                        Color(0xFF38BDF8).copy(alpha = pulse * 0.7f)
+                                    } else {
+                                        Color(0xFFEA580C).copy(alpha = pulse * 0.55f)
+                                    },
+                                    topLeft = ringPos,
+                                    size = ringSize,
+                                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                                    style = Stroke(width = 2.dp.toPx())
+                                )
+                            }
+                            drawRoundRect(
+                                color = if (isDarkTheme) {
+                                    Color(0xFF38BDF8).copy(alpha = 0.36f)
+                                } else {
+                                    Color(0xFFFCD34D)
+                                },
+                                topLeft = pos,
+                                size = boxSize,
+                                cornerRadius = corner,
+                                blendMode = if (isDarkTheme) BlendMode.SrcOver else BlendMode.Multiply
+                            )
+                            drawRoundRect(
+                                color = if (isDarkTheme) Color(0xFF38BDF8) else Color(0xFFEA580C),
+                                topLeft = pos,
+                                size = boxSize,
+                                cornerRadius = corner,
+                                style = Stroke(width = activeStrokePx)
+                            )
+                        }
+                    }
+                }
+            }
         } else {
             Box(
                 modifier = Modifier
