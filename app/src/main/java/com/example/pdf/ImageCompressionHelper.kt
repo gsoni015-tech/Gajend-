@@ -1,7 +1,9 @@
 package com.example.pdf
 
+import android.app.RecoverableSecurityException
 import android.content.ContentValues
 import android.content.Context
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -12,6 +14,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
@@ -26,6 +29,9 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 object ImageCompressionHelper {
+
+    private const val MAX_ORIGINAL_DECODE_DIMENSION = 4096
+    private const val PREVIEW_MAX_DIMENSION = 384
 
     enum class OutputFormat(
         val label: String,
@@ -82,6 +88,7 @@ object ImageCompressionHelper {
     )
 
     data class CompressedImageItem(
+        val originalUri: Uri,
         val originalName: String,
         val outputFileName: String,
         val originalSizeBytes: Long,
@@ -92,7 +99,9 @@ object ImageCompressionHelper {
         val compressedHeight: Int,
         val percentageSaved: Int,
         val savedUri: Uri,
-        val mimeType: String
+        val mimeType: String,
+        val originalPreviewBitmap: Bitmap? = null,
+        val compressedPreviewBitmap: Bitmap? = null
     )
 
     data class ImageCompressionBatchResult(
@@ -103,6 +112,22 @@ object ImageCompressionHelper {
         val displayLocation: String,
         val previewBitmap: Bitmap? = null
     )
+
+    sealed class DeleteOriginalsOutcome {
+        data class DeletedAll(val deletedCount: Int) : DeleteOriginalsOutcome()
+        data class NeedsSystemApproval(
+            val intentSender: IntentSender,
+            val pendingMediaUris: List<Uri>,
+            val alreadyDeletedCount: Int,
+            val remainingDocUris: List<Uri>,
+            val remainingFiles: List<File>
+        ) : DeleteOriginalsOutcome()
+        data class CompletedWithInfo(
+            val deletedCount: Int,
+            val failedCount: Int,
+            val message: String
+        ) : DeleteOriginalsOutcome()
+    }
 
     const val DISPLAY_LOCATION = "Pictures/NarayaniPDF/Compressed"
 
@@ -201,7 +226,7 @@ object ImageCompressionHelper {
                 resolver.openInputStream(uri)?.use { stream ->
                     BitmapFactory.decodeStream(stream, null, bounds)
                 }
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
 
             val exifRotation = readExifRotationDegrees(context, uri)
             val rawW = bounds.outWidth.coerceAtLeast(0)
@@ -233,9 +258,10 @@ object ImageCompressionHelper {
                 previewBmp = decodeSampledOrientedBitmap(
                     context = context,
                     uri = uri,
-                    targetMaxWidth = 512,
-                    targetMaxHeight = 512,
-                    rotationDegrees = exifRotation
+                    targetMaxWidth = PREVIEW_MAX_DIMENSION,
+                    targetMaxHeight = PREVIEW_MAX_DIMENSION,
+                    rotationDegrees = exifRotation,
+                    preferredConfig = Bitmap.Config.RGB_565
                 )
             }
         }
@@ -258,131 +284,185 @@ object ImageCompressionHelper {
         val compressedItems = mutableListOf<CompressedImageItem>()
         var totalOriginal = 0L
         var totalCompressed = 0L
-        var firstPreview: Bitmap? = null
         val timestampSuffix = (System.currentTimeMillis() % 100_000L)
 
         for ((index, uri) in uris.withIndex()) {
-            val (rawName, queriedSize) = queryDisplayNameAndSize(context, uri, index + 1)
-            val originalSize = if (queriedSize > 0L) queriedSize else measureUriBytes(context, uri)
-            val rotation = readExifRotationDegrees(context, uri)
-
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             try {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, bounds)
+                val (rawName, queriedSize) = queryDisplayNameAndSize(context, uri, index + 1)
+                val originalSize = if (queriedSize > 0L) queriedSize else measureUriBytes(context, uri)
+                val rotation = readExifRotationDegrees(context, uri)
+
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, bounds)
+                    }
+                } catch (_: Throwable) {}
+
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    onProgress?.invoke(index + 1, uris.size)
+                    continue
                 }
-            } catch (_: Exception) {}
 
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                onProgress?.invoke(index + 1, uris.size)
-                continue
-            }
+                val rawOrientedW = if (rotation == 90 || rotation == 270) bounds.outHeight else bounds.outWidth
+                val rawOrientedH = if (rotation == 90 || rotation == 270) bounds.outWidth else bounds.outHeight
 
-            val rawOrientedW = if (rotation == 90 || rotation == 270) bounds.outHeight else bounds.outWidth
-            val rawOrientedH = if (rotation == 90 || rotation == 270) bounds.outWidth else bounds.outHeight
-
-            val (desiredW, desiredH) = computeTargetDimensions(
-                srcWidth = rawOrientedW,
-                srcHeight = rawOrientedH,
-                resolutionOption = config.resolutionOption
-            )
-
-            val decoded = decodeSampledOrientedBitmap(
-                context = context,
-                uri = uri,
-                targetMaxWidth = desiredW,
-                targetMaxHeight = desiredH,
-                rotationDegrees = rotation
-            )
-            if (decoded == null) {
-                onProgress?.invoke(index + 1, uris.size)
-                continue
-            }
-
-            val resized = if (decoded.width > desiredW || decoded.height > desiredH) {
-                val ratio = minOf(
-                    desiredW.toFloat() / decoded.width.toFloat(),
-                    desiredH.toFloat() / decoded.height.toFloat()
+                val (rawDesiredW, rawDesiredH) = computeTargetDimensions(
+                    srcWidth = rawOrientedW,
+                    srcHeight = rawOrientedH,
+                    resolutionOption = config.resolutionOption
                 )
-                val w = (decoded.width * ratio).roundToInt().coerceAtLeast(1)
-                val h = (decoded.height * ratio).roundToInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(decoded, w, h, true).also {
-                    if (it !== decoded) decoded.recycle()
-                }
-            } else {
-                decoded
-            }
 
-            val formatToUse = if (config.targetSizeKb != null && config.format == OutputFormat.PNG) {
-                OutputFormat.JPEG
-            } else {
-                config.format
-            }
+                // Guard ultra-high-resolution camera images (50MP-108MP) from OOM
+                val (desiredW, desiredH) = capMaxDimension(
+                    width = rawDesiredW,
+                    height = rawDesiredH,
+                    maxDim = MAX_ORIGINAL_DECODE_DIMENSION
+                )
 
-            val preparedBitmap = if (formatToUse == OutputFormat.JPEG && resized.hasAlpha()) {
-                flattenAlphaToWhite(resized).also {
-                    if (it !== resized) resized.recycle()
-                }
-            } else {
-                resized
-            }
-
-            val encoded = try {
-                val targetBytes = config.targetSizeKb?.takeIf { it >= 10 }?.toLong()?.times(1024L)
-                if (targetBytes != null) {
-                    compressToTargetSize(preparedBitmap, formatToUse, targetBytes)
+                val formatToUse = if (config.targetSizeKb != null && config.format == OutputFormat.PNG) {
+                    OutputFormat.JPEG
                 } else {
-                    val bytes = encodeBitmapToBytes(preparedBitmap, formatToUse, config.qualityPercent)
-                    EncodedImageResult(
-                        bytes = bytes,
-                        finalWidth = preparedBitmap.width,
-                        finalHeight = preparedBitmap.height
-                    )
+                    config.format
                 }
-            } finally {
-                // Keep a tiny copy for the result preview if first item, otherwise recycle immediately
-                if (index == 0) {
-                    firstPreview = createThumbnailCopy(preparedBitmap, 512)
+                val decodeConfig = if (formatToUse == OutputFormat.JPEG) {
+                    Bitmap.Config.RGB_565
+                } else {
+                    Bitmap.Config.ARGB_8888
                 }
-                preparedBitmap.recycle()
-            }
 
-            val baseName = sanitizeOutputBaseName(rawName, index + 1)
-            val outputFileName = "${baseName}_compressed_${timestampSuffix}_${index + 1}.${formatToUse.extension}"
-
-            val savedUri = saveImageToPictures(
-                context = context,
-                bytes = encoded.bytes,
-                fileName = outputFileName,
-                mimeType = formatToUse.mimeType
-            )
-
-            if (savedUri != null) {
-                val compressedSize = encoded.bytes.size.toLong()
-                totalOriginal += originalSize
-                totalCompressed += compressedSize
-                compressedItems.add(
-                    CompressedImageItem(
-                        originalName = rawName,
-                        outputFileName = outputFileName,
-                        originalSizeBytes = originalSize,
-                        compressedSizeBytes = compressedSize,
-                        originalWidth = rawOrientedW,
-                        originalHeight = rawOrientedH,
-                        compressedWidth = encoded.finalWidth,
-                        compressedHeight = encoded.finalHeight,
-                        percentageSaved = calculateSavedPercentage(originalSize, compressedSize),
-                        savedUri = savedUri,
-                        mimeType = formatToUse.mimeType
-                    )
+                val decoded = decodeSampledOrientedBitmap(
+                    context = context,
+                    uri = uri,
+                    targetMaxWidth = desiredW,
+                    targetMaxHeight = desiredH,
+                    rotationDegrees = rotation,
+                    preferredConfig = decodeConfig
                 )
+                if (decoded == null) {
+                    onProgress?.invoke(index + 1, uris.size)
+                    continue
+                }
+
+                val resized = try {
+                    if (decoded.width > desiredW || decoded.height > desiredH) {
+                        val ratio = minOf(
+                            desiredW.toFloat() / decoded.width.toFloat(),
+                            desiredH.toFloat() / decoded.height.toFloat()
+                        )
+                        val w = (decoded.width * ratio).roundToInt().coerceAtLeast(1)
+                        val h = (decoded.height * ratio).roundToInt().coerceAtLeast(1)
+                        Bitmap.createScaledBitmap(decoded, w, h, true).also {
+                            if (it !== decoded) decoded.recycle()
+                        }
+                    } else {
+                        decoded
+                    }
+                } catch (oom: OutOfMemoryError) {
+                    System.gc()
+                    decoded
+                }
+
+                val preparedBitmap = if (
+                    formatToUse == OutputFormat.JPEG &&
+                    resized.config != Bitmap.Config.RGB_565 &&
+                    resized.hasAlpha()
+                ) {
+                    try {
+                        flattenAlphaToWhite(resized).also {
+                            if (it !== resized) resized.recycle()
+                        }
+                    } catch (_: OutOfMemoryError) {
+                        System.gc()
+                        resized
+                    }
+                } else {
+                    resized
+                }
+
+                val originalPreview = decodeSampledOrientedBitmap(
+                    context = context,
+                    uri = uri,
+                    targetMaxWidth = PREVIEW_MAX_DIMENSION,
+                    targetMaxHeight = PREVIEW_MAX_DIMENSION,
+                    rotationDegrees = rotation,
+                    preferredConfig = Bitmap.Config.RGB_565
+                )
+
+                val encoded = try {
+                    val targetBytes = config.targetSizeKb?.takeIf { it >= 10 }?.toLong()?.times(1024L)
+                    if (targetBytes != null) {
+                        compressToTargetSize(preparedBitmap, formatToUse, targetBytes)
+                    } else {
+                        val bytes = encodeBitmapToBytes(preparedBitmap, formatToUse, config.qualityPercent)
+                        EncodedImageResult(
+                            bytes = bytes,
+                            finalWidth = preparedBitmap.width,
+                            finalHeight = preparedBitmap.height
+                        )
+                    }
+                } finally {
+                    if (!preparedBitmap.isRecycled) {
+                        preparedBitmap.recycle()
+                    }
+                }
+
+                if (encoded.bytes.isEmpty()) {
+                    originalPreview?.recycle()
+                    onProgress?.invoke(index + 1, uris.size)
+                    continue
+                }
+
+                // Decode compressed preview directly from the encoded bytes so it's 100% distinct
+                // from recycled working bitmaps and shows genuine compressed visual quality.
+                val compressedPreview = decodePreviewFromBytes(encoded.bytes, PREVIEW_MAX_DIMENSION)
+
+                val baseName = sanitizeOutputBaseName(rawName, index + 1)
+                val outputFileName = "${baseName}_compressed_${timestampSuffix}_${index + 1}.${formatToUse.extension}"
+
+                val savedUri = saveImageToPictures(
+                    context = context,
+                    bytes = encoded.bytes,
+                    fileName = outputFileName,
+                    mimeType = formatToUse.mimeType
+                )
+
+                if (savedUri != null) {
+                    val compressedSize = encoded.bytes.size.toLong()
+                    totalOriginal += originalSize
+                    totalCompressed += compressedSize
+                    compressedItems.add(
+                        CompressedImageItem(
+                            originalUri = uri,
+                            originalName = rawName,
+                            outputFileName = outputFileName,
+                            originalSizeBytes = originalSize,
+                            compressedSizeBytes = compressedSize,
+                            originalWidth = rawOrientedW,
+                            originalHeight = rawOrientedH,
+                            compressedWidth = encoded.finalWidth,
+                            compressedHeight = encoded.finalHeight,
+                            percentageSaved = calculateSavedPercentage(originalSize, compressedSize),
+                            savedUri = savedUri,
+                            mimeType = formatToUse.mimeType,
+                            originalPreviewBitmap = originalPreview,
+                            compressedPreviewBitmap = compressedPreview
+                        )
+                    )
+                } else {
+                    originalPreview?.recycle()
+                    compressedPreview?.recycle()
+                }
+            } catch (_: OutOfMemoryError) {
+                System.gc()
+            } catch (_: Throwable) {
+                // Continue gracefully with remaining images
             }
 
             onProgress?.invoke(index + 1, uris.size)
         }
 
         if (compressedItems.isEmpty()) {
-            firstPreview?.recycle()
             return@withContext null
         }
 
@@ -392,8 +472,192 @@ object ImageCompressionHelper {
             totalCompressedBytes = totalCompressed,
             totalPercentageSaved = calculateSavedPercentage(totalOriginal, totalCompressed),
             displayLocation = DISPLAY_LOCATION,
-            previewBitmap = firstPreview
+            previewBitmap = compressedItems.firstOrNull()?.compressedPreviewBitmap
         )
+    }
+
+    suspend fun deleteOriginalImages(
+        context: Context,
+        originalUris: List<Uri>
+    ): DeleteOriginalsOutcome = withContext(Dispatchers.IO) {
+        if (originalUris.isEmpty()) {
+            return@withContext DeleteOriginalsOutcome.CompletedWithInfo(
+                deletedCount = 0,
+                failedCount = 0,
+                message = "No original images found to delete."
+            )
+        }
+
+        val resolver = context.contentResolver
+        val mediaUrisToDelete = mutableListOf<Uri>()
+        val documentUrisToDelete = mutableListOf<Uri>()
+        val filesToDelete = mutableListOf<File>()
+        var unresolvedCount = 0
+
+        for (uri in originalUris.distinct()) {
+            val resolvedMediaUri = resolveMediaStoreUri(context, uri)
+            when {
+                resolvedMediaUri != null -> mediaUrisToDelete.add(resolvedMediaUri)
+                uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrBlank() -> {
+                    filesToDelete.add(File(uri.path!!))
+                }
+                DocumentsContract.isDocumentUri(context, uri) -> {
+                    documentUrisToDelete.add(uri)
+                }
+                else -> unresolvedCount++
+            }
+        }
+
+        var deletedCount = 0
+        var failedCount = unresolvedCount
+
+        // API 30+ (Android 11+): MediaStore.createDeleteRequest handles user-approved deletion safely
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mediaUrisToDelete.isNotEmpty()) {
+            try {
+                val deletePendingIntent = MediaStore.createDeleteRequest(resolver, mediaUrisToDelete)
+                return@withContext DeleteOriginalsOutcome.NeedsSystemApproval(
+                    intentSender = deletePendingIntent.intentSender,
+                    pendingMediaUris = mediaUrisToDelete,
+                    alreadyDeletedCount = 0,
+                    remainingDocUris = documentUrisToDelete,
+                    remainingFiles = filesToDelete
+                )
+            } catch (_: Throwable) {
+                // Fall back to direct ContentResolver deletion below if createDeleteRequest fails
+            }
+        }
+
+        // API 29 (Android 10) or fallback: direct delete, handling RecoverableSecurityException
+        val remainingMediaAfterDirect = mutableListOf<Uri>()
+        for (idx in mediaUrisToDelete.indices) {
+            val mediaUri = mediaUrisToDelete[idx]
+            try {
+                val rows = resolver.delete(mediaUri, null, null)
+                if (rows > 0) deletedCount++ else failedCount++
+            } catch (sec: SecurityException) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                    remainingMediaAfterDirect.addAll(mediaUrisToDelete.subList(idx, mediaUrisToDelete.size))
+                    return@withContext DeleteOriginalsOutcome.NeedsSystemApproval(
+                        intentSender = sec.userAction.actionIntent.intentSender,
+                        pendingMediaUris = remainingMediaAfterDirect,
+                        alreadyDeletedCount = deletedCount,
+                        remainingDocUris = documentUrisToDelete,
+                        remainingFiles = filesToDelete
+                    )
+                } else {
+                    failedCount++
+                }
+            } catch (_: Throwable) {
+                failedCount++
+            }
+        }
+
+        val (docDeleted, docFailed) = deleteDocumentsAndFiles(context, documentUrisToDelete, filesToDelete)
+        deletedCount += docDeleted
+        failedCount += docFailed
+
+        buildDeleteSummaryOutcome(deletedCount, failedCount)
+    }
+
+    suspend fun completeDeleteAfterSystemApproval(
+        context: Context,
+        pending: DeleteOriginalsOutcome.NeedsSystemApproval
+    ): DeleteOriginalsOutcome.CompletedWithInfo = withContext(Dispatchers.IO) {
+        var deleted = pending.alreadyDeletedCount
+        var failed = 0
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // createDeleteRequest already deleted pendingMediaUris on RESULT_OK
+            deleted += pending.pendingMediaUris.size
+        } else {
+            val resolver = context.contentResolver
+            for (mediaUri in pending.pendingMediaUris) {
+                try {
+                    val rows = resolver.delete(mediaUri, null, null)
+                    if (rows > 0) deleted++ else failed++
+                } catch (_: Throwable) {
+                    failed++
+                }
+            }
+        }
+
+        val (docDeleted, docFailed) = deleteDocumentsAndFiles(
+            context = context,
+            documentUris = pending.remainingDocUris,
+            files = pending.remainingFiles
+        )
+        deleted += docDeleted
+        failed += docFailed
+
+        buildDeleteSummaryOutcome(deleted, failed)
+    }
+
+    private fun deleteDocumentsAndFiles(
+        context: Context,
+        documentUris: List<Uri>,
+        files: List<File>
+    ): Pair<Int, Int> {
+        var deleted = 0
+        var failed = 0
+        val resolver = context.contentResolver
+
+        for (docUri in documentUris) {
+            val ok = try {
+                DocumentsContract.deleteDocument(resolver, docUri)
+            } catch (_: Throwable) {
+                try {
+                    resolver.delete(docUri, null, null) > 0
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            if (ok) deleted++ else failed++
+        }
+
+        for (file in files) {
+            val ok = try {
+                !file.exists() || file.delete()
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok) deleted++ else failed++
+        }
+
+        return deleted to failed
+    }
+
+    private fun buildDeleteSummaryOutcome(
+        deletedCount: Int,
+        failedCount: Int
+    ): DeleteOriginalsOutcome.CompletedWithInfo {
+        val message = when {
+            deletedCount > 0 && failedCount == 0 ->
+                if (deletedCount == 1) "Original image deleted. Compressed image kept!"
+                else "$deletedCount original images deleted. Compressed images kept!"
+            deletedCount > 0 ->
+                "$deletedCount original image(s) deleted; $failedCount could not be removed."
+            else ->
+                "Compressed image kept. Selected picker item cannot be auto-deleted by Android on this device."
+        }
+        return DeleteOriginalsOutcome.CompletedWithInfo(
+            deletedCount = deletedCount,
+            failedCount = failedCount,
+            message = message
+        )
+    }
+
+    private fun resolveMediaStoreUri(context: Context, uri: Uri): Uri? {
+        if (uri.authority == MediaStore.AUTHORITY && !uri.path.orEmpty().contains("/picker")) {
+            return uri
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                MediaStore.getMediaUri(context, uri)?.let { resolved ->
+                    return resolved
+                }
+            } catch (_: Throwable) {}
+        }
+        return null
     }
 
     private data class EncodedImageResult(
@@ -401,6 +665,16 @@ object ImageCompressionHelper {
         val finalWidth: Int,
         val finalHeight: Int
     )
+
+    private fun capMaxDimension(width: Int, height: Int, maxDim: Int): Pair<Int, Int> {
+        val safeW = width.coerceAtLeast(1)
+        val safeH = height.coerceAtLeast(1)
+        val longest = max(safeW, safeH)
+        if (longest <= maxDim) return safeW to safeH
+        val ratio = maxDim.toFloat() / longest.toFloat()
+        return (safeW * ratio).roundToInt().coerceAtLeast(1) to
+            (safeH * ratio).roundToInt().coerceAtLeast(1)
+    }
 
     private fun compressToTargetSize(
         bitmap: Bitmap,
@@ -453,12 +727,16 @@ object ImageCompressionHelper {
                     )
                 }
 
-                // Step down dimensions by 25% if even quality=10 exceeds targetBytes
                 val nextW = (workingBitmap.width * 0.75f).roundToInt()
                 val nextH = (workingBitmap.height * 0.75f).roundToInt()
                 if (nextW < 120 || nextH < 120) break
 
-                val scaledDown = Bitmap.createScaledBitmap(workingBitmap, nextW, nextH, true)
+                val scaledDown = try {
+                    Bitmap.createScaledBitmap(workingBitmap, nextW, nextH, true)
+                } catch (_: OutOfMemoryError) {
+                    System.gc()
+                    break
+                }
                 if (ownsWorking && workingBitmap !== scaledDown) {
                     workingBitmap.recycle()
                 }
@@ -466,7 +744,7 @@ object ImageCompressionHelper {
                 ownsWorking = true
             }
         } finally {
-            if (ownsWorking && workingBitmap !== bitmap) {
+            if (ownsWorking && workingBitmap !== bitmap && !workingBitmap.isRecycled) {
                 workingBitmap.recycle()
             }
         }
@@ -510,16 +788,17 @@ object ImageCompressionHelper {
         return result
     }
 
-    private fun createThumbnailCopy(source: Bitmap, maxDim: Int): Bitmap? {
+    private fun decodePreviewFromBytes(bytes: ByteArray, maxDim: Int): Bitmap? {
         return try {
-            val scale = minOf(
-                maxDim.toFloat() / source.width.toFloat(),
-                maxDim.toFloat() / source.height.toFloat(),
-                1f
-            )
-            val w = (source.width * scale).roundToInt().coerceAtLeast(1)
-            val h = (source.height * scale).roundToInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(source, w, h, true)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDim, maxDim)
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         } catch (_: Throwable) {
             null
         }
@@ -530,7 +809,8 @@ object ImageCompressionHelper {
         uri: Uri,
         targetMaxWidth: Int,
         targetMaxHeight: Int,
-        rotationDegrees: Int
+        rotationDegrees: Int,
+        preferredConfig: Bitmap.Config = Bitmap.Config.RGB_565
     ): Bitmap? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -545,35 +825,51 @@ object ImageCompressionHelper {
                 targetMaxWidth to targetMaxHeight
             }
 
-            val sampleSize = calculateInSampleSize(
+            var sampleSize = calculateInSampleSize(
                 srcWidth = bounds.outWidth,
                 srcHeight = bounds.outHeight,
                 reqWidth = reqRawW.coerceAtLeast(1),
                 reqHeight = reqRawH.coerceAtLeast(1)
             )
-            val decodeOptions = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
+
+            var decoded: Bitmap? = null
+            for (attempt in 0..3) {
+                try {
+                    val decodeOptions = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = preferredConfig
+                    }
+                    decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, decodeOptions)
+                    }
+                    if (decoded != null) break
+                } catch (_: OutOfMemoryError) {
+                    System.gc()
+                    sampleSize *= 2
+                }
             }
-            val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, decodeOptions)
-            } ?: return null
+            val safeDecoded = decoded ?: return null
 
             if (rotationDegrees == 0) {
-                decoded
+                safeDecoded
             } else {
-                val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-                val rotated = Bitmap.createBitmap(
-                    decoded,
-                    0,
-                    0,
-                    decoded.width,
-                    decoded.height,
-                    matrix,
-                    true
-                )
-                if (rotated !== decoded) decoded.recycle()
-                rotated
+                try {
+                    val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                    val rotated = Bitmap.createBitmap(
+                        safeDecoded,
+                        0,
+                        0,
+                        safeDecoded.width,
+                        safeDecoded.height,
+                        matrix,
+                        true
+                    )
+                    if (rotated !== safeDecoded) safeDecoded.recycle()
+                    rotated
+                } catch (_: OutOfMemoryError) {
+                    System.gc()
+                    safeDecoded
+                }
             }
         } catch (_: Throwable) {
             null
@@ -614,7 +910,7 @@ object ImageCompressionHelper {
                     if (sizeIdx != -1 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
                 }
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
 
         val fallbackName = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
             ?: "image_$index.jpg"
@@ -633,7 +929,7 @@ object ImageCompressionHelper {
                 }
                 total
             } ?: 0L
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             0L
         }
     }
@@ -668,10 +964,10 @@ object ImageCompressionHelper {
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
                 uri
-            } catch (e: Exception) {
+            } catch (_: Throwable) {
                 try {
                     resolver.delete(uri, null, null)
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
                 null
             }
         } else {
@@ -702,7 +998,7 @@ object ImageCompressionHelper {
                     "${context.packageName}.provider",
                     outFile
                 )
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 Uri.fromFile(outFile)
             }
         }

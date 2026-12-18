@@ -714,4 +714,70 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             onComplete(result)
         }
     }
+
+    fun requestDeleteOriginalImages(
+        context: Context,
+        originalUris: List<Uri>,
+        onOutcome: (ImageCompressionHelper.DeleteOriginalsOutcome) -> Unit
+    ) {
+        viewModelScope.launch {
+            val outcome = try {
+                ImageCompressionHelper.deleteOriginalImages(context, originalUris)
+            } catch (_: Throwable) {
+                ImageCompressionHelper.DeleteOriginalsOutcome.CompletedWithInfo(
+                    deletedCount = 0,
+                    failedCount = originalUris.size,
+                    message = "Compressed image kept. Could not delete original image."
+                )
+            }
+            if (outcome is ImageCompressionHelper.DeleteOriginalsOutcome.DeletedAll ||
+                (outcome is ImageCompressionHelper.DeleteOriginalsOutcome.CompletedWithInfo && outcome.deletedCount > 0)
+            ) {
+                removeDeletedOriginalUrisFromLibrary(originalUris)
+            }
+            onOutcome(outcome)
+        }
+    }
+
+    fun finishApprovedOriginalImageDelete(
+        context: Context,
+        pending: ImageCompressionHelper.DeleteOriginalsOutcome.NeedsSystemApproval,
+        originalUris: List<Uri>,
+        onComplete: (ImageCompressionHelper.DeleteOriginalsOutcome.CompletedWithInfo) -> Unit
+    ) {
+        viewModelScope.launch {
+            val outcome = try {
+                ImageCompressionHelper.completeDeleteAfterSystemApproval(context, pending)
+            } catch (_: Throwable) {
+                ImageCompressionHelper.DeleteOriginalsOutcome.CompletedWithInfo(
+                    deletedCount = 0,
+                    failedCount = originalUris.size,
+                    message = "Compressed image kept. Unable to finish removing original image."
+                )
+            }
+            if (outcome.deletedCount > 0) {
+                removeDeletedOriginalUrisFromLibrary(originalUris)
+            }
+            onComplete(outcome)
+        }
+    }
+
+    private suspend fun removeDeletedOriginalUrisFromLibrary(originalUris: List<Uri>) {
+        if (originalUris.isEmpty()) return
+        val uriStrings = originalUris.map { it.toString() }.toSet()
+        val filePaths = originalUris.mapNotNull { uri ->
+            if (uri.scheme.equals("file", ignoreCase = true)) uri.path else null
+        }.toSet()
+
+        val matchingPaths = allPdfs.value.filter { entity ->
+            entity.uriString in uriStrings || entity.path in filePaths
+        }.map { it.path }
+
+        if (matchingPaths.isNotEmpty()) {
+            try {
+                repository.deletePdfs(matchingPaths)
+            } catch (_: Throwable) {}
+        }
+        refreshDocuments(force = true)
+    }
 }

@@ -80,6 +80,7 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PhotoSizeSelectSmall
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Refresh
@@ -106,6 +107,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -143,7 +145,9 @@ import com.example.data.local.PdfEntity
 import com.example.ui.components.DocumentPinDialog
 import com.example.ui.components.LazyGridFastScrollbar
 import com.example.ui.components.LazyListFastScrollbar
+import com.example.ui.components.rememberImageCompressController
 import com.example.ui.theme.BrandCrimson
+import com.example.ui.theme.BrandEmerald
 import com.example.ui.theme.BrandOnPrimaryContainer
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.BrandPrimaryContainer
@@ -218,7 +222,8 @@ fun FileListCategoryTabsRow(
     selectedTab: FileListTab,
     visible: Boolean,
     onSelectTab: (FileListTab) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCompressImageClick: (() -> Unit)? = null
 ) {
     AnimatedVisibility(
         visible = visible,
@@ -229,31 +234,66 @@ fun FileListCategoryTabsRow(
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("file_list_category_bar")
         ) {
             items(FileListTab.entries.toTypedArray()) { tab ->
                 val isSelected = tab == selectedTab
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (isSelected) BrandPrimary else WhiteMixSurface)
-                        .border(
-                            width = 1.dp,
-                            color = if (isSelected) BrandPrimary else WhiteMixBorder,
-                            shape = RoundedCornerShape(16.dp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (isSelected) BrandPrimary else WhiteMixSurface)
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) BrandPrimary else WhiteMixBorder,
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .clickable { onSelectTab(tab) }
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                            .testTag("file_list_tab_${tab.name.lowercase()}")
+                    ) {
+                        Text(
+                            text = tab.title,
+                            color = if (isSelected) Color.White else TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
                         )
-                        .clickable { onSelectTab(tab) }
-                        .padding(horizontal = 12.dp, vertical = 5.dp)
-                        .testTag("file_list_tab_${tab.name.lowercase()}")
-                ) {
-                    Text(
-                        text = tab.title,
-                        color = if (isSelected) Color.White else TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
-                    )
+                    }
+                    if (tab == FileListTab.ALL && onCompressImageClick != null) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFFECFDF5))
+                                .border(
+                                    width = 1.dp,
+                                    color = BrandEmerald.copy(alpha = 0.55f),
+                                    shape = RoundedCornerShape(16.dp)
+                                )
+                                .clickable(onClick = onCompressImageClick)
+                                .padding(horizontal = 12.dp, vertical = 5.dp)
+                                .testTag("file_list_tab_compress_image")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PhotoSizeSelectSmall,
+                                contentDescription = "Compress Image",
+                                tint = BrandEmerald,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Compress Image",
+                                color = BrandEmerald,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -363,6 +403,11 @@ fun FileListScreen(
             }
         }
     }
+
+    val imageCompressController = rememberImageCompressController(
+        viewModel = viewModel,
+        showBuiltInProgressDialog = true
+    )
 
     Scaffold(
         modifier = modifier
@@ -670,6 +715,10 @@ fun FileListScreen(
                         onSelectTab = { tab ->
                             categoryBarController.bumpVisibility()
                             viewModel.selectedTab.value = tab
+                        },
+                        onCompressImageClick = {
+                            categoryBarController.bumpVisibility()
+                            imageCompressController.launchImagePicker()
                         }
                     )
                         }

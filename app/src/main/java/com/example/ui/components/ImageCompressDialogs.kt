@@ -25,17 +25,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Compress
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -63,6 +67,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.pdf.ImageCompressionHelper
+import com.example.ui.theme.BrandCrimson
+import com.example.ui.theme.BrandCrimsonContainer
 import com.example.ui.theme.BrandEmerald
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.BrandPrimaryContainer
@@ -149,7 +155,6 @@ fun ImageCompressConfigDialog(
                     .heightIn(max = 460.dp)
                     .verticalScroll(rememberScrollState())
             ) {
-                // Selected image summary card with preview thumbnail
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = WhiteMixSurfaceVariant,
@@ -161,7 +166,7 @@ fun ImageCompressConfigDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         val previewBmp = remember(summary.previewBitmap) {
-                            summary.previewBitmap?.asImageBitmap()
+                            summary.previewBitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
                         }
                         if (previewBmp != null) {
                             Image(
@@ -209,7 +214,6 @@ fun ImageCompressConfigDialog(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Mode Switch (Quality & Size vs Target KB)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -575,10 +579,15 @@ fun ImageCompressConfigDialog(
 @Composable
 fun ImageCompressResultDialog(
     result: ImageCompressionHelper.ImageCompressionBatchResult,
+    isDeletingOriginals: Boolean,
+    originalsDeletedMessage: String?,
+    onDeleteOriginals: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val firstItem = result.items.firstOrNull()
+    var activeIndex by remember(result) { mutableIntStateOf(0) }
+    val safeIndex = activeIndex.coerceIn(0, (result.items.size - 1).coerceAtLeast(0))
+    val currentItem = result.items.getOrNull(safeIndex)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -592,7 +601,7 @@ fun ImageCompressResultDialog(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (result.items.size == 1) "Image Compressed!" else "${result.items.size} Images Compressed!",
+                    text = if (result.items.size == 1) "Compare & Save" else "Compare (${result.items.size} Images)",
                     fontWeight = FontWeight.Bold,
                     fontSize = 17.sp,
                     color = TextPrimary
@@ -603,55 +612,52 @@ fun ImageCompressResultDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 500.dp)
                     .verticalScroll(rememberScrollState())
             ) {
-                // Before -> After Size Comparison Card
+                // Total Savings Summary Banner
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = Color(0xFFECFDF5),
                     border = BorderStroke(1.dp, Color(0xFFA7F3D0)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text("Before", fontSize = 10.sp, color = TextSecondary)
-                                Text(
-                                    text = ImageCompressionHelper.formatReadableFileSize(result.totalOriginalBytes),
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimary
-                                )
-                            }
-                            Icon(
-                                imageVector = Icons.Default.ArrowForward,
-                                contentDescription = "Compressed to",
-                                tint = BrandEmerald,
-                                modifier = Modifier.size(18.dp)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Before", fontSize = 10.sp, color = TextSecondary)
+                            Text(
+                                text = ImageCompressionHelper.formatReadableFileSize(result.totalOriginalBytes),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
                             )
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text("After", fontSize = 10.sp, color = TextSecondary)
-                                Text(
-                                    text = ImageCompressionHelper.formatReadableFileSize(result.totalCompressedBytes),
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = BrandEmerald
-                                )
-                            }
                         }
-
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = "Compressed to",
+                            tint = BrandEmerald,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text("After", fontSize = 10.sp, color = TextSecondary)
+                            Text(
+                                text = ImageCompressionHelper.formatReadableFileSize(result.totalCompressedBytes),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = BrandEmerald
+                            )
+                        }
                         if (result.totalPercentageSaved > 0) {
-                            Spacer(modifier = Modifier.height(8.dp))
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = BrandEmerald
                             ) {
                                 Text(
-                                    text = "Saved ${result.totalPercentageSaved}% space",
+                                    text = "-${result.totalPercentageSaved}%",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White,
@@ -662,51 +668,159 @@ fun ImageCompressResultDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                val previewBmp = remember(result.previewBitmap) {
-                    result.previewBitmap?.asImageBitmap()
-                }
-                if (previewBmp != null && firstItem != null) {
+                if (result.items.size > 1) {
+                    Spacer(modifier = Modifier.height(8.dp))
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Image(
-                            bitmap = previewBmp,
-                            contentDescription = "Compressed image preview",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = firstItem.outputFileName,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                        IconButton(
+                            onClick = { if (safeIndex > 0) activeIndex = safeIndex - 1 },
+                            enabled = safeIndex > 0,
+                            modifier = Modifier.testTag("image_compare_prev_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                contentDescription = "Previous image"
                             )
-                            Text(
-                                text = "${firstItem.compressedWidth}×${firstItem.compressedHeight} px",
-                                fontSize = 11.sp,
-                                color = TextSecondary
+                        }
+                        Text(
+                            text = "Image ${safeIndex + 1} of ${result.items.size}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        IconButton(
+                            onClick = { if (safeIndex < result.items.lastIndex) activeIndex = safeIndex + 1 },
+                            enabled = safeIndex < result.items.lastIndex,
+                            modifier = Modifier.testTag("image_compare_next_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = "Next image"
                             )
                         }
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
+                } else {
+                    Spacer(modifier = Modifier.height(10.dp))
                 }
 
+                // Side-by-Side Original vs Compressed Comparison Cards
+                if (currentItem != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("image_side_by_side_row"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SideBySideImageCard(
+                            label = if (originalsDeletedMessage != null) "Original (Deleted)" else "Original",
+                            badgeColor = if (originalsDeletedMessage != null) BrandCrimson else Color(0xFF4B5563),
+                            borderColor = WhiteMixBorder,
+                            bitmap = currentItem.originalPreviewBitmap,
+                            sizeText = ImageCompressionHelper.formatReadableFileSize(currentItem.originalSizeBytes),
+                            dimensionsText = "${currentItem.originalWidth}×${currentItem.originalHeight}",
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("image_compare_original_card")
+                        )
+                        SideBySideImageCard(
+                            label = "Compressed",
+                            badgeColor = BrandEmerald,
+                            borderColor = Color(0xFFA7F3D0),
+                            bitmap = currentItem.compressedPreviewBitmap,
+                            sizeText = ImageCompressionHelper.formatReadableFileSize(currentItem.compressedSizeBytes),
+                            dimensionsText = "${currentItem.compressedWidth}×${currentItem.compressedHeight}",
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("image_compare_compressed_card")
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
                 Text(
-                    text = "Saved in: ${result.displayLocation}",
+                    text = "Compressed saved in: ${result.displayLocation}",
                     fontSize = 11.sp,
                     color = TextTertiary
                 )
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (originalsDeletedMessage != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFECFDF5),
+                        border = BorderStroke(1.dp, Color(0xFFA7F3D0)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("image_originals_deleted_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = BrandEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = originalsDeletedMessage,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF065F46)
+                            )
+                        }
+                    }
+                } else {
+                    Button(
+                        onClick = onDeleteOriginals,
+                        enabled = !isDeletingOriginals,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BrandCrimsonContainer,
+                            contentColor = BrandCrimson
+                        ),
+                        border = BorderStroke(1.dp, BrandCrimson.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("image_compress_delete_original_button")
+                    ) {
+                        if (isDeletingOriginals) {
+                            CircularProgressIndicator(
+                                color = BrandCrimson,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Removing Original...", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "Keep compressed and delete original",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (result.items.size > 1) {
+                                    "Keep Compressed & Delete Originals"
+                                } else {
+                                    "Keep Compressed & Delete Original"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -714,10 +828,10 @@ fun ImageCompressResultDialog(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            if (firstItem != null) {
+                            if (currentItem != null) {
                                 try {
                                     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(firstItem.savedUri, firstItem.mimeType)
+                                        setDataAndType(currentItem.savedUri, currentItem.mimeType)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     }
@@ -753,7 +867,7 @@ fun ImageCompressResultDialog(
                                 try {
                                     val shareIntent = if (uris.size == 1) {
                                         Intent(Intent.ACTION_SEND).apply {
-                                            type = firstItem?.mimeType ?: "image/*"
+                                            type = currentItem?.mimeType ?: "image/*"
                                             putExtra(Intent.EXTRA_STREAM, uris.first())
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
@@ -801,8 +915,88 @@ fun ImageCompressResultDialog(
                     .defaultMinSize(minHeight = 48.dp)
                     .testTag("image_compress_done_button")
             ) {
-                Text("Done")
+                Text(if (originalsDeletedMessage != null) "Done" else "Keep Both")
             }
         }
     )
+}
+
+@Composable
+private fun SideBySideImageCard(
+    label: String,
+    badgeColor: Color,
+    borderColor: Color,
+    bitmap: android.graphics.Bitmap?,
+    sizeText: String,
+    dimensionsText: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = WhiteMixSurfaceVariant,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = badgeColor
+            ) {
+                Text(
+                    text = label,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(118.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF1F2937))
+            ) {
+                val safeImageBitmap = remember(bitmap) {
+                    bitmap?.takeIf { !it.isRecycled }?.asImageBitmap()
+                }
+                if (safeImageBitmap != null) {
+                    Image(
+                        bitmap = safeImageBitmap,
+                        contentDescription = "$label image preview",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(118.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Image,
+                        contentDescription = "$label preview unavailable",
+                        tint = Color(0xFF9CA3AF),
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = sizeText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary
+            )
+            Text(
+                text = dimensionsText,
+                fontSize = 10.sp,
+                color = TextSecondary
+            )
+        }
+    }
 }

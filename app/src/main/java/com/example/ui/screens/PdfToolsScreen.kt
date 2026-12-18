@@ -90,13 +90,11 @@ import androidx.compose.ui.unit.sp
 import com.example.ads.AdMobManager
 import com.example.analytics.AppAnalytics
 import com.example.notifications.PushNotificationManager
-import com.example.pdf.ImageCompressionHelper
 import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.AppUpdateToolsCard
 import com.example.ui.components.DocumentPinDialog
-import com.example.ui.components.ImageCompressConfigDialog
-import com.example.ui.components.ImageCompressResultDialog
 import com.example.ui.components.NotificationsToolsCard
+import com.example.ui.components.rememberImageCompressController
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -159,13 +157,6 @@ fun PdfToolsScreen(
     var showCompressDialog by remember { mutableStateOf(false) }
     var selectedPdfForCompress by remember { mutableStateOf<File?>(null) }
 
-    var selectedImagesForCompressSummary by remember {
-        mutableStateOf<ImageCompressionHelper.SelectedImagesSummary?>(null)
-    }
-    var imageCompressionResult by remember {
-        mutableStateOf<ImageCompressionHelper.ImageCompressionBatchResult?>(null)
-    }
-
     var showSplitDialog by remember { mutableStateOf(false) }
     var selectedPdfForSplit by remember { mutableStateOf<File?>(null) }
 
@@ -215,15 +206,10 @@ fun PdfToolsScreen(
         }
     }
 
-    val imagePickerForCompress = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
-    ) { uris: List<Uri> ->
-        if (uris.isNotEmpty()) {
-            viewModel.inspectImagesForCompression(context, uris) { summary ->
-                selectedImagesForCompressSummary = summary
-            }
-        }
-    }
+    val imageCompressController = rememberImageCompressController(
+        viewModel = viewModel,
+        showBuiltInProgressDialog = false
+    )
 
     val pdfPickerForEdit = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -463,9 +449,7 @@ fun PdfToolsScreen(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
                                 "compress_pdf" -> pdfPickerForCompress.launch(arrayOf("application/pdf"))
-                                "compress_image" -> imagePickerForCompress.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
+                                "compress_image" -> imageCompressController.launchImagePicker()
                                 "split_pdf" -> pdfPickerForSplit.launch(arrayOf("application/pdf"))
                                 "lock_pdf" -> pdfPickerForLock.launch(arrayOf("application/pdf"))
                             }
@@ -959,36 +943,6 @@ fun PdfToolsScreen(
                 if (activity != null) {
                     AdMobManager.showTaskCompletionInterstitial(activity) {}
                 }
-            }
-        )
-    }
-
-    // Image Compress Config & Result Dialogs
-    selectedImagesForCompressSummary?.let { summary ->
-        ImageCompressConfigDialog(
-            summary = summary,
-            onDismiss = {
-                selectedImagesForCompressSummary = null
-            },
-            onStartCompress = { config ->
-                val uris = summary.items.map { it.uri }
-                selectedImagesForCompressSummary = null
-                viewModel.executeCompressImages(context, uris, config) { result ->
-                    imageCompressionResult = result
-                    AppAnalytics.logToolCompleted(context, "compress_image", success = result != null)
-                    if (result != null && activity != null) {
-                        AdMobManager.showTaskCompletionInterstitial(activity) {}
-                    }
-                }
-            }
-        )
-    }
-
-    imageCompressionResult?.let { result ->
-        ImageCompressResultDialog(
-            result = result,
-            onDismiss = {
-                imageCompressionResult = null
             }
         )
     }
