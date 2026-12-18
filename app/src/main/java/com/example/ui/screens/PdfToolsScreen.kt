@@ -49,7 +49,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.PhotoSizeSelectSmall
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -94,7 +93,6 @@ import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.AppUpdateToolsCard
 import com.example.ui.components.DocumentPinDialog
 import com.example.ui.components.NotificationsToolsCard
-import com.example.ui.components.rememberImageCompressController
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -206,11 +204,6 @@ fun PdfToolsScreen(
         }
     }
 
-    val imageCompressController = rememberImageCompressController(
-        viewModel = viewModel,
-        showBuiltInProgressDialog = false
-    )
-
     val pdfPickerForEdit = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -279,14 +272,6 @@ fun PdfToolsScreen(
                 icon = Icons.Default.Compress,
                 iconColor = Color(0xFFD97706),
                 iconBg = Color(0xFFFEF3C7)
-            ),
-            ToolItem(
-                id = "compress_image",
-                title = "Compress Image",
-                description = "Shrink JPG, PNG & WebP photo size by quality or target KB",
-                icon = Icons.Default.PhotoSizeSelectSmall,
-                iconColor = Color(0xFF059669),
-                iconBg = Color(0xFFECFDF5)
             ),
             ToolItem(
                 id = "split_pdf",
@@ -449,7 +434,6 @@ fun PdfToolsScreen(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
                                 "compress_pdf" -> pdfPickerForCompress.launch(arrayOf("application/pdf"))
-                                "compress_image" -> imageCompressController.launchImagePicker()
                                 "split_pdf" -> pdfPickerForSplit.launch(arrayOf("application/pdf"))
                                 "lock_pdf" -> pdfPickerForLock.launch(arrayOf("application/pdf"))
                             }
