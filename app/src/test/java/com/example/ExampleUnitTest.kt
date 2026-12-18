@@ -990,4 +990,77 @@ class ExampleUnitTest {
       com.example.ui.components.DocumentLockUtils.validateNewPin("567890", "567890")
     )
   }
+
+  @Test
+  fun imageCompressionHelper_computesSamplingDimensionsSavingsAndFilenames() {
+    assertEquals(
+      4,
+      com.example.pdf.ImageCompressionHelper.calculateInSampleSize(4000, 3000, 800, 600)
+    )
+    assertEquals(
+      1,
+      com.example.pdf.ImageCompressionHelper.calculateInSampleSize(800, 600, 1920, 1920)
+    )
+
+    assertEquals(
+      1920 to 1080,
+      com.example.pdf.ImageCompressionHelper.computeTargetDimensions(
+        srcWidth = 3840,
+        srcHeight = 2160,
+        resolutionOption = com.example.pdf.ImageCompressionHelper.ResolutionOption.FHD_1920
+      )
+    )
+    assertEquals(
+      960 to 1280,
+      com.example.pdf.ImageCompressionHelper.computeTargetDimensions(
+        srcWidth = 3000,
+        srcHeight = 4000,
+        resolutionOption = com.example.pdf.ImageCompressionHelper.ResolutionOption.HD_1280
+      )
+    )
+    assertEquals(
+      1500 to 1000,
+      com.example.pdf.ImageCompressionHelper.computeTargetDimensions(
+        srcWidth = 3000,
+        srcHeight = 2000,
+        resolutionOption = com.example.pdf.ImageCompressionHelper.ResolutionOption.HALF_50
+      )
+    )
+    // Smaller images should not be upscaled when using max-dimension cap
+    assertEquals(
+      800 to 600,
+      com.example.pdf.ImageCompressionHelper.computeTargetDimensions(
+        srcWidth = 800,
+        srcHeight = 600,
+        resolutionOption = com.example.pdf.ImageCompressionHelper.ResolutionOption.FHD_1920
+      )
+    )
+
+    assertEquals(
+      80,
+      com.example.pdf.ImageCompressionHelper.calculateSavedPercentage(1_000_000L, 200_000L)
+    )
+    assertEquals(
+      0,
+      com.example.pdf.ImageCompressionHelper.calculateSavedPercentage(100_000L, 120_000L)
+    )
+
+    assertEquals(
+      "IMG_2026_01",
+      com.example.pdf.ImageCompressionHelper.sanitizeOutputBaseName("IMG 2026/01.jpg", 1)
+    )
+    assertEquals(
+      "image_3",
+      com.example.pdf.ImageCompressionHelper.sanitizeOutputBaseName("///", 3)
+    )
+
+    assertEquals("512 B", com.example.pdf.ImageCompressionHelper.formatReadableFileSize(512L))
+    assertEquals("250 KB", com.example.pdf.ImageCompressionHelper.formatReadableFileSize(250L * 1024L))
+    assertEquals("2.50 MB", com.example.pdf.ImageCompressionHelper.formatReadableFileSize((2.5 * 1024 * 1024).toLong()))
+
+    assertEquals(
+      "compress_image",
+      com.example.analytics.AppAnalytics.normalizeToolName("compress_image")
+    )
+  }
 }

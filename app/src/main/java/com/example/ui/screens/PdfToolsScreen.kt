@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PhotoSizeSelectSmall
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -89,9 +90,12 @@ import androidx.compose.ui.unit.sp
 import com.example.ads.AdMobManager
 import com.example.analytics.AppAnalytics
 import com.example.notifications.PushNotificationManager
+import com.example.pdf.ImageCompressionHelper
 import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.AppUpdateToolsCard
 import com.example.ui.components.DocumentPinDialog
+import com.example.ui.components.ImageCompressConfigDialog
+import com.example.ui.components.ImageCompressResultDialog
 import com.example.ui.components.NotificationsToolsCard
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -155,6 +159,13 @@ fun PdfToolsScreen(
     var showCompressDialog by remember { mutableStateOf(false) }
     var selectedPdfForCompress by remember { mutableStateOf<File?>(null) }
 
+    var selectedImagesForCompressSummary by remember {
+        mutableStateOf<ImageCompressionHelper.SelectedImagesSummary?>(null)
+    }
+    var imageCompressionResult by remember {
+        mutableStateOf<ImageCompressionHelper.ImageCompressionBatchResult?>(null)
+    }
+
     var showSplitDialog by remember { mutableStateOf(false) }
     var selectedPdfForSplit by remember { mutableStateOf<File?>(null) }
 
@@ -201,6 +212,16 @@ fun PdfToolsScreen(
         if (uris.isNotEmpty()) {
             selectedImageUris = uris
             showImageToPdfDialog = true
+        }
+    }
+
+    val imagePickerForCompress = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20)
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            viewModel.inspectImagesForCompression(context, uris) { summary ->
+                selectedImagesForCompressSummary = summary
+            }
         }
     }
 
@@ -272,6 +293,14 @@ fun PdfToolsScreen(
                 icon = Icons.Default.Compress,
                 iconColor = Color(0xFFD97706),
                 iconBg = Color(0xFFFEF3C7)
+            ),
+            ToolItem(
+                id = "compress_image",
+                title = "Compress Image",
+                description = "Shrink JPG, PNG & WebP photo size by quality or target KB",
+                icon = Icons.Default.PhotoSizeSelectSmall,
+                iconColor = Color(0xFF059669),
+                iconBg = Color(0xFFECFDF5)
             ),
             ToolItem(
                 id = "split_pdf",
@@ -434,6 +463,9 @@ fun PdfToolsScreen(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
                                 "compress_pdf" -> pdfPickerForCompress.launch(arrayOf("application/pdf"))
+                                "compress_image" -> imagePickerForCompress.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
                                 "split_pdf" -> pdfPickerForSplit.launch(arrayOf("application/pdf"))
                                 "lock_pdf" -> pdfPickerForLock.launch(arrayOf("application/pdf"))
                             }
@@ -927,6 +959,36 @@ fun PdfToolsScreen(
                 if (activity != null) {
                     AdMobManager.showTaskCompletionInterstitial(activity) {}
                 }
+            }
+        )
+    }
+
+    // Image Compress Config & Result Dialogs
+    selectedImagesForCompressSummary?.let { summary ->
+        ImageCompressConfigDialog(
+            summary = summary,
+            onDismiss = {
+                selectedImagesForCompressSummary = null
+            },
+            onStartCompress = { config ->
+                val uris = summary.items.map { it.uri }
+                selectedImagesForCompressSummary = null
+                viewModel.executeCompressImages(context, uris, config) { result ->
+                    imageCompressionResult = result
+                    AppAnalytics.logToolCompleted(context, "compress_image", success = result != null)
+                    if (result != null && activity != null) {
+                        AdMobManager.showTaskCompletionInterstitial(activity) {}
+                    }
+                }
+            }
+        )
+    }
+
+    imageCompressionResult?.let { result ->
+        ImageCompressResultDialog(
+            result = result,
+            onDismiss = {
+                imageCompressionResult = null
             }
         )
     }

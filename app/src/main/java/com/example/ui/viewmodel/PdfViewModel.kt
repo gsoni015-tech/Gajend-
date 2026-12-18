@@ -13,6 +13,7 @@ import com.example.data.local.PdfEntity
 import com.example.data.local.SortPreferences
 import com.example.data.repository.PdfRepository
 import com.example.data.sync.StorageContentObserver
+import com.example.pdf.ImageCompressionHelper
 import com.example.pdf.PdfToolsHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -642,6 +643,75 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 Toast.makeText(context, "Pages extracted to $cleanTitle", Toast.LENGTH_SHORT).show()
             }
             onComplete(success)
+        }
+    }
+
+    fun inspectImagesForCompression(
+        context: Context,
+        imageUris: List<Uri>,
+        onReady: (ImageCompressionHelper.SelectedImagesSummary?) -> Unit
+    ) {
+        if (imageUris.isEmpty()) {
+            onReady(null)
+            return
+        }
+        viewModelScope.launch {
+            isProcessing.value = true
+            progressMessage.value = "Reading image details..."
+            val summary = try {
+                ImageCompressionHelper.inspectSelectedImages(context, imageUris)
+            } catch (_: Throwable) {
+                null
+            }
+            isProcessing.value = false
+            if (summary == null || summary.items.isEmpty()) {
+                Toast.makeText(context, "Unable to read selected image(s)", Toast.LENGTH_SHORT).show()
+                onReady(null)
+            } else {
+                onReady(summary)
+            }
+        }
+    }
+
+    fun executeCompressImages(
+        context: Context,
+        imageUris: List<Uri>,
+        config: ImageCompressionHelper.CompressionConfig,
+        onComplete: (ImageCompressionHelper.ImageCompressionBatchResult?) -> Unit
+    ) {
+        viewModelScope.launch {
+            isProcessing.value = true
+            progressMessage.value = if (imageUris.size > 1) {
+                "Compressing ${imageUris.size} images (0/${imageUris.size})..."
+            } else {
+                "Compressing image..."
+            }
+            val result = try {
+                ImageCompressionHelper.compressImages(
+                    context = context,
+                    uris = imageUris,
+                    config = config,
+                    onProgress = { completed, total ->
+                        if (total > 1) {
+                            progressMessage.value = "Compressing images ($completed/$total)..."
+                        }
+                    }
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            isProcessing.value = false
+            if (result != null) {
+                val savedText = if (result.totalPercentageSaved > 0) {
+                    "Saved ${result.totalPercentageSaved}% (${ImageCompressionHelper.formatReadableFileSize(result.totalCompressedBytes)})"
+                } else {
+                    "Saved to ${result.displayLocation}"
+                }
+                Toast.makeText(context, savedText, Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(context, "Image compression failed", Toast.LENGTH_SHORT).show()
+            }
+            onComplete(result)
         }
     }
 }
