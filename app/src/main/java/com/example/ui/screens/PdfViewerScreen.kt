@@ -393,6 +393,13 @@ fun PdfViewerScreen(
                                         modifier = Modifier.size(20.dp)
                                     )
                                 }
+                            } else if (isIndexingPdfText) {
+                                Text(
+                                    text = "...",
+                                    fontSize = 11.sp,
+                                    color = BrandPrimary,
+                                    modifier = Modifier.padding(horizontal = 6.dp)
+                                )
                             } else if (DocumentSearchUtils.isSearchableQuery(searchQuery)) {
                                 Text(
                                     text = "0 found",
@@ -894,6 +901,7 @@ fun PdfViewerScreen(
             title = "Page ${content.pageNumber} of $totalPages",
             subtitle = "${content.wordCount} words • ${content.characterCount} chars",
             previewText = content.text,
+            isKrutiDevContent = content.isLegacyKrutiDev,
             emptyPreviewMessage = "No extractable text found on this page (may be a scanned image).",
             primaryActions = listOf(
                 LongPressActionItem(

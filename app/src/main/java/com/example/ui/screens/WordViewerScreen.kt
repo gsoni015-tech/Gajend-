@@ -308,13 +308,17 @@ fun WordViewerScreen(
     val isKrutiActive = (selectedFontOverride == AppFonts.SupportedFont.KRUTI_DEV) ||
             (selectedFontOverride == null && detectedPrimaryFont == AppFonts.SupportedFont.KRUTI_DEV)
 
-    val searchMatchIndices = remember(doc, searchQuery) {
+    val searchMatchIndices = remember(doc, searchQuery, isKrutiActive) {
         val loaded = doc
         if (!DocumentSearchUtils.isSearchableQuery(searchQuery) || loaded == null) {
             emptyList()
         } else {
             loaded.paragraphs.mapIndexedNotNull { index, para ->
-                if (DocumentSearchUtils.containsMultilingual(para.text, searchQuery)) index else null
+                if (DocumentSearchUtils.containsMultilingual(para.text, searchQuery, assumeKrutiDev = isKrutiActive)) {
+                    index
+                } else {
+                    null
+                }
             }
         }
     }
@@ -437,7 +441,7 @@ fun WordViewerScreen(
                                 ) {
                                     Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next Match", tint = BrandPrimary)
                                 }
-                            } else if (DocumentSearchUtils.isSearchableQuery(searchQuery)) {
+                            } else if (!isLoading && DocumentSearchUtils.isSearchableQuery(searchQuery)) {
                                 Text(
                                     text = "0",
                                     fontSize = 11.sp,
@@ -947,6 +951,13 @@ fun WordViewerScreen(
                                                     val localY = (downPosition.y - livePanY) / visualMult
                                                     val visible = wordListState.layoutInfo.visibleItemsInfo
                                                     val hit = visible.firstOrNull { localY >= it.offset && localY <= it.offset + it.size }
+                                                        ?: visible.minByOrNull { item ->
+                                                            when {
+                                                                localY < item.offset -> (item.offset - localY).toFloat()
+                                                                localY > item.offset + item.size -> (localY - (item.offset + item.size)).toFloat()
+                                                                else -> 0f
+                                                            }
+                                                        }
                                                     if (hit != null && hit.index in latestWordDoc.paragraphs.indices) {
                                                         longPressFired = true
                                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -1265,11 +1276,13 @@ fun WordViewerScreen(
                                 val effectiveFontSize = if (para.isHeading) currentHeadingFontSize else currentFontSize
                                 val effectiveLineHeight = if (para.isHeading) currentHeadingLineHeight else currentLineHeight
                                 val effectiveColor = if (para.isHeading) BrandPrimary else TextPrimary
+                                val isMatchPara = isSearchActive &&
+                                    DocumentSearchUtils.isSearchableQuery(searchQuery) &&
+                                    DocumentSearchUtils.containsMultilingual(para.text, searchQuery, assumeKrutiDev = isKrutiActive)
                                 val highlightColor = when {
                                     longPressedParagraphIndex == index -> BrandPrimary.copy(alpha = 0.12f)
                                     isSearchActive && searchMatchIndices.getOrNull(currentMatchPos) == index -> Color(0xFFFEF08A)
-                                    isSearchActive && DocumentSearchUtils.isSearchableQuery(searchQuery) &&
-                                        DocumentSearchUtils.containsMultilingual(para.text, searchQuery) -> Color(0xFFFEF9C3)
+                                    isMatchPara -> Color(0xFFFEF9C3)
                                     else -> Color.Transparent
                                 }
                                 val paraModifier = if (highlightColor != Color.Transparent) {
@@ -1284,7 +1297,7 @@ fun WordViewerScreen(
                                 }
 
                                 if (para.runs.isNotEmpty()) {
-                                    val annotated = remember(para, selectedFontOverride) {
+                                    val annotated = remember(para, selectedFontOverride, isSearchActive, searchQuery, isMatchPara, isKrutiActive) {
                                         buildAnnotatedString {
                                             for (run in para.runs) {
                                                 val runFont = selectedFontOverride ?: run.detectedFont
@@ -1300,6 +1313,26 @@ fun WordViewerScreen(
                                                     append(run.text)
                                                 }
                                             }
+                                            if (isMatchPara && isSearchActive) {
+                                                val fullText = toAnnotatedString().text
+                                                var pos = 0
+                                                while (pos < fullText.length) {
+                                                    val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
+                                                        haystack = fullText,
+                                                        needle = searchQuery,
+                                                        startIndex = pos,
+                                                        assumeKrutiDev = isKrutiActive
+                                                    )
+                                                    if (mStart < 0 || mLen <= 0) break
+                                                    val mEnd = (mStart + mLen).coerceAtMost(fullText.length)
+                                                    addStyle(
+                                                        SpanStyle(background = Color(0xFFFDE047)),
+                                                        start = mStart,
+                                                        end = mEnd
+                                                    )
+                                                    pos = mEnd.coerceAtLeast(pos + 1)
+                                                }
+                                            }
                                         }
                                     }
                                     Text(
@@ -1311,15 +1344,49 @@ fun WordViewerScreen(
                                     )
                                 } else {
                                     val paraFont = selectedFontOverride ?: para.detectedFont
-                                    Text(
-                                        text = para.text,
-                                        fontFamily = paraFont.fontFamily,
-                                        fontSize = effectiveFontSize,
-                                        fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
-                                        color = effectiveColor,
-                                        lineHeight = effectiveLineHeight,
-                                        modifier = paraModifier
-                                    )
+                                    if (isMatchPara && isSearchActive) {
+                                        val highlighted = remember(para.text, searchQuery, isKrutiActive) {
+                                            buildAnnotatedString {
+                                                append(para.text)
+                                                var pos = 0
+                                                while (pos < para.text.length) {
+                                                    val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
+                                                        haystack = para.text,
+                                                        needle = searchQuery,
+                                                        startIndex = pos,
+                                                        assumeKrutiDev = isKrutiActive
+                                                    )
+                                                    if (mStart < 0 || mLen <= 0) break
+                                                    val mEnd = (mStart + mLen).coerceAtMost(para.text.length)
+                                                    addStyle(
+                                                        SpanStyle(background = Color(0xFFFDE047)),
+                                                        start = mStart,
+                                                        end = mEnd
+                                                    )
+                                                    pos = mEnd.coerceAtLeast(pos + 1)
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = highlighted,
+                                            fontFamily = paraFont.fontFamily,
+                                            fontSize = effectiveFontSize,
+                                            fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
+                                            color = effectiveColor,
+                                            lineHeight = effectiveLineHeight,
+                                            modifier = paraModifier
+                                        )
+                                    } else {
+                                        Text(
+                                            text = para.text,
+                                            fontFamily = paraFont.fontFamily,
+                                            fontSize = effectiveFontSize,
+                                            fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
+                                            color = effectiveColor,
+                                            lineHeight = effectiveLineHeight,
+                                            modifier = paraModifier
+                                        )
+                                    }
                                 }
                             }
                             }
@@ -1378,6 +1445,7 @@ fun WordViewerScreen(
             subtitle = "$wordCount words • ${activePara.text.length} chars",
             previewText = activePara.text,
             previewFontFamily = paraFont.fontFamily,
+            isKrutiDevContent = isKrutiActive || (paraFont == AppFonts.SupportedFont.KRUTI_DEV),
             primaryActions = listOf(
                 LongPressActionItem(
                     id = "copy_paragraph",

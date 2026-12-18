@@ -16,8 +16,8 @@ android {
     applicationId = "com.narayani.pdfreader"
     minSdk = 24
     targetSdk = 36
-    versionCode = 11
-    versionName = "1.10"
+    versionCode = 10
+    versionName = "1.9"
 
     // Default to direct in-app APK update for GitHub Releases distribution.
     // Pass -PENABLE_DIRECT_APK_UPDATE=false when building a Google Play Store bundle.

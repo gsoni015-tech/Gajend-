@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,6 +75,7 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.WhiteMixBorder
 import com.example.ui.theme.WhiteMixSurface
+import com.example.util.KrutiDevConverter
 
 object DocumentClipboardPadStore {
     var scratchpadText by mutableStateOf("")
@@ -153,6 +155,7 @@ fun DocumentLongPressSheet(
     subtitle: String? = null,
     previewText: String,
     previewFontFamily: FontFamily? = null,
+    isKrutiDevContent: Boolean = false,
     emptyPreviewMessage: String = "No selectable text found here.",
     primaryActions: List<LongPressActionItem>,
     otherActions: List<LongPressActionItem>,
@@ -165,6 +168,21 @@ fun DocumentLongPressSheet(
     var clipboardSnapshot by remember(title, previewText) {
         mutableStateOf(readFromClipboard(context))
     }
+    val effectiveIsKruti = remember(previewText, isKrutiDevContent) {
+        previewText.isNotBlank() && (isKrutiDevContent || KrutiDevConverter.isLikelyKrutiDev(previewText))
+    }
+    val unicodePreviewText = remember(previewText, effectiveIsKruti) {
+        if (effectiveIsKruti) KrutiDevConverter.krutiDevToUnicode(previewText) else null
+    }
+    var showUnicodePreview by remember(previewText, previewFontFamily, effectiveIsKruti) {
+        mutableStateOf(effectiveIsKruti && previewFontFamily == null)
+    }
+    val activePreviewText = if (showUnicodePreview && !unicodePreviewText.isNullOrBlank()) {
+        unicodePreviewText
+    } else {
+        previewText
+    }
+    val activePreviewFont = if (showUnicodePreview) null else previewFontFamily
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -182,8 +200,8 @@ fun DocumentLongPressSheet(
         ) {
             if (showClipboardPad) {
                 ClipboardPadView(
-                    sourceText = previewText,
-                    fontFamily = previewFontFamily,
+                    sourceText = activePreviewText,
+                    fontFamily = activePreviewFont,
                     onBack = {
                         clipboardSnapshot = readFromClipboard(context)
                         showClipboardPad = false
@@ -292,11 +310,11 @@ fun DocumentLongPressSheet(
                             .verticalScroll(rememberScrollState())
                             .padding(12.dp)
                     ) {
-                        if (previewText.isNotBlank()) {
+                        if (activePreviewText.isNotBlank()) {
                             SelectionContainer {
                                 Text(
-                                    text = previewText,
-                                    fontFamily = previewFontFamily ?: FontFamily.Default,
+                                    text = activePreviewText,
+                                    fontFamily = activePreviewFont ?: FontFamily.Default,
                                     fontSize = 13.5.sp,
                                     lineHeight = 19.sp,
                                     color = TextPrimary
@@ -312,13 +330,40 @@ fun DocumentLongPressSheet(
                     }
                 }
 
-                if (previewText.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Tip: Touch & drag on preview text above to select specific words.",
-                        fontSize = 10.5.sp,
-                        color = TextTertiary
-                    )
+                if (activePreviewText.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Touch & drag on text above to select & copy.",
+                            fontSize = 10.5.sp,
+                            color = TextTertiary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!unicodePreviewText.isNullOrBlank()) {
+                            Surface(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showUnicodePreview = !showUnicodePreview }
+                                    .testTag("long_press_toggle_unicode_preview"),
+                                shape = RoundedCornerShape(8.dp),
+                                color = BrandPrimary.copy(alpha = 0.1f),
+                                border = BorderStroke(1.dp, BrandPrimary.copy(alpha = 0.25f))
+                            ) {
+                                Text(
+                                    text = if (showUnicodePreview) "View Original" else "View Unicode Hindi",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = BrandPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -332,10 +377,31 @@ fun DocumentLongPressSheet(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
 
-                val combinedCopyPasteActions = remember(primaryActions, clipboardSnapshot, previewText, onPasteAndSearch) {
+                val combinedCopyPasteActions = remember(
+                    primaryActions,
+                    clipboardSnapshot,
+                    activePreviewText,
+                    unicodePreviewText,
+                    onPasteAndSearch
+                ) {
                     buildList {
                         addAll(primaryActions)
-                        if (previewText.isNotBlank()) {
+                        if (!unicodePreviewText.isNullOrBlank()) {
+                            add(
+                                LongPressActionItem(
+                                    id = "copy_unicode_hindi",
+                                    label = "Copy Hindi (Unicode)",
+                                    subtitle = "Readable in WhatsApp / Notes",
+                                    icon = Icons.Default.Translate,
+                                    tint = Color(0xFF059669),
+                                    testTag = "long_press_copy_unicode"
+                                ) {
+                                    copyToClipboard(context, "Hindi Text", unicodePreviewText)
+                                    onDismiss()
+                                }
+                            )
+                        }
+                        if (activePreviewText.isNotBlank()) {
                             add(
                                 LongPressActionItem(
                                     id = "add_to_pad",
@@ -347,9 +413,9 @@ fun DocumentLongPressSheet(
                                 ) {
                                     val existing = DocumentClipboardPadStore.scratchpadText
                                     DocumentClipboardPadStore.scratchpadText = if (existing.isBlank()) {
-                                        previewText
+                                        activePreviewText
                                     } else {
-                                        "$existing\n$previewText"
+                                        "$existing\n$activePreviewText"
                                     }
                                     Toast.makeText(context, "Added to Paste Pad", Toast.LENGTH_SHORT).show()
                                     showClipboardPad = true
@@ -493,13 +559,13 @@ private fun ClipboardPadView(
             onClick = onBack,
             modifier = Modifier
                 .minimumInteractiveComponentSize()
-                .size(38.dp)
                 .testTag("paste_pad_back_button")
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = "Back to Actions",
-                tint = TextPrimary
+                tint = TextPrimary,
+                modifier = Modifier.size(22.dp)
             )
         }
         Spacer(modifier = Modifier.width(4.dp))

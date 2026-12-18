@@ -99,13 +99,13 @@ sealed class UpdateCheckState {
 object AppUpdateManager {
     private const val TAG = "AppUpdateManager"
     const val GITHUB_RELEASES_LATEST_API_URL =
-        "https://api.github.com/repos/gsoni015-tech/Gajend/releases/latest"
+        "https://api.github.com/repos/gsoni015-tech/gajend-/releases/latest"
     const val GITHUB_RELEASES_LIST_API_URL =
-        "https://api.github.com/repos/gsoni015-tech/Gajend/releases?per_page=3"
+        "https://api.github.com/repos/gsoni015-tech/gajend-/releases?per_page=3"
     const val GITHUB_COMMITS_API_URL =
-        "https://api.github.com/repos/gsoni015-tech/Gajend/commits?per_page=5"
+        "https://api.github.com/repos/gsoni015-tech/gajend-/commits?per_page=5"
     const val GITHUB_RELEASES_LATEST_WEB_URL =
-        "https://github.com/gsoni015-tech/Gajend/releases/latest"
+        "https://github.com/gsoni015-tech/gajend-/releases/latest"
     const val GOOGLE_DRIVE_UPDATE_SHARE_URL =
         "https://drive.google.com/file/d/1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R/view?usp=drivesdk"
     const val GOOGLE_DRIVE_UPDATE_FILE_ID = "1ysexC-oh3Ntp-0c0l0dCTBgLnj5xiH9R"
@@ -1190,7 +1190,7 @@ object AppUpdateManager {
                 }
                 404 -> RemoteReleaseLookup.Failed(
                     GithubApiException(
-                        "GitHub repository (gsoni015-tech/Gajend) returned 404. If the repository is Private, make it Public or publish a release so the app can check updates."
+                        "GitHub repository (gsoni015-tech/gajend-) returned 404. If the repository is Private, make it Public or publish a release so the app can check updates."
                     )
                 )
                 403, 429 -> RemoteReleaseLookup.Failed(

@@ -486,6 +486,7 @@ fun SmoothZoomableBox(
     enableSingleFingerPan: Boolean = true,
     allowChildDragPassthrough: Boolean = false,
     onLongPress: (() -> Unit)? = null,
+    onLongPressAtContentY: ((contentY: Float) -> Unit)? = null,
     onScrollVerticalDelta: ((rawDeltaPx: Float) -> Float)? = null,
     canScrollVertical: ((direction: Int) -> Boolean)? = null,
     onHorizontalEdgeSwipe: ((direction: Int) -> Boolean)? = null,
@@ -502,6 +503,7 @@ fun SmoothZoomableBox(
     val currentEnableDoubleTapZoom by rememberUpdatedState(enableDoubleTapZoom)
     val currentEnableSingleFingerPan by rememberUpdatedState(enableSingleFingerPan)
     val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val currentOnLongPressAtContentY by rememberUpdatedState(onLongPressAtContentY)
     val currentOnScrollVerticalDelta by rememberUpdatedState(onScrollVerticalDelta)
     val currentCanScrollVertical by rememberUpdatedState(canScrollVertical)
     val currentOnHorizontalEdgeSwipe by rememberUpdatedState(onHorizontalEdgeSwipe)
@@ -644,14 +646,16 @@ fun SmoothZoomableBox(
                             (downPosition - lastTapPosition).getDistance() < doubleTapSlopPx
                         var isDoubleTapDragging = false
                         var prevQuickZoomY = downPosition.y
+                        var longPressFired = false
 
-                        val longPressJob = if (!isPotentialDoubleTap && !childConsumedSingleFinger) {
-                            currentOnLongPress?.let { callback ->
-                                coroutineScope.launch {
-                                    delay(500)
-                                    if (!wasMultiTouchThisGesture && !hasMoved && !isDoubleTapDragging && !childConsumedSingleFinger) {
-                                        callback()
-                                    }
+                        val longPressJob = if (!isPotentialDoubleTap && !childConsumedSingleFinger && (currentOnLongPress != null || currentOnLongPressAtContentY != null)) {
+                            coroutineScope.launch {
+                                delay(450)
+                                if (!wasMultiTouchThisGesture && !hasMoved && !isDoubleTapDragging && !childConsumedSingleFinger) {
+                                    longPressFired = true
+                                    val contentY = (downPosition.y - offsetYState - viewHeight / 2f) / scaleState.coerceAtLeast(0.5f) + viewHeight / 2f
+                                    currentOnLongPressAtContentY?.invoke(contentY)
+                                    currentOnLongPress?.invoke()
                                 }
                             }
                         } else {
@@ -846,6 +850,7 @@ fun SmoothZoomableBox(
 
                         if (
                             currentEnableDoubleTapZoom &&
+                            !longPressFired &&
                             !childConsumedSingleFinger &&
                             !wasMultiTouchThisGesture &&
                             !isDoubleTapDragging &&
@@ -1098,7 +1103,19 @@ private fun ContinuousVerticalViewer(
             maxScale = PdfZoomMath.DEFAULT_MAX_SCALE,
             doubleTapScale = PdfZoomMath.DEFAULT_DOUBLE_TAP_SCALE,
             isPageLocked = isPageLocked,
-            onLongPress = { onPageLongPress(displayPageNumber) },
+            onLongPressAtContentY = { localY ->
+                val visible = listState.layoutInfo.visibleItemsInfo
+                val hitItem = visible.firstOrNull { localY >= it.offset && localY <= it.offset + it.size }
+                    ?: visible.minByOrNull { item ->
+                        when {
+                            localY < item.offset -> (item.offset - localY).toFloat()
+                            localY > item.offset + item.size -> (localY - (item.offset + item.size)).toFloat()
+                            else -> 0f
+                        }
+                    }
+                val pageNum = ((hitItem?.index ?: (displayPageNumber - 1)) + 1).coerceIn(1, pageCount)
+                onPageLongPress(pageNum)
+            },
             onScrollVerticalDelta = { rawDeltaPx ->
                 listState.dispatchRawDelta(rawDeltaPx)
             },

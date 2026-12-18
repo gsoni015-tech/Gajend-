@@ -644,11 +644,11 @@ class ExampleUnitTest {
 
     // GitHub Releases latest API URL & error formatting
     assertEquals(
-      "https://api.github.com/repos/gsoni015-tech/Gajend/releases/latest",
+      "https://api.github.com/repos/gsoni015-tech/gajend-/releases/latest",
       com.example.update.AppUpdateManager.GITHUB_RELEASES_LATEST_API_URL
     )
     assertEquals(
-      "https://github.com/gsoni015-tech/Gajend/releases/latest",
+      "https://github.com/gsoni015-tech/gajend-/releases/latest",
       com.example.update.AppUpdateManager.GITHUB_RELEASES_LATEST_WEB_URL
     )
     val githubMsg = com.example.update.AppUpdateManager.formatUpdateErrorMessage(
@@ -664,7 +664,7 @@ class ExampleUnitTest {
         ## What's Changed
         - **PDF Editor**: Smoother zoom and drag controls
         * Fixed [document lock](https://example.com) dialog
-        **Full Changelog**: https://github.com/gsoni015-tech/Gajend/compare/v1.4...v1.5
+        **Full Changelog**: https://github.com/gsoni015-tech/gajend-/compare/v1.4...v1.5
       """.trimIndent()
     )
     assertTrue(formattedChangelog.contains("What's Changed"))
@@ -756,15 +756,40 @@ class ExampleUnitTest {
 
   @Test
   fun documentSearchUtils_matchesHindiEnglishNfcAndDiacritics() {
-    // Query length rules: single Devanagari char searchable, single ASCII skipped
+    // Query length rules: any non-blank char (Hindi, English, digits) is searchable
     assertTrue(com.example.pdf.text.DocumentSearchUtils.isSearchableQuery("अ"))
-    assertFalse(com.example.pdf.text.DocumentSearchUtils.isSearchableQuery("a"))
+    assertTrue(com.example.pdf.text.DocumentSearchUtils.isSearchableQuery("a"))
+    assertTrue(com.example.pdf.text.DocumentSearchUtils.isSearchableQuery("1"))
     assertTrue(com.example.pdf.text.DocumentSearchUtils.isSearchableQuery("ab"))
+    assertFalse(com.example.pdf.text.DocumentSearchUtils.isSearchableQuery("   "))
 
     // Hindi Devanagari + zero-width char tolerance + strict matra preservation
     assertTrue(com.example.pdf.text.DocumentSearchUtils.containsMultilingual("भारत\u200B एक देश है", "भारत"))
     assertTrue(com.example.pdf.text.DocumentSearchUtils.containsMultilingual("हिन्दी दस्तावेज़", "दस्तावेज़"))
     assertFalse(com.example.pdf.text.DocumentSearchUtils.containsMultilingual("भारत देश", "भरत"))
+
+    // Spaced-kerning & ligature NFKC & digit normalization
+    assertTrue(com.example.pdf.text.DocumentSearchUtils.containsMultilingual("भा र त सरकार", "भारत"))
+    assertTrue(com.example.pdf.text.DocumentSearchUtils.containsMultilingual("ﬁnal report", "final"))
+    assertTrue(com.example.pdf.text.DocumentSearchUtils.containsMultilingual("२०२५ रिपोर्ट", "2025"))
+
+    // Cross-font Kruti Dev -> Unicode Devanagari matching & conversion
+    assertEquals("भारत", com.example.util.KrutiDevConverter.krutiDevToUnicode("Hkkjr"))
+    assertEquals("दिनांक", com.example.util.KrutiDevConverter.krutiDevToUnicode("fnukad"))
+    assertEquals("कार्य", com.example.util.KrutiDevConverter.krutiDevToUnicode("dk;Z"))
+    assertTrue(
+      com.example.pdf.text.DocumentSearchUtils.containsMultilingual(
+        "Hkkjr ljdkj fnukad",
+        "भारत",
+        assumeKrutiDev = true
+      )
+    )
+    assertTrue(
+      com.example.pdf.text.DocumentSearchUtils.containsMultilingual(
+        "lsok esa egksn; dk;kZy;",
+        "कार्यालय"
+      )
+    )
 
     // English case-insensitive & multi-line whitespace-collapsed search
     assertTrue(
@@ -824,6 +849,25 @@ class ExampleUnitTest {
     val englishMatches = com.example.pdf.text.PdfTextExtractor.search(pages, "page one", totalPages = 2)
     assertEquals(1, englishMatches.size)
     assertEquals(1, englishMatches.first().pageNumber)
+  }
+
+  @Test
+  fun pdfTextExtractor_handlesInlineFontsInheritedParentResourcesAndKrutiSearch() {
+    val pageStream = "BT /F1 12 Tf (Hkkjr ljdkj fnukad) Tj ET"
+    val syntheticPdf = buildString {
+      append("%PDF-1.4\n")
+      append("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n")
+      append("2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 << /Subtype /Type1 /BaseFont /KrutiDev010 >> >> >> >> endobj\n")
+      append("3 0 obj << /Type /Page /Parent 2 0 R /Resources << /ProcSet [/PDF /Text] >> /Contents 4 0 R >> endobj\n")
+      append("4 0 obj << /Length ${pageStream.length} >>\nstream\n$pageStream\nendstream\nendobj\n")
+      append("%%EOF")
+    }.toByteArray(Charsets.ISO_8859_1)
+
+    val pages = com.example.pdf.text.PdfTextExtractor.extractAllTextFromBytes(syntheticPdf)
+    assertEquals(1, pages.size)
+    val krutiMatches = com.example.pdf.text.PdfTextExtractor.search(pages, "दिनांक", totalPages = 1)
+    assertEquals(1, krutiMatches.size)
+    assertTrue(krutiMatches.first().matchSnippet.contains("दिनांक"))
   }
 
   @Test

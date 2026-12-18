@@ -169,6 +169,7 @@ private data class ExcelLongPressSelection(
 )
 
 private data class ExcelSearchHit(
+    val sheetIndex: Int,
     val rowIndex: Int,
     val colIndex: Int
 )
@@ -207,6 +208,7 @@ fun ExcelViewerScreen(
     var isSearchActive by remember(entity.path) { mutableStateOf(false) }
     var searchQuery by remember(entity.path) { mutableStateOf("") }
     var currentMatchPos by remember(entity.path) { mutableIntStateOf(0) }
+    var pendingSearchHitJump by remember(entity.path) { mutableStateOf<ExcelSearchHit?>(null) }
 
     BackHandler {
         if (isSearchActive) {
@@ -363,27 +365,6 @@ fun ExcelViewerScreen(
         isLoading = false
     }
 
-    LaunchedEffect(selectedSheetIndex) {
-        zoomAnimationJob?.cancel()
-        panFlingJob?.cancel()
-        livePanX = 0f
-        livePanY = 0f
-        panXAnim.snapTo(0f)
-        panYAnim.snapTo(0f)
-        pendingCommitScrollX = null
-        horizontalScrollState.scrollTo(0)
-        gridListState.scrollToItem(0)
-        cardListState.scrollToItem(0)
-    }
-
-    LaunchedEffect(committedScale, pendingCommitScrollX) {
-        val targetX = pendingCommitScrollX ?: return@LaunchedEffect
-        horizontalScrollState.scrollTo(targetX.coerceAtLeast(0))
-        livePanX = 0f
-        panXAnim.snapTo(0f)
-        pendingCommitScrollX = null
-    }
-
     val detectedPrimaryFont = excelDoc?.primaryDetectedFont ?: AppFonts.SupportedFont.ENGLISH_OPEN_SANS
     val activeFontLabel = if (selectedFontOverride == null) {
         "Auto (${detectedPrimaryFont.displayName.substringBefore(" (")})"
@@ -403,21 +384,26 @@ fun ExcelViewerScreen(
         name to data
     }
 
-    val searchHits = remember(activeSheetNameAndData, searchQuery) {
-        val sheet = activeSheetNameAndData?.second
-        if (!DocumentSearchUtils.isSearchableQuery(searchQuery) || sheet == null) {
+    val searchHits = remember(excelDoc, searchQuery, isKrutiActive) {
+        val doc = excelDoc
+        if (!DocumentSearchUtils.isSearchableQuery(searchQuery) || doc == null) {
             emptyList()
         } else {
             buildList {
-                sheet.headers.forEachIndexed { colIdx, header ->
-                    if (DocumentSearchUtils.containsMultilingual(header, searchQuery)) {
-                        add(ExcelSearchHit(rowIndex = -1, colIndex = colIdx))
+                doc.sheets.values.forEachIndexed { sIdx, sheet ->
+                    sheet.headers.forEachIndexed { colIdx, header ->
+                        val headerIsKruti = isKrutiActive || sheet.headerFonts.getOrNull(colIdx) == AppFonts.SupportedFont.KRUTI_DEV
+                        if (DocumentSearchUtils.containsMultilingual(header, searchQuery, assumeKrutiDev = headerIsKruti)) {
+                            add(ExcelSearchHit(sheetIndex = sIdx, rowIndex = -1, colIndex = colIdx))
+                        }
                     }
-                }
-                sheet.rows.forEachIndexed { rowIdx, row ->
-                    row.forEachIndexed { colIdx, cell ->
-                        if (DocumentSearchUtils.containsMultilingual(cell, searchQuery)) {
-                            add(ExcelSearchHit(rowIndex = rowIdx, colIndex = colIdx))
+                    sheet.rows.forEachIndexed { rowIdx, row ->
+                        val rowFonts = sheet.rowFonts.getOrNull(rowIdx)
+                        row.forEachIndexed { colIdx, cell ->
+                            val cellIsKruti = isKrutiActive || rowFonts?.getOrNull(colIdx) == AppFonts.SupportedFont.KRUTI_DEV
+                            if (DocumentSearchUtils.containsMultilingual(cell, searchQuery, assumeKrutiDev = cellIsKruti)) {
+                                add(ExcelSearchHit(sheetIndex = sIdx, rowIndex = rowIdx, colIndex = colIdx))
+                            }
                         }
                     }
                 }
@@ -425,7 +411,7 @@ fun ExcelViewerScreen(
         }
     }
 
-    val jumpToExcelHit: suspend (ExcelSearchHit) -> Unit = { hit ->
+    val scrollToExcelHitInActiveSheet: suspend (ExcelSearchHit) -> Unit = { hit ->
         if (isListView) {
             cardListState.animateScrollToItem(hit.rowIndex.coerceAtLeast(0))
         } else {
@@ -435,6 +421,42 @@ fun ExcelViewerScreen(
             val targetX = (hit.colIndex * cellWidthPx).roundToInt().coerceAtLeast(0)
             horizontalScrollState.animateScrollTo(targetX)
         }
+    }
+
+    val jumpToExcelHit: suspend (ExcelSearchHit) -> Unit = { hit ->
+        if (hit.sheetIndex != selectedSheetIndex) {
+            pendingSearchHitJump = hit
+            selectedSheetIndex = hit.sheetIndex
+        } else {
+            scrollToExcelHitInActiveSheet(hit)
+        }
+    }
+
+    LaunchedEffect(selectedSheetIndex) {
+        zoomAnimationJob?.cancel()
+        panFlingJob?.cancel()
+        livePanX = 0f
+        livePanY = 0f
+        panXAnim.snapTo(0f)
+        panYAnim.snapTo(0f)
+        pendingCommitScrollX = null
+        val pendingHit = pendingSearchHitJump
+        if (pendingHit != null && pendingHit.sheetIndex == selectedSheetIndex) {
+            pendingSearchHitJump = null
+            scrollToExcelHitInActiveSheet(pendingHit)
+        } else {
+            horizontalScrollState.scrollTo(0)
+            gridListState.scrollToItem(0)
+            cardListState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(committedScale, pendingCommitScrollX) {
+        val targetX = pendingCommitScrollX ?: return@LaunchedEffect
+        horizontalScrollState.scrollTo(targetX.coerceAtLeast(0))
+        livePanX = 0f
+        panXAnim.snapTo(0f)
+        pendingCommitScrollX = null
     }
 
     LaunchedEffect(searchHits) {
@@ -548,7 +570,7 @@ fun ExcelViewerScreen(
                                 ) {
                                     Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next Match", tint = BrandPrimary)
                                 }
-                            } else if (searchQuery.trim().length >= 2) {
+                            } else if (!isLoading && DocumentSearchUtils.isSearchableQuery(searchQuery)) {
                                 Text(
                                     text = "0",
                                     fontSize = 11.sp,
@@ -1250,8 +1272,16 @@ fun ExcelViewerScreen(
                                                     val localY = (downPosition.y - livePanY) / visualMult
 
                                                     if (isListView) {
-                                                        val hit = cardListState.layoutInfo.visibleItemsInfo
+                                                        val visibleCards = cardListState.layoutInfo.visibleItemsInfo
+                                                        val hit = visibleCards
                                                             .firstOrNull { localY >= it.offset && localY <= it.offset + it.size }
+                                                            ?: visibleCards.minByOrNull { item ->
+                                                                when {
+                                                                    localY < item.offset -> (item.offset - localY).toFloat()
+                                                                    localY > item.offset + item.size -> (localY - (item.offset + item.size)).toFloat()
+                                                                    else -> 0f
+                                                                }
+                                                            }
                                                         val rIdx = hit?.index ?: -1
                                                         if (rIdx in s.rows.indices) {
                                                             longPressFired = true
@@ -1276,8 +1306,16 @@ fun ExcelViewerScreen(
                                                         }
                                                     } else {
                                                         val adjY = localY - latestGridPadPx
-                                                        val hit = gridListState.layoutInfo.visibleItemsInfo
+                                                        val visibleGrid = gridListState.layoutInfo.visibleItemsInfo
+                                                        val hit = visibleGrid
                                                             .firstOrNull { adjY >= it.offset && adjY <= it.offset + it.size }
+                                                            ?: visibleGrid.minByOrNull { item ->
+                                                                when {
+                                                                    adjY < item.offset -> (item.offset - adjY).toFloat()
+                                                                    adjY > item.offset + item.size -> (adjY - (item.offset + item.size)).toFloat()
+                                                                    else -> 0f
+                                                                }
+                                                            }
                                                         if (hit != null) {
                                                             val rIdx = if (hit.index == 0) -1 else hit.index - 1
                                                             if (rIdx in -1 until s.rows.size) {
@@ -1631,8 +1669,15 @@ fun ExcelViewerScreen(
                                                 val rowFonts = sheet.rowFonts.getOrNull(rowIndex)
                                                 val isRowSearchMatch = isSearchActive &&
                                                     DocumentSearchUtils.isSearchableQuery(searchQuery) &&
-                                                    rowCells.any { DocumentSearchUtils.containsMultilingual(it, searchQuery) }
-                                                val isActiveRowHit = isSearchActive && searchHits.getOrNull(currentMatchPos)?.rowIndex == rowIndex
+                                                    rowCells.withIndex().any { (cIdx, cellVal) ->
+                                                        val cellKruti = isKrutiActive || rowFonts?.getOrNull(cIdx) == AppFonts.SupportedFont.KRUTI_DEV
+                                                        DocumentSearchUtils.containsMultilingual(cellVal, searchQuery, assumeKrutiDev = cellKruti)
+                                                    }
+                                                val currentHit = searchHits.getOrNull(currentMatchPos)
+                                                val isActiveRowHit = isSearchActive &&
+                                                    currentHit != null &&
+                                                    currentHit.sheetIndex == selectedSheetIndex &&
+                                                    currentHit.rowIndex == rowIndex
                                                 Surface(
                                                     modifier = Modifier.fillMaxWidth(),
                                                     shape = RoundedCornerShape(8.dp),
@@ -1751,10 +1796,14 @@ fun ExcelViewerScreen(
                                                             val headerFont = selectedFontOverride
                                                                 ?: sheet.headerFonts.getOrNull(colIdx)
                                                                 ?: detectedPrimaryFont
+                                                            val headerKruti = isKrutiActive || headerFont == AppFonts.SupportedFont.KRUTI_DEV
                                                             val isSelectedCell = activeSelection?.rowIndex == -1 && activeSelection.colIndex == colIdx
-                                                            val isActiveHitCell = activeHit?.rowIndex == -1 && activeHit.colIndex == colIdx
-                                                            val isMatchCell = trimmedQuery.length >= 2 &&
-                                                                header.contains(trimmedQuery, ignoreCase = true)
+                                                            val isActiveHitCell = activeHit != null &&
+                                                                activeHit.sheetIndex == selectedSheetIndex &&
+                                                                activeHit.rowIndex == -1 &&
+                                                                activeHit.colIndex == colIdx
+                                                            val isMatchCell = DocumentSearchUtils.isSearchableQuery(trimmedQuery) &&
+                                                                DocumentSearchUtils.containsMultilingual(header, trimmedQuery, assumeKrutiDev = headerKruti)
                                                             val cellBg = when {
                                                                 isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
                                                                 isActiveHitCell -> Color(0xFFFEF08A)
@@ -1804,10 +1853,14 @@ fun ExcelViewerScreen(
                                                             val cellFont = selectedFontOverride
                                                                 ?: rowFonts?.getOrNull(colIdx)
                                                                 ?: detectedPrimaryFont
+                                                            val cellKruti = isKrutiActive || cellFont == AppFonts.SupportedFont.KRUTI_DEV
                                                             val isSelectedCell = activeSelection?.rowIndex == rowIndex && activeSelection.colIndex == colIdx
-                                                            val isActiveHitCell = activeHit?.rowIndex == rowIndex && activeHit.colIndex == colIdx
+                                                            val isActiveHitCell = activeHit != null &&
+                                                                activeHit.sheetIndex == selectedSheetIndex &&
+                                                                activeHit.rowIndex == rowIndex &&
+                                                                activeHit.colIndex == colIdx
                                                             val isMatchCell = DocumentSearchUtils.isSearchableQuery(trimmedQuery) &&
-                                                                DocumentSearchUtils.containsMultilingual(cell, trimmedQuery)
+                                                                DocumentSearchUtils.containsMultilingual(cell, trimmedQuery, assumeKrutiDev = cellKruti)
                                                             val cellBg = when {
                                                                 isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
                                                                 isActiveHitCell -> Color(0xFFFEF08A)
@@ -2095,6 +2148,7 @@ fun ExcelViewerScreen(
             subtitle = subtitleText,
             previewText = sel.previewText,
             previewFontFamily = sel.font.fontFamily,
+            isKrutiDevContent = isKrutiActive || (sel.font == AppFonts.SupportedFont.KRUTI_DEV),
             emptyPreviewMessage = "This cell is empty.",
             primaryActions = primaryCopyActions,
             otherActions = listOf(

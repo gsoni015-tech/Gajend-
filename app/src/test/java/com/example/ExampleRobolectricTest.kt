@@ -885,18 +885,18 @@ class ExampleRobolectricTest {
         "tag_name": "v1.5",
         "name": "Narayani PDF Reader v1.5",
         "draft": false,
-        "html_url": "https://github.com/gsoni015-tech/Gajend/releases/tag/v1.5",
+        "html_url": "https://github.com/gsoni015-tech/gajend-/releases/tag/v1.5",
         "body": "- Improved PDF editor gestures\n- Added GitHub auto update check",
         "assets": [
           {
             "name": "mapping.txt",
             "content_type": "text/plain",
-            "browser_download_url": "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/mapping.txt"
+            "browser_download_url": "https://github.com/gsoni015-tech/gajend-/releases/download/v1.5/mapping.txt"
           },
           {
             "name": "app-release.apk",
             "content_type": "application/vnd.android.package-archive",
-            "browser_download_url": "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/app-release.apk"
+            "browser_download_url": "https://github.com/gsoni015-tech/gajend-/releases/download/v1.5/app-release.apk"
           }
         ]
       }
@@ -907,7 +907,7 @@ class ExampleRobolectricTest {
     assertEquals("1.5", parsedGithubRelease!!.latestVersionName)
     assertEquals(0L, parsedGithubRelease.latestVersionCode)
     assertEquals(
-      "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/app-release.apk",
+      "https://github.com/gsoni015-tech/gajend-/releases/download/v1.5/app-release.apk",
       parsedGithubRelease.apkUrl
     )
     assertEquals(true, parsedGithubRelease.releaseNotes.contains("Improved PDF editor gestures"))
@@ -934,11 +934,11 @@ class ExampleRobolectricTest {
       )
     )
     val githubNoApkRelease = com.example.update.AppUpdateManager.parseGithubReleaseJson(
-      """{"tag_name": "v1.6", "draft": false, "html_url": "https://github.com/gsoni015-tech/Gajend/releases/tag/v1.6", "assets": []}"""
+      """{"tag_name": "v1.6", "draft": false, "html_url": "https://github.com/gsoni015-tech/gajend-/releases/tag/v1.6", "assets": []}"""
     )
     assertNotNull(githubNoApkRelease)
     assertEquals(
-      "https://github.com/gsoni015-tech/Gajend/releases/tag/v1.6",
+      "https://github.com/gsoni015-tech/gajend-/releases/tag/v1.6",
       githubNoApkRelease!!.apkUrl
     )
 
@@ -969,7 +969,7 @@ class ExampleRobolectricTest {
     ).performClick()
     composeTestRule.waitForIdle()
     assertEquals(
-      "https://github.com/gsoni015-tech/Gajend/releases/download/v1.5/app-release.apk",
+      "https://github.com/gsoni015-tech/gajend-/releases/download/v1.5/app-release.apk",
       downloadedRelease?.apkUrl
     )
 
@@ -1025,13 +1025,13 @@ class ExampleRobolectricTest {
           "tag_name": "v1.6",
           "name": "Narayani PDF Reader v1.6 (Build 7)",
           "draft": false,
-          "html_url": "https://github.com/gsoni015-tech/Gajend/releases/tag/v1.6",
+          "html_url": "https://github.com/gsoni015-tech/gajend-/releases/tag/v1.6",
           "body": "versionCode=7\n- Direct APK install",
           "assets": [
             {
               "name": "app-release.apk",
               "content_type": "application/vnd.android.package-archive",
-              "browser_download_url": "https://github.com/gsoni015-tech/Gajend/releases/download/v1.6/app-release.apk"
+              "browser_download_url": "https://github.com/gsoni015-tech/gajend-/releases/download/v1.6/app-release.apk"
             }
           ]
         }
