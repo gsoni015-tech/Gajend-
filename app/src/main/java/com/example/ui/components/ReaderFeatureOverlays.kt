@@ -156,9 +156,10 @@ fun PdfSearchResultsListOverlay(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        val safeDisplayIndex = currentMatchIndex.coerceIn(0, (matches.size - 1).coerceAtLeast(0))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "${currentMatchIndex + 1}/${matches.size} (${uniquePageCount}p)",
+                            text = "${safeDisplayIndex + 1}/${matches.size} (${uniquePageCount}p)",
                             color = Color(0xFF94A3B8),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold
@@ -652,10 +653,10 @@ fun AllSavedBookmarksDialog(
 
 private fun highlightSearchSnippet(snippet: String, query: String, isActive: Boolean) = buildAnnotatedString {
     append(snippet)
-    if (!DocumentSearchUtils.isSearchableQuery(query)) return@buildAnnotatedString
+    if (snippet.isEmpty() || !DocumentSearchUtils.isSearchableQuery(query)) return@buildAnnotatedString
     val (idx, len) = DocumentSearchUtils.indexOfMultilingual(snippet, query)
-    if (idx >= 0 && len > 0) {
-        val end = (idx + len).coerceAtMost(snippet.length)
+    if (idx in 0 until snippet.length && len > 0) {
+        val end = (idx + len).coerceIn(idx + 1, snippet.length)
         addStyle(
             style = SpanStyle(
                 background = if (isActive) Color(0xFFFBBF24) else Color(0xFFFDE047).copy(alpha = 0.78f),

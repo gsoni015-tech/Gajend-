@@ -55,9 +55,11 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Search
@@ -143,6 +145,7 @@ import com.example.ui.components.copyToClipboard
 import com.example.ui.components.readFromClipboard
 import com.example.ui.components.sharePlainText
 import com.example.ui.theme.AppFonts
+import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -179,10 +182,13 @@ private data class ExcelSearchHit(
 fun ExcelViewerScreen(
     entity: PdfEntity,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDelete: ((PdfEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     val handleBack: () -> Unit = {
         if (activity != null) {
             AdMobManager.showBackPressInterstitial(activity) { onBack() }
@@ -705,19 +711,6 @@ fun ExcelViewerScreen(
                             )
                         }
 
-                        // Open with external app (Excel, Sheets)
-                        IconButton(
-                            onClick = { openExcelInExternalApp(context, entity) },
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.OpenInNew,
-                                contentDescription = "Open with Excel or Sheets",
-                                tint = BrandPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
                         // View Mode Toggle (Table Grid vs Vertical Card List)
                         IconButton(
                             onClick = { isListView = !isListView },
@@ -729,6 +722,62 @@ fun ExcelViewerScreen(
                                 tint = BrandPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
+
+                        // More options menu (Open external + Delete File)
+                        Box {
+                            IconButton(
+                                onClick = { showMoreMenu = true },
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .testTag("viewer_more_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "More",
+                                    tint = BrandPrimary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+
+                            DropdownMenu(
+                                expanded = showMoreMenu,
+                                onDismissRequest = { showMoreMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Open with Excel or Sheets") },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        openExcelInExternalApp(context, entity)
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.OpenInNew,
+                                            contentDescription = "Open with Excel or Sheets",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                )
+                                if (onDelete != null) {
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text("Delete File", color = BrandCrimson) },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            showDeleteConfirmDialog = true
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "Delete File",
+                                                tint = BrandCrimson,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("viewer_delete_file_option")
+                                    )
+                                }
+                            }
                         }
                     }
                     }
@@ -2215,6 +2264,31 @@ fun ExcelViewerScreen(
                 currentMatchPos = 0
             },
             onDismiss = { longPressSelection = null }
+        )
+    }
+
+    if (showDeleteConfirmDialog && onDelete != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmDialog = false },
+            title = { Text("Delete Document?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = { Text("Are you sure you want to delete \"${entity.title}\"? This action cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirmDialog = false
+                        onDelete(entity)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson),
+                    modifier = Modifier.testTag("viewer_delete_confirm_button")
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 }

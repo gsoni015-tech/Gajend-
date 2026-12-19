@@ -52,8 +52,10 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Search
@@ -62,6 +64,9 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -73,6 +78,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -152,10 +158,13 @@ import kotlin.math.roundToInt
 fun WordViewerScreen(
     entity: PdfEntity,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDelete: ((PdfEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     val handleBack: () -> Unit = {
         if (activity != null) {
             AdMobManager.showBackPressInterstitial(activity) { onBack() }
@@ -559,19 +568,60 @@ fun WordViewerScreen(
                             )
                         }
 
-                        // Open with external Office app (Word, Docs)
-                        IconButton(
-                            onClick = {
-                                openWordInExternalApp(context, entity)
-                            },
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.OpenInNew,
-                                contentDescription = "Open with external app",
-                                tint = BrandPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
+                        // More options menu (Open external + Delete File)
+                        Box {
+                            IconButton(
+                                onClick = { showMoreMenu = true },
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .testTag("viewer_more_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MoreVert,
+                                    contentDescription = "More",
+                                    tint = BrandPrimary,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+
+                            DropdownMenu(
+                                expanded = showMoreMenu,
+                                onDismissRequest = { showMoreMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Open with external app") },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        openWordInExternalApp(context, entity)
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.OpenInNew,
+                                            contentDescription = "Open with external app",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                )
+                                if (onDelete != null) {
+                                    HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text("Delete File", color = BrandCrimson) },
+                                        onClick = {
+                                            showMoreMenu = false
+                                            showDeleteConfirmDialog = true
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "Delete File",
+                                                tint = BrandCrimson,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("viewer_delete_file_option")
+                                    )
+                                }
+                            }
                         }
                     }
                     }
@@ -1538,6 +1588,31 @@ fun WordViewerScreen(
             onDismiss = {
                 longPressedParagraph = null
                 longPressedParagraphIndex = null
+            }
+        )
+    }
+
+    if (showDeleteConfirmDialog && onDelete != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmDialog = false },
+            title = { Text("Delete Document?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = { Text("Are you sure you want to delete \"${entity.title}\"? This action cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirmDialog = false
+                        onDelete(entity)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson),
+                    modifier = Modifier.testTag("viewer_delete_confirm_button")
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmDialog = false }) {
+                    Text("Cancel")
+                }
             }
         )
     }

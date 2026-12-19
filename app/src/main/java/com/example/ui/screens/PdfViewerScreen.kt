@@ -46,7 +46,10 @@ import com.example.ui.components.LongPressActionItem
 import com.example.ui.components.copyToClipboard
 import com.example.ui.components.readFromClipboard
 import com.example.ui.components.sharePlainText
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -55,12 +58,15 @@ import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewSidebar
 import androidx.compose.material.icons.filled.WbSunny
@@ -70,6 +76,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -162,6 +169,7 @@ fun PdfViewerScreen(
     var showThumbnailStrip by remember { mutableStateOf(false) }
 
     var readerTheme by remember { mutableStateOf(ReaderThemeMode.LIGHT) }
+    var scrollMode by remember(entity.path) { mutableStateOf(PdfViewerScrollMode.CONTINUOUS_VERTICAL) }
     var currentPage by remember(entity.path) { mutableIntStateOf(initialPage.coerceAtLeast(1)) }
     var totalPages by remember(entity.path) { mutableIntStateOf(1) }
     var showGoToPageDialog by remember { mutableStateOf(false) }
@@ -228,12 +236,23 @@ fun PdfViewerScreen(
 
     LaunchedEffect(searchQuery, allPdfTextMap, allPdfTextLayoutMap) {
         if (DocumentSearchUtils.isSearchableQuery(searchQuery)) {
-            val matches = PdfTextExtractor.searchWithBounds(
-                pageTextMap = allPdfTextMap,
-                pageLayoutMap = allPdfTextLayoutMap,
-                query = searchQuery,
-                totalPages = totalPages
-            )
+            delay(150L)
+            val querySnapshot = searchQuery
+            val textMapSnapshot = allPdfTextMap
+            val layoutMapSnapshot = allPdfTextLayoutMap
+            val pagesSnapshot = totalPages
+            val matches = withContext(Dispatchers.Default) {
+                try {
+                    PdfTextExtractor.searchWithBounds(
+                        pageTextMap = textMapSnapshot,
+                        pageLayoutMap = layoutMapSnapshot,
+                        query = querySnapshot,
+                        totalPages = pagesSnapshot
+                    )
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+            }
             searchMatches = matches
             currentMatchIndex = 0
             if (matches.isNotEmpty()) {
@@ -288,6 +307,7 @@ fun PdfViewerScreen(
     var showMenu by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
     var showCompressDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirmDialog by remember { mutableStateOf(false) }
 
     val isBookmarked by viewModel.currentBookmarkStatus.collectAsState()
     val currentBookmarks by viewModel.currentBookmarks.collectAsState()
@@ -383,8 +403,9 @@ fun PdfViewerScreen(
                             )
 
                             if (searchMatches.isNotEmpty()) {
+                                val safeIdx = currentMatchIndex.coerceIn(0, searchMatches.size - 1)
                                 Text(
-                                    text = "${currentMatchIndex + 1}/${searchMatches.size}",
+                                    text = "${safeIdx + 1}/${searchMatches.size}",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = BrandPrimary,
@@ -393,9 +414,11 @@ fun PdfViewerScreen(
 
                                 IconButton(
                                     onClick = {
-                                        if (searchMatches.isNotEmpty()) {
-                                            currentMatchIndex = if (currentMatchIndex > 0) currentMatchIndex - 1 else searchMatches.size - 1
-                                            jumpToMatch(searchMatches[currentMatchIndex])
+                                        val list = searchMatches
+                                        if (list.isNotEmpty()) {
+                                            val nextIdx = if (currentMatchIndex > 0) (currentMatchIndex - 1).coerceAtMost(list.lastIndex) else list.lastIndex
+                                            currentMatchIndex = nextIdx
+                                            list.getOrNull(nextIdx)?.let { jumpToMatch(it) }
                                         }
                                     },
                                     modifier = Modifier.size(32.dp)
@@ -410,9 +433,11 @@ fun PdfViewerScreen(
 
                                 IconButton(
                                     onClick = {
-                                        if (searchMatches.isNotEmpty()) {
-                                            currentMatchIndex = (currentMatchIndex + 1) % searchMatches.size
-                                            jumpToMatch(searchMatches[currentMatchIndex])
+                                        val list = searchMatches
+                                        if (list.isNotEmpty()) {
+                                            val nextIdx = (currentMatchIndex + 1) % list.size
+                                            currentMatchIndex = nextIdx
+                                            list.getOrNull(nextIdx)?.let { jumpToMatch(it) }
                                         }
                                     },
                                     modifier = Modifier.size(32.dp)
@@ -498,6 +523,44 @@ fun PdfViewerScreen(
                                 contentDescription = "Search in PDF",
                                 tint = BrandPrimary,
                                 modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        // Horizontal / Vertical Slide Toggle Button
+                        IconButton(
+                            onClick = {
+                                val nextMode = if (scrollMode == PdfViewerScrollMode.CONTINUOUS_VERTICAL) {
+                                    PdfViewerScrollMode.PAGED_HORIZONTAL
+                                } else {
+                                    PdfViewerScrollMode.CONTINUOUS_VERTICAL
+                                }
+                                targetPageToJump = currentPage
+                                targetPageScrollFractionY = null
+                                targetPageJumpTrigger++
+                                scrollMode = nextMode
+                                Toast.makeText(
+                                    context,
+                                    if (nextMode == PdfViewerScrollMode.PAGED_HORIZONTAL) "Horizontal slide mode" else "Vertical scroll mode",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            modifier = Modifier.testTag("viewer_scroll_mode_toggle")
+                        ) {
+                            Icon(
+                                imageVector = if (scrollMode == PdfViewerScrollMode.CONTINUOUS_VERTICAL) {
+                                    Icons.Default.SwapHoriz
+                                } else {
+                                    Icons.Default.SwapVert
+                                },
+                                contentDescription = if (scrollMode == PdfViewerScrollMode.CONTINUOUS_VERTICAL) {
+                                    "Switch to horizontal slide"
+                                } else {
+                                    "Switch to vertical scroll"
+                                },
+                                tint = if (scrollMode == PdfViewerScrollMode.PAGED_HORIZONTAL) BrandPrimary else {
+                                    if (readerTheme == ReaderThemeMode.DARK) Color.White else TextSecondary
+                                },
+                                modifier = Modifier.size(20.dp)
                             )
                         }
 
@@ -655,6 +718,23 @@ fun PdfViewerScreen(
                                     },
                                     leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) }
                                 )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("Delete File", color = BrandCrimson) },
+                                    onClick = {
+                                        showMenu = false
+                                        showDeleteConfirmDialog = true
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Delete File",
+                                            tint = BrandCrimson,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("viewer_delete_file_option")
+                                )
                             }
                         }
                 }
@@ -690,7 +770,7 @@ fun PdfViewerScreen(
             ComposePdfViewer(
                 file = file,
                 uriString = entity.uriString,
-                scrollMode = PdfViewerScrollMode.CONTINUOUS_VERTICAL,
+                scrollMode = scrollMode,
                 readerTheme = readerTheme,
                 targetPage = targetPageToJump,
                 targetPageJumpTrigger = targetPageJumpTrigger,
@@ -720,6 +800,9 @@ fun PdfViewerScreen(
                     currentPage = page
                     totalPages = total
                     viewModel.checkBookmarkStatus(entity.path, page)
+                },
+                onOpenExternal = {
+                    openPdfInExternalApp(context, file, entity.uriString)
                 }
             )
 
@@ -928,6 +1011,32 @@ fun PdfViewerScreen(
         )
     }
 
+    if (showDeleteConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmDialog = false },
+            title = { Text("Delete Document?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = { Text("Are you sure you want to delete \"${entity.title}\"? This action cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirmDialog = false
+                        onBack()
+                        viewModel.deletePdf(entity)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson),
+                    modifier = Modifier.testTag("viewer_delete_confirm_button")
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     // Long-Press / Extract Text Action Sheet (Copy, Paste Pad, Bookmark, Search, Edit, Print, Share)
     if (showExtractDialog && extractedTextContent != null) {
         val content = extractedTextContent!!
@@ -1059,5 +1168,25 @@ private fun sharePdf(context: Context, file: File) {
         context.startActivity(Intent.createChooser(shareIntent, "Share Document"))
     } catch (e: Exception) {
         Toast.makeText(context, "Error sharing file: ${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun openPdfInExternalApp(context: Context, file: File, uriString: String?) {
+    try {
+        val uri = if (file.exists() && file.canRead()) {
+            FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+        } else if (!uriString.isNullOrBlank()) {
+            android.net.Uri.parse(uriString)
+        } else {
+            Toast.makeText(context, "File not accessible", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/pdf")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "Open PDF with"))
+    } catch (e: Exception) {
+        Toast.makeText(context, "No external PDF app found: ${e.message}", Toast.LENGTH_SHORT).show()
     }
 }

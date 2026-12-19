@@ -94,20 +94,19 @@ fun AdMobBannerView(
         modifier = containerModifier.testTag("banner_ad_container")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            HorizontalDivider(color = BrandPrimary.copy(alpha = 0.22f), thickness = 1.dp)
+            HorizontalDivider(color = BrandPrimary.copy(alpha = 0.18f), thickness = 0.5.dp)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 3.dp)
                     .defaultMinSize(minHeight = 50.dp)
-                    .height(52.dp),
+                    .height(50.dp),
                 contentAlignment = Alignment.Center
             ) {
                 if (bannerState != BannerAdState.LOADED) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 10.dp, vertical = 2.dp),
+                            .padding(horizontal = 10.dp, vertical = 3.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Surface(
@@ -116,14 +115,14 @@ fun AdMobBannerView(
                                 .testTag("banner_ad_placeholder"),
                             shape = RoundedCornerShape(8.dp),
                             color = WhiteMixSurface,
-                            border = BorderStroke(1.dp, BrandPrimary.copy(alpha = 0.3f))
+                            border = BorderStroke(0.8.dp, BrandPrimary.copy(alpha = 0.25f))
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .padding(horizontal = 12.dp)
+                                    .padding(horizontal = 10.dp)
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
@@ -132,22 +131,22 @@ fun AdMobBannerView(
                                 ) {
                                     Text(
                                         text = "AD",
-                                        fontSize = 10.sp,
+                                        fontSize = 9.5.sp,
                                         fontWeight = FontWeight.ExtraBold,
                                         color = AdBadgeAmber,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = if (bannerState == BannerAdState.LOADING) {
-                                        "Sponsored • Waiting for ad..."
+                                        "Sponsored • Loading ad..."
                                     } else {
-                                        "Narayani PDF Reader • Ad Space"
+                                        "Narayani PDF Reader"
                                     },
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
                                     color = TextSecondary,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -188,7 +187,7 @@ fun AdMobBannerView(
                     )
                 }
             }
-            HorizontalDivider(color = BrandPrimary.copy(alpha = 0.16f), thickness = 1.dp)
+            HorizontalDivider(color = BrandPrimary.copy(alpha = 0.14f), thickness = 0.5.dp)
         }
     }
 }

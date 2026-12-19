@@ -19,7 +19,9 @@ data class NormalizedTextRect(
     val height: Float get() = (bottom - top).coerceAtLeast(0f)
     val centerY: Float get() = (top + bottom) * 0.5f
 
-    fun isValid(): Boolean = right > left && bottom > top
+    fun isValid(): Boolean =
+        left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite() &&
+            right > left && bottom > top
 }
 
 /**
@@ -330,6 +332,10 @@ internal object PdfTextBoundsExtractor {
                 mapToNormalized(p3.first, p3.second, geometry),
                 mapToNormalized(p4.first, p4.second, geometry)
             )
+            if (normCorners.any { !it.first.isFinite() || !it.second.isFinite() }) {
+                tm = multiplyMatrix(floatArrayOf(1f, 0f, 0f, 1f, if (rawWidth.isFinite()) rawWidth else 0f, 0f), tm)
+                return
+            }
             val left = normCorners.minOf { it.first }.coerceIn(0f, 1f)
             val right = normCorners.maxOf { it.first }.coerceIn(left, 1f)
             val top = normCorners.minOf { it.second }.coerceIn(0f, 1f)
@@ -425,7 +431,7 @@ internal object PdfTextBoundsExtractor {
                     c == '(' -> {
                         val (rawBytes, nextIdx) = PdfTextExtractor.readPdfLiteralStringBytesInternal(content, i)
                         decodeAndEmitLiteral(rawBytes)
-                        i = nextIdx
+                        i = if (nextIdx > i) nextIdx else i + 1
                     }
                     c == '<' && (i + 1 >= content.length || content[i + 1] != '<') -> {
                         val endHex = content.indexOf('>', i + 1)
@@ -474,7 +480,7 @@ internal object PdfTextBoundsExtractor {
                     val (rawBytes, nextIdx) = PdfTextExtractor.readPdfLiteralStringBytesInternal(content, i)
                     lastLiteralBytes = rawBytes
                     lastHexString = null
-                    i = nextIdx
+                    i = if (nextIdx > i) nextIdx else i + 1
                 }
                 ch == '<' && i + 1 < content.length && content[i + 1] == '<' -> {
                     // Skip inline dictionary << ... >>
@@ -503,8 +509,9 @@ internal object PdfTextBoundsExtractor {
                 ch == '[' -> {
                     val afterWsCheckIdx = findNextNonWhitespaceAfterBracket(content, i)
                     if (inTextBlock && afterWsCheckIdx != null && content.startsWith("TJ", afterWsCheckIdx)) {
-                        i = processTjArray(i)
-                        i = afterWsCheckIdx + 2
+                        val afterArray = processTjArray(i)
+                        val nextPos = max(afterArray, afterWsCheckIdx + 2)
+                        i = if (nextPos > i) nextPos else i + 1
                         clearOperands()
                     } else {
                         // Skip non-TJ array
@@ -512,7 +519,10 @@ internal object PdfTextBoundsExtractor {
                         i++
                         while (i < content.length && depth > 0) {
                             when (content[i]) {
-                                '(' -> i = PdfTextExtractor.readPdfLiteralStringBytesInternal(content, i).second
+                                '(' -> {
+                                    val nextIdx = PdfTextExtractor.readPdfLiteralStringBytesInternal(content, i).second
+                                    i = if (nextIdx > i) nextIdx else i + 1
+                                }
                                 '[' -> { depth++; i++ }
                                 ']' -> { depth--; i++ }
                                 else -> i++
@@ -585,7 +595,9 @@ internal object PdfTextBoundsExtractor {
 
                     when (token) {
                         "q" -> {
-                            stateStack.addLast(state.copy())
+                            if (stateStack.size < 128) {
+                                stateStack.addLast(state.copy())
+                            }
                         }
                         "Q" -> {
                             if (stateStack.isNotEmpty()) {
@@ -684,7 +696,10 @@ internal object PdfTextBoundsExtractor {
         var i = openBracketIdx + 1
         while (i < content.length && depth > 0) {
             when (content[i]) {
-                '(' -> i = PdfTextExtractor.readPdfLiteralStringBytesInternal(content, i).second
+                '(' -> {
+                    val nextIdx = PdfTextExtractor.readPdfLiteralStringBytesInternal(content, i).second
+                    i = if (nextIdx > i) nextIdx else i + 1
+                }
                 '[' -> { depth++; i++ }
                 ']' -> { depth--; i++ }
                 else -> i++

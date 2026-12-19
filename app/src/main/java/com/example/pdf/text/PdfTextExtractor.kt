@@ -72,21 +72,44 @@ object PdfTextExtractor {
         "kundli", "kriti", "chankya", "surekh", "pragati", "susha", "xpress"
     )
 
-    private val textCache = object : LinkedHashMap<String, Map<Int, String>>(16, 0.75f, true) {
+    private const val MAX_CACHED_DOCS = 4
+    private const val MAX_TEXT_EXTRACTION_BYTES = 20L * 1024L * 1024L
+    private const val MAX_SINGLE_DECODED_STREAM_BYTES = 4 * 1024 * 1024
+
+    private val textCache = object : LinkedHashMap<String, Map<Int, String>>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<Int, String>>?): Boolean {
-            return size > 12
+            return size > MAX_CACHED_DOCS
         }
     }
 
-    private val krutiPageCache = object : LinkedHashMap<String, Set<Int>>(16, 0.75f, true) {
+    private val krutiPageCache = object : LinkedHashMap<String, Set<Int>>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Set<Int>>?): Boolean {
-            return size > 12
+            return size > MAX_CACHED_DOCS
         }
     }
 
-    private val layoutCache = object : LinkedHashMap<String, Map<Int, PageTextLayout>>(16, 0.75f, true) {
+    private val layoutCache = object : LinkedHashMap<String, Map<Int, PageTextLayout>>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<Int, PageTextLayout>>?): Boolean {
-            return size > 12
+            return size > MAX_CACHED_DOCS
+        }
+    }
+
+    fun clearMemoryCaches() {
+        synchronized(textCache) {
+            textCache.clear()
+            krutiPageCache.clear()
+            layoutCache.clear()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun trimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            clearMemoryCaches()
         }
     }
 
@@ -148,10 +171,30 @@ object PdfTextExtractor {
         return triple.first to triple.third
     }
 
+    private val PDF_ENCRYPT_DICT_REGEX = Regex("/Encrypt\\s+(?:\\d+\\s+\\d+\\s+R|<<)")
+    private const val MAX_SEARCH_MATCHES_PER_PAGE = 200
+    private const val MAX_SEARCH_MATCHES_TOTAL = 500
+
+    internal fun isLikelyEncryptedPdfBytes(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val headLen = minOf(bytes.size, 8 * 1024)
+        val headText = String(bytes, 0, headLen, Charsets.ISO_8859_1)
+        if (PDF_ENCRYPT_DICT_REGEX.containsMatchIn(headText)) return true
+        if (bytes.size > headLen) {
+            val tailLen = minOf(bytes.size - headLen, 32 * 1024)
+            val tailOffset = bytes.size - tailLen
+            val tailText = String(bytes, tailOffset, tailLen, Charsets.ISO_8859_1)
+            if (PDF_ENCRYPT_DICT_REGEX.containsMatchIn(tailText)) return true
+        }
+        return false
+    }
+
     private fun extractAllTextWithMetadataFromBytes(
         bytes: ByteArray
     ): Triple<Map<Int, String>, Set<Int>, Map<Int, PageTextLayout>> {
-        if (bytes.isEmpty()) return Triple(emptyMap(), emptySet(), emptyMap())
+        if (bytes.isEmpty() || isLikelyEncryptedPdfBytes(bytes)) {
+            return Triple(emptyMap(), emptySet(), emptyMap())
+        }
         val pageTextMap = linkedMapOf<Int, String>()
         val krutiPages = linkedSetOf<Int>()
         val pageLayoutMap = linkedMapOf<Int, PageTextLayout>()
@@ -283,6 +326,8 @@ object PdfTextExtractor {
                     }
                 }
             }
+        } catch (_: OutOfMemoryError) {
+            clearMemoryCaches()
         } catch (e: Exception) {
             e.printStackTrace()
         }
@@ -355,84 +400,128 @@ object PdfTextExtractor {
         if (!DocumentSearchUtils.isSearchableQuery(query)) return emptyList()
         val results = mutableListOf<TextSearchMatch>()
 
-        for ((pageIdx, rawText) in pageTextMap.entries.sortedBy { it.key }) {
-            val layout = pageLayoutMap[pageIdx]
-            val useLayoutText = layout != null && layout.indexedText.isNotBlank() && layout.spans.isNotEmpty()
-            val text = if (useLayoutText) {
-                DocumentSearchUtils.normalizeUnicode(layout!!.indexedText)
-            } else {
-                DocumentSearchUtils.normalizeUnicode(rawText)
-            }
-            if (text.isBlank()) continue
-            val isPageKruti = KrutiDevConverter.isLikelyKrutiDev(text)
-            val pageNum = (pageIdx + 1).coerceAtLeast(1)
-            var startIndex = 0
-            val tempMatches = mutableListOf<Pair<String, List<NormalizedTextRect>>>()
-
-            while (startIndex < text.length) {
-                val (matchIdx, matchLen) = DocumentSearchUtils.indexOfMultilingual(
-                    haystack = text,
-                    needle = query,
-                    startIndex = startIndex,
-                    assumeKrutiDev = isPageKruti
-                )
-                if (matchIdx < 0 || matchLen <= 0) break
-
-                val rects = if (useLayoutText && layout != null) {
-                    layout.findRectsForRange(matchIdx, matchLen)
+        try {
+            for ((pageIdx, rawText) in pageTextMap.entries.sortedBy { it.key }) {
+                if (results.size >= MAX_SEARCH_MATCHES_TOTAL) break
+                val layout = pageLayoutMap[pageIdx]
+                val useLayoutText = layout != null && layout.indexedText.isNotBlank() && layout.spans.isNotEmpty()
+                // layout.indexedText is already Unicode-normalized during assemblePageLayout; keep exact indices for span bounds
+                val text = if (useLayoutText) {
+                    layout!!.indexedText
                 } else {
-                    emptyList()
+                    DocumentSearchUtils.normalizeUnicode(rawText)
                 }
+                if (text.isBlank()) continue
+                val isPageKruti = KrutiDevConverter.isLikelyKrutiDev(text)
+                val pageNum = (pageIdx + 1).coerceAtLeast(1)
+                var startIndex = 0
+                val tempMatches = mutableListOf<Pair<String, List<NormalizedTextRect>>>()
 
-                val snippetStart = (matchIdx - 32).coerceAtLeast(0)
-                val snippetEnd = (matchIdx + matchLen + 40).coerceAtMost(text.length)
-                val rawSnippet = text.substring(snippetStart, snippetEnd).replace('\n', ' ').trim()
-                val readableSnippet = if (isPageKruti) {
-                    KrutiDevConverter.krutiDevToUnicode(rawSnippet)
-                } else {
-                    rawSnippet
-                }
-                val snippet = (if (snippetStart > 0) "..." else "") +
-                    readableSnippet +
-                    (if (snippetEnd < text.length) "..." else "")
-
-                tempMatches.add(snippet to rects)
-                startIndex = (matchIdx + matchLen).coerceAtLeast(startIndex + 1)
-            }
-
-            tempMatches.forEachIndexed { occIdx, (snippet, rects) ->
-                results.add(
-                    TextSearchMatch(
-                        pageIndex = pageIdx,
-                        pageNumber = pageNum,
-                        matchSnippet = snippet,
-                        occurrenceIndex = occIdx + 1,
-                        totalMatchesOnPage = tempMatches.size,
-                        highlightRects = rects
+                while (startIndex < text.length && tempMatches.size < MAX_SEARCH_MATCHES_PER_PAGE) {
+                    val (matchIdx, matchLen) = DocumentSearchUtils.indexOfMultilingual(
+                        haystack = text,
+                        needle = query,
+                        startIndex = startIndex,
+                        assumeKrutiDev = isPageKruti
                     )
-                )
+                    if (matchIdx < 0 || matchLen <= 0 || matchIdx >= text.length) break
+                    val safeLen = matchLen.coerceAtMost(text.length - matchIdx)
+
+                    val rects = if (useLayoutText && layout != null) {
+                        runCatching { layout.findRectsForRange(matchIdx, safeLen) }.getOrDefault(emptyList())
+                    } else {
+                        emptyList()
+                    }
+
+                    val snippetStart = (matchIdx - 32).coerceAtLeast(0)
+                    val snippetEnd = (matchIdx + safeLen + 40).coerceAtMost(text.length)
+                    val rawSnippet = text.substring(snippetStart, snippetEnd).replace('\n', ' ').trim()
+                    val readableSnippet = if (isPageKruti) {
+                        KrutiDevConverter.krutiDevToUnicode(rawSnippet)
+                    } else {
+                        rawSnippet
+                    }
+                    val snippet = (if (snippetStart > 0) "..." else "") +
+                        readableSnippet +
+                        (if (snippetEnd < text.length) "..." else "")
+
+                    tempMatches.add(snippet to rects)
+                    startIndex = (matchIdx + safeLen).coerceAtLeast(startIndex + 1)
+                }
+
+                tempMatches.forEachIndexed { occIdx, (snippet, rects) ->
+                    if (results.size < MAX_SEARCH_MATCHES_TOTAL) {
+                        results.add(
+                            TextSearchMatch(
+                                pageIndex = pageIdx,
+                                pageNumber = pageNum,
+                                matchSnippet = snippet,
+                                occurrenceIndex = occIdx + 1,
+                                totalMatchesOnPage = tempMatches.size,
+                                highlightRects = rects
+                            )
+                        )
+                    }
+                }
             }
+        } catch (_: OutOfMemoryError) {
+            clearMemoryCaches()
+        } catch (_: Throwable) {
+            // Return whatever valid matches were found so far
         }
 
         return results
     }
 
+    private fun readBytesBounded(input: java.io.InputStream, maxBytes: Long): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buffer, 0, read)
+        }
+        return if (total > 0L) out.toByteArray() else null
+    }
+
     private fun readPdfBytes(file: File, context: Context?, uriString: String?): ByteArray? {
         try {
             if (file.exists() && file.canRead() && file.length() > 0L) {
-                return FileInputStream(file).use { it.readBytes() }
+                if (file.length() > MAX_TEXT_EXTRACTION_BYTES) return null
+                return FileInputStream(file).use { readBytesBounded(it, MAX_TEXT_EXTRACTION_BYTES) }
             }
+        } catch (_: OutOfMemoryError) {
+            clearMemoryCaches()
+            return null
         } catch (_: Exception) {
         }
         if (context != null && !uriString.isNullOrBlank()) {
             try {
                 context.contentResolver.openInputStream(Uri.parse(uriString))?.use { input ->
-                    return input.readBytes()
+                    return readBytesBounded(input, MAX_TEXT_EXTRACTION_BYTES)
                 }
+            } catch (_: OutOfMemoryError) {
+                clearMemoryCaches()
+                return null
             } catch (_: Exception) {
             }
         }
         return null
+    }
+
+    private fun shouldSkipBinaryStream(dict: String): Boolean {
+        if (dict.contains("/Subtype/Image") || Regex("/Subtype\\s*/Image\\b").containsMatchIn(dict)) {
+            return true
+        }
+        if (dict.contains("/DCTDecode") || dict.contains("/JPXDecode") || dict.contains("/JBIG2Decode") ||
+            dict.contains("/CCITTFaxDecode")
+        ) {
+            return true
+        }
+        return false
     }
 
     private fun parseIndirectObjects(bytes: ByteArray): Map<Int, PdfIndirectObject> {
@@ -463,18 +552,26 @@ object PdfTextExtractor {
 
             if (streamMarker != null) {
                 dict = rawBody.substring(0, streamMarker.range.first)
-                val streamAbsStart = bodyStart + streamMarker.range.last + 1
-                val endStreamRel = rawBody.indexOf("endstream", streamMarker.range.last + 1)
-                if (endStreamRel >= 0) {
-                    var streamAbsEnd = bodyStart + endStreamRel
-                    while (streamAbsEnd > streamAbsStart &&
-                        (bytes[streamAbsEnd - 1] == '\n'.code.toByte() || bytes[streamAbsEnd - 1] == '\r'.code.toByte())
-                    ) {
-                        streamAbsEnd--
-                    }
-                    if (streamAbsEnd > streamAbsStart) {
-                        rawStreamBytes = bytes.copyOfRange(streamAbsStart, streamAbsEnd)
-                        decodedStreamBytes = decodeStreamWithFilters(dict, rawStreamBytes)
+                if (!shouldSkipBinaryStream(dict)) {
+                    val streamAbsStart = bodyStart + streamMarker.range.last + 1
+                    val endStreamRel = rawBody.indexOf("endstream", streamMarker.range.last + 1)
+                    if (endStreamRel >= 0) {
+                        var streamAbsEnd = bodyStart + endStreamRel
+                        while (streamAbsEnd > streamAbsStart &&
+                            (bytes[streamAbsEnd - 1] == '\n'.code.toByte() || bytes[streamAbsEnd - 1] == '\r'.code.toByte())
+                        ) {
+                            streamAbsEnd--
+                        }
+                        val rawLen = streamAbsEnd - streamAbsStart
+                        if (rawLen in 1..MAX_SINGLE_DECODED_STREAM_BYTES) {
+                            val copied = bytes.copyOfRange(streamAbsStart, streamAbsEnd)
+                            val decoded = decodeStreamWithFilters(dict, copied)
+                            if (decoded !== copied) {
+                                decodedStreamBytes = decoded
+                            } else {
+                                rawStreamBytes = copied
+                            }
+                        }
                     }
                 }
             }
@@ -632,12 +729,20 @@ object PdfTextExtractor {
 
     private fun inflateSafe(data: ByteArray): ByteArray? {
         try {
-            return InflaterInputStream(ByteArrayInputStream(data)).use { it.readBytes() }
+            return InflaterInputStream(ByteArrayInputStream(data)).use {
+                readBytesBounded(it, MAX_SINGLE_DECODED_STREAM_BYTES.toLong())
+            }
+        } catch (_: OutOfMemoryError) {
+            return null
         } catch (_: Exception) {
         }
         return try {
             val nowrapInflater = Inflater(true)
-            InflaterInputStream(ByteArrayInputStream(data), nowrapInflater).use { it.readBytes() }
+            InflaterInputStream(ByteArrayInputStream(data), nowrapInflater).use {
+                readBytesBounded(it, MAX_SINGLE_DECODED_STREAM_BYTES.toLong())
+            }
+        } catch (_: OutOfMemoryError) {
+            null
         } catch (_: Exception) {
             null
         }

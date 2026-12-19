@@ -58,15 +58,18 @@ object AdMobManager {
     const val REWARDED_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-9152382053485083/8342515019"
     const val BANNER_AD_UNIT_ID = "ca-app-pub-9152382053485083/7221005039"
 
-    // Strict 60-second cooldown between Interstitial displays
-    const val INTERSTITIAL_COOLDOWN_MS = 60_000L
+    // 30-second cooldown between Interstitial displays (responsive while preventing back-to-back spam)
+    const val INTERSTITIAL_COOLDOWN_MS = 30_000L
 
-    // Long 3-minute cooldown after a banner no-fill/error; never rapid-retry failing banner slots
-    const val BANNER_RETRY_COOLDOWN_MS = 180_000L
+    // Bounded retries before entering cooldown; avoids 3-minute stalls on transient errors while preventing OOM retry storms
+    const val MAX_BANNER_RETRIES = 3
+    private val BANNER_RETRY_DELAYS_MS = longArrayOf(6_000L, 15_000L, 35_000L)
+    const val BANNER_RETRY_COOLDOWN_MS = 90_000L
+    const val RETRY_EXHAUSTED_COOLDOWN_MS = 90_000L
 
-    // Bounded retry backoff schedule
+    // Bounded retry backoff schedule for Interstitial / Rewarded ads
     const val MAX_LOAD_RETRIES = 3
-    private val RETRY_DELAYS_MS = longArrayOf(5_000L, 15_000L, 30_000L)
+    private val RETRY_DELAYS_MS = longArrayOf(4_000L, 10_000L, 25_000L)
     private const val PENDING_REWARDED_TIMEOUT_MS = 8_000L
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -95,7 +98,11 @@ object AdMobManager {
     @Volatile
     private var isBannerLoaded = false
     @Volatile
+    private var bannerRetryCount = 0
+    @Volatile
     private var lastBannerFailureMs: Long = 0L
+    @Volatile
+    private var bannerRetryRunnable: Runnable? = null
 
     @Volatile
     private var currentActivityRef: WeakReference<Activity>? = null
@@ -132,8 +139,13 @@ object AdMobManager {
     private var pendingRewardedTimeoutRunnable: Runnable? = null
 
     fun retryDelayForAttempt(attemptIndex: Int): Long {
-        if (RETRY_DELAYS_MS.isEmpty()) return 5_000L
+        if (RETRY_DELAYS_MS.isEmpty()) return 4_000L
         return RETRY_DELAYS_MS[attemptIndex.coerceIn(0, RETRY_DELAYS_MS.lastIndex)]
+    }
+
+    fun bannerRetryDelayForAttempt(attemptIndex: Int): Long {
+        if (BANNER_RETRY_DELAYS_MS.isEmpty()) return 6_000L
+        return BANNER_RETRY_DELAYS_MS[attemptIndex.coerceIn(0, BANNER_RETRY_DELAYS_MS.lastIndex)]
     }
 
     private fun isActivityValid(activity: Activity?): Boolean {
@@ -172,11 +184,35 @@ object AdMobManager {
         isLoading: Boolean,
         nowMs: Long,
         lastFailureMs: Long,
-        hasNetwork: Boolean
+        hasNetwork: Boolean,
+        retryCount: Int = MAX_BANNER_RETRIES
     ): Boolean {
         if (isLoaded || isLoading || !hasNetwork) return false
-        if (lastFailureMs > 0L && (nowMs - lastFailureMs) < BANNER_RETRY_COOLDOWN_MS) return false
+        if (retryCount >= MAX_BANNER_RETRIES &&
+            lastFailureMs > 0L &&
+            (nowMs - lastFailureMs) < BANNER_RETRY_COOLDOWN_MS
+        ) {
+            return false
+        }
         return true
+    }
+
+    private fun scheduleBannerRetry(context: Context) {
+        val currentAttempt = bannerRetryCount
+        if (currentAttempt >= MAX_BANNER_RETRIES) return
+        val delayMs = bannerRetryDelayForAttempt(currentAttempt)
+        bannerRetryCount = currentAttempt + 1
+
+        bannerRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        val appContext = context.applicationContext ?: context
+        val runnable = Runnable {
+            bannerRetryRunnable = null
+            preloadBannerAd(appContext)
+        }
+        bannerRetryRunnable = runnable
+        try {
+            mainHandler.postDelayed(runnable, delayMs)
+        } catch (_: Throwable) {}
     }
 
     fun preloadBannerAd(context: Context) {
@@ -189,6 +225,9 @@ object AdMobManager {
                 }
                 return@runOnMainThread
             }
+            if (isBannerLoading || bannerRetryRunnable != null) {
+                return@runOnMainThread
+            }
             val now = System.currentTimeMillis()
             val hasNetwork = isNetworkAvailable(appContext)
             if (!hasNetwork) {
@@ -197,8 +236,11 @@ object AdMobManager {
                 }
                 return@runOnMainThread
             }
-            if (!canAttemptBannerLoad(isBannerLoaded, isBannerLoading, now, lastBannerFailureMs, hasNetwork)) {
+            if (!canAttemptBannerLoad(isBannerLoaded, isBannerLoading, now, lastBannerFailureMs, hasNetwork, bannerRetryCount)) {
                 return@runOnMainThread
+            }
+            if (bannerRetryCount >= MAX_BANNER_RETRIES) {
+                bannerRetryCount = 0
             }
 
             isBannerLoading = true
@@ -209,8 +251,11 @@ object AdMobManager {
                     adUnitId = BANNER_AD_UNIT_ID
                     adListener = object : AdListener() {
                         override fun onAdLoaded() {
+                            bannerRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                            bannerRetryRunnable = null
                             isBannerLoading = false
                             isBannerLoaded = true
+                            bannerRetryCount = 0
                             lastBannerFailureMs = 0L
                             _bannerStateFlow.value = BannerAdState.LOADED
                             Log.d(TAG, "Shared AdMob banner loaded")
@@ -221,7 +266,8 @@ object AdMobManager {
                             isBannerLoaded = false
                             lastBannerFailureMs = System.currentTimeMillis()
                             _bannerStateFlow.value = BannerAdState.UNAVAILABLE
-                            Log.w(TAG, "AdMob banner unavailable (${loadAdError.message}); skipping rapid retries")
+                            Log.w(TAG, "AdMob banner failed (${loadAdError.message}); attempt $bannerRetryCount/$MAX_BANNER_RETRIES")
+                            scheduleBannerRetry(appContext)
                         }
                     }
                     sharedBannerAdView = this
@@ -233,6 +279,7 @@ object AdMobManager {
                 lastBannerFailureMs = System.currentTimeMillis()
                 _bannerStateFlow.value = BannerAdState.UNAVAILABLE
                 Log.e(TAG, "Failed to preload shared AdMob banner", t)
+                scheduleBannerRetry(appContext)
             }
         }
     }
@@ -302,22 +349,60 @@ object AdMobManager {
             }
             val now = System.currentTimeMillis()
             if (interstitialAd == null && !isInterstitialLoading && interstitialRetryRunnable == null) {
-                if (interstitialRetryCount < MAX_LOAD_RETRIES) {
-                    loadInterstitial(appContext)
-                } else if (now - lastInterstitialFailureMs >= INTERSTITIAL_COOLDOWN_MS) {
-                    interstitialRetryCount = 0
+                if (canAttemptRetryLoad(interstitialRetryCount, now, lastInterstitialFailureMs, isNetworkAvailable(appContext))) {
                     loadInterstitial(appContext)
                 }
             }
             if (rewardedInterstitialAd == null && !isRewardedLoading && rewardedRetryRunnable == null) {
-                if (rewardedRetryCount < MAX_LOAD_RETRIES) {
-                    loadRewardedInterstitial(appContext)
-                } else if (now - lastRewardedFailureMs >= INTERSTITIAL_COOLDOWN_MS) {
-                    rewardedRetryCount = 0
+                if (canAttemptRetryLoad(rewardedRetryCount, now, lastRewardedFailureMs, isNetworkAvailable(appContext))) {
                     loadRewardedInterstitial(appContext)
                 }
             }
         }
+    }
+
+    fun onTrimMemory(level: Int) {
+        try {
+            @Suppress("DEPRECATION")
+            val isSevere = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+            if (!isSevere) return
+            runOnMainThread {
+                try {
+                    bannerRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                    interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                    rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                } catch (_: Throwable) {}
+                bannerRetryRunnable = null
+                interstitialRetryRunnable = null
+                rewardedRetryRunnable = null
+                try { sharedBannerAdView?.pause() } catch (_: Throwable) {}
+                @Suppress("DEPRECATION")
+                val isCritical = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
+                    level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                if (isCritical && !isShowingFullScreenAd) {
+                    interstitialAd = null
+                    _isInterstitialReadyFlow.value = false
+                    rewardedInterstitialAd = null
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    fun canAttemptRetryLoad(
+        retryCount: Int,
+        nowMs: Long,
+        lastFailureMs: Long,
+        hasNetwork: Boolean
+    ): Boolean {
+        if (!hasNetwork) return false
+        if (retryCount >= MAX_LOAD_RETRIES &&
+            lastFailureMs > 0L &&
+            (nowMs - lastFailureMs) < RETRY_EXHAUSTED_COOLDOWN_MS
+        ) {
+            return false
+        }
+        return true
     }
 
     fun preloadAds(context: Context) {
@@ -326,6 +411,7 @@ object AdMobManager {
             initialize(appContext)
             return
         }
+        if (!_isInitializedFlow.value) return
         runOnMainThread {
             preloadBannerAd(appContext)
             loadInterstitial(appContext)
@@ -353,12 +439,14 @@ object AdMobManager {
 
     internal fun resetForTesting() {
         try {
+            bannerRetryRunnable?.let { mainHandler.removeCallbacks(it) }
             interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
             rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingRewardedTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         } catch (_: Throwable) {
             // Looper may not be prepared in plain JVM unit tests
         }
+        bannerRetryRunnable = null
         interstitialRetryRunnable = null
         rewardedRetryRunnable = null
         pendingRewardedTimeoutRunnable = null
@@ -379,6 +467,7 @@ object AdMobManager {
         sharedBannerAdView = null
         isBannerLoading = false
         isBannerLoaded = false
+        bannerRetryCount = 0
         lastBannerFailureMs = 0L
         _bannerStateFlow.value = BannerAdState.LOADING
         pendingRewardedRequest = null
@@ -426,14 +515,18 @@ object AdMobManager {
 
     fun loadInterstitial(context: Context) {
         val appContext = context.applicationContext ?: context
+        if (!_isInitializedFlow.value) return
         runOnMainThread {
-            if (interstitialAd != null || isInterstitialLoading) return@runOnMainThread
+            if (interstitialAd != null || isInterstitialLoading || interstitialRetryRunnable != null) {
+                return@runOnMainThread
+            }
 
             val now = System.currentTimeMillis()
-            if (interstitialRetryCount >= MAX_LOAD_RETRIES &&
-                interstitialRetryRunnable == null &&
-                now - lastInterstitialFailureMs >= 30_000L
-            ) {
+            val hasNetwork = isNetworkAvailable(appContext)
+            if (!canAttemptRetryLoad(interstitialRetryCount, now, lastInterstitialFailureMs, hasNetwork)) {
+                return@runOnMainThread
+            }
+            if (interstitialRetryCount >= MAX_LOAD_RETRIES) {
                 interstitialRetryCount = 0
             }
 
@@ -520,6 +613,7 @@ object AdMobManager {
             _isInterstitialReadyFlow.value = false
             isShowingFullScreenAd = true
 
+            val appContext = validActivity.applicationContext ?: validActivity
             ad.fullScreenContentCallback = object : FullScreenContentCallback() {
                 override fun onAdShowedFullScreenContent() {
                     lastInterstitialShownTimestampMs = System.currentTimeMillis()
@@ -531,7 +625,7 @@ object AdMobManager {
                     isShowingFullScreenAd = false
                     lastInterstitialShownTimestampMs = System.currentTimeMillis()
                     interstitialRetryCount = 0
-                    loadInterstitial(validActivity)
+                    loadInterstitial(appContext)
                     completeOnce()
                 }
 
@@ -539,7 +633,7 @@ object AdMobManager {
                     ad.fullScreenContentCallback = null
                     isShowingFullScreenAd = false
                     Log.w(TAG, "AdMob Interstitial failed to show: ${adError.message}")
-                    loadInterstitial(validActivity)
+                    loadInterstitial(appContext)
                     completeOnce()
                 }
             }
@@ -568,16 +662,28 @@ object AdMobManager {
         pending?.onClosed?.invoke()
     }
 
-    fun loadRewardedInterstitial(context: Context) {
+    fun loadRewardedInterstitial(context: Context, ignoreCooldown: Boolean = false) {
         val appContext = context.applicationContext ?: context
+        if (!_isInitializedFlow.value) return
         runOnMainThread {
             if (rewardedInterstitialAd != null || isRewardedLoading) return@runOnMainThread
+            if (!ignoreCooldown && rewardedRetryRunnable != null) return@runOnMainThread
 
             val now = System.currentTimeMillis()
-            if (rewardedRetryCount >= MAX_LOAD_RETRIES &&
-                rewardedRetryRunnable == null &&
-                now - lastRewardedFailureMs >= 30_000L
-            ) {
+            val hasNetwork = isNetworkAvailable(appContext)
+            if (!hasNetwork) {
+                pendingRewardedRequest?.let { pending ->
+                    pendingRewardedRequest = null
+                    _isRewardedLoadingFlow.value = false
+                    clearPendingRewardedTimeout()
+                    pending.onClosed()
+                }
+                return@runOnMainThread
+            }
+            if (!ignoreCooldown && !canAttemptRetryLoad(rewardedRetryCount, now, lastRewardedFailureMs, true)) {
+                return@runOnMainThread
+            }
+            if (rewardedRetryCount >= MAX_LOAD_RETRIES) {
                 rewardedRetryCount = 0
             }
 
@@ -663,7 +769,7 @@ object AdMobManager {
             if (pending != null) {
                 pendingRewardedRequest = null
                 _isRewardedLoadingFlow.value = false
-                isRewardedLoading = false
+                // Keep isRewardedLoading as-is until the in-flight SDK load callback settles
                 pending.onClosed()
             }
         }
@@ -709,7 +815,7 @@ object AdMobManager {
                 rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                 rewardedRetryRunnable = null
                 schedulePendingRewardedTimeout()
-                loadRewardedInterstitial(validActivity)
+                loadRewardedInterstitial(validActivity, ignoreCooldown = true)
                 return
             }
 
@@ -727,6 +833,7 @@ object AdMobManager {
                 }
             }
 
+            val appContext = validActivity.applicationContext ?: validActivity
             ad.fullScreenContentCallback = object : FullScreenContentCallback() {
                 override fun onAdShowedFullScreenContent() {
                     Log.d(TAG, "AdMob Rewarded Interstitial displayed")
@@ -736,7 +843,7 @@ object AdMobManager {
                     ad.fullScreenContentCallback = null
                     isShowingFullScreenAd = false
                     rewardedRetryCount = 0
-                    loadRewardedInterstitial(validActivity)
+                    loadRewardedInterstitial(appContext)
                     closeOnce()
                 }
 
@@ -744,7 +851,7 @@ object AdMobManager {
                     ad.fullScreenContentCallback = null
                     isShowingFullScreenAd = false
                     Log.w(TAG, "AdMob Rewarded Interstitial failed to show: ${adError.message}")
-                    loadRewardedInterstitial(validActivity)
+                    loadRewardedInterstitial(appContext)
                     closeOnce()
                 }
             }

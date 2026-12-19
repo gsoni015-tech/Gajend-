@@ -402,7 +402,7 @@ fun PdfToolsScreen(
             contentAlignment = Alignment.TopCenter
         ) {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 150.dp),
+                columns = GridCells.Fixed(2),
                 contentPadding = PaddingValues(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1001,11 +1001,11 @@ fun ToolGridCard(
         shadowElevation = 0.5.dp
     ) {
         Column(
-            modifier = Modifier.padding(14.dp)
+            modifier = Modifier.padding(12.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(38.dp)
                     .background(tool.iconBg, RoundedCornerShape(10.dp)),
                 contentAlignment = Alignment.Center
             ) {
@@ -1013,22 +1013,24 @@ fun ToolGridCard(
                     imageVector = tool.icon,
                     contentDescription = tool.title,
                     tint = tool.iconColor,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = tool.title,
-                fontSize = 14.sp,
+                fontSize = 13.5.sp,
                 fontWeight = FontWeight.Bold,
-                color = TextPrimary
+                color = TextPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = tool.description,
                 fontSize = 11.sp,
                 color = TextSecondary,
-                lineHeight = 15.sp,
+                lineHeight = 14.5.sp,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )

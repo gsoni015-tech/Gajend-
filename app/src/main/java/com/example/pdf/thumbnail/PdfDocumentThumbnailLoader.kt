@@ -1,5 +1,6 @@
 package com.example.pdf.thumbnail
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -31,9 +32,9 @@ object PdfDocumentThumbnailLoader {
         val imageBitmap: ImageBitmap
     )
 
-    // 25MB Memory LRU Cache
+    // Bounded Memory LRU Cache (6MB–12MB) to leave headroom for PDF pages and AdMob WebView
     private val maxMemory = (Runtime.getRuntime().maxMemory() / 1024).toInt()
-    private val cacheSize = (maxMemory / 8).coerceIn(10 * 1024, 25 * 1024) // in KB
+    private val cacheSize = (maxMemory / 16).coerceIn(6 * 1024, 12 * 1024) // in KB
 
     private val memoryCache = object : LruCache<String, CachedEntry>(cacheSize) {
         override fun sizeOf(key: String, value: CachedEntry): Int {
@@ -173,24 +174,38 @@ object PdfDocumentThumbnailLoader {
                 val renderW = (pageW * scale).toInt().coerceIn(80, 480)
                 val renderH = (pageH * scale).toInt().coerceIn(100, 640)
 
-                val bitmap = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(android.graphics.Color.WHITE)
+                val argbBitmap = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888)
+                argbBitmap.eraseColor(android.graphics.Color.WHITE)
 
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.render(argbBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-                // Cache in Memory
-                memoryCache.put(cacheKey, CachedEntry(bitmap, bitmap.asImageBitmap()))
-
-                // Save to Disk Cache
+                // Save to Disk Cache from the freshly rendered bitmap
                 try {
                     FileOutputStream(diskFile).use { out ->
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                        argbBitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     // Ignore disk write errors
                 }
 
-                return@withContext bitmap
+                // Store compact RGB_565 copy in memory (50% smaller than ARGB_8888)
+                val cachedBitmap = try {
+                    val compact = argbBitmap.copy(Bitmap.Config.RGB_565, false)
+                    if (compact != null) {
+                        argbBitmap.recycle()
+                        compact
+                    } else {
+                        argbBitmap
+                    }
+                } catch (_: OutOfMemoryError) {
+                    argbBitmap
+                }
+
+                memoryCache.put(cacheKey, CachedEntry(cachedBitmap, cachedBitmap.asImageBitmap()))
+                return@withContext cachedBitmap
+            } catch (_: OutOfMemoryError) {
+                memoryCache.trimToSize((memoryCache.size() / 2).coerceAtLeast(0))
+                return@withContext null
             } catch (e: Exception) {
                 // Document might be password-protected or encrypted
                 return@withContext null
@@ -198,6 +213,21 @@ object PdfDocumentThumbnailLoader {
                 try { page?.close() } catch (e: Exception) {}
                 try { renderer?.close() } catch (e: Exception) {}
                 try { pfd?.close() } catch (e: Exception) {}
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun trimMemory(level: Int) {
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                memoryCache.evictAll()
+            }
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> {
+                memoryCache.trimToSize(cacheSize / 2)
             }
         }
     }

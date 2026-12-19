@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -24,27 +25,32 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Thread-safe Mutex serialization with visible-page priority over background prefetch
  * - Dimension capping to avoid massive scanned-PDF allocations & GC pauses
  * - Two-stage progressive preview -> HD rendering for rapid flings
+ * - Graceful OutOfMemoryError recovery via cache trimming
  */
 class PdfRenderEngine(
     private val renderer: PdfRenderer,
     val cache: PdfPageCache = PdfPageCache(),
-    private val config: PdfRenderConfig = PdfRenderConfig()
+    private val config: PdfRenderConfig = PdfRenderConfig(),
+    private val ownsRenderer: Boolean = false
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val rendererMutex = Mutex()
     private val activeDemandCount = AtomicInteger(0)
+    private val isClosed = AtomicBoolean(false)
     private var prefetchJob: Job? = null
 
     val pageCount: Int
-        get() = renderer.pageCount
+        get() = if (isClosed.get()) 0 else try { renderer.pageCount } catch (_: Exception) { 0 }
 
     init {
         scope.launch {
             try {
                 rendererMutex.withLock {
+                    if (isClosed.get()) return@withLock
                     val count = renderer.pageCount
                     val initialScanCount = count.coerceAtMost(6)
                     for (idx in 0 until initialScanCount) {
+                        if (isClosed.get()) break
                         val page = renderer.openPage(idx)
                         val ratio = if (page.height > 0) page.width.toFloat() / page.height.toFloat() else 0.707f
                         cache.setAspectRatio(idx, ratio)
@@ -73,12 +79,44 @@ class PdfRenderEngine(
         }
     }
 
+    private fun renderPageBitmapLocked(
+        pageIndex: Int,
+        desiredScale: Float,
+        maxDimensionPx: Int
+    ): Bitmap? {
+        if (isClosed.get()) return null
+        val page = renderer.openPage(pageIndex)
+        return try {
+            val originalW = page.width
+            val originalH = page.height
+            val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
+            cache.setAspectRatio(pageIndex, aspectRatio)
+
+            val (targetW, targetH) = computeBoundedSize(
+                originalW = originalW,
+                originalH = originalH,
+                desiredScale = desiredScale,
+                maxDimensionPx = maxDimensionPx
+            )
+
+            val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(Color.WHITE)
+            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            bitmap
+        } catch (_: OutOfMemoryError) {
+            cache.trimHalf()
+            null
+        } finally {
+            try { page.close() } catch (_: Exception) {}
+        }
+    }
+
     /**
      * Ultra-fast low-res preview render (~15ms) so rapidly flung pages appear immediately
      * instead of showing blank spinners while HD rendering completes.
      */
     suspend fun getOrRenderQuickPreview(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
-        if (pageIndex !in 0 until pageCount) return@withContext null
+        if (isClosed.get() || pageIndex !in 0 until pageCount) return@withContext null
 
         cache.getHighRes(pageIndex)?.let { return@withContext it }
         cache.getLowRes(pageIndex)?.let { return@withContext it }
@@ -86,28 +124,19 @@ class PdfRenderEngine(
         activeDemandCount.incrementAndGet()
         try {
             rendererMutex.withLock {
+                if (isClosed.get()) return@withContext null
                 cache.getHighRes(pageIndex)?.let { return@withContext it }
                 cache.getLowRes(pageIndex)?.let { return@withContext it }
 
-                val page = renderer.openPage(pageIndex)
-                val originalW = page.width
-                val originalH = page.height
-                val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
-                cache.setAspectRatio(pageIndex, aspectRatio)
-
-                val (targetW, targetH) = computeBoundedSize(
-                    originalW = originalW,
-                    originalH = originalH,
+                val bitmap = renderPageBitmapLocked(
+                    pageIndex = pageIndex,
                     desiredScale = config.lowResScaleFactor,
                     maxDimensionPx = config.lowResMaxDimensionPx
-                )
+                ) ?: return@withContext null
 
-                val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
-
-                cache.putLowRes(pageIndex, bitmap)
+                if (!isClosed.get()) {
+                    cache.putLowRes(pageIndex, bitmap)
+                }
                 bitmap
             }
         } catch (_: Exception) {
@@ -122,35 +151,25 @@ class PdfRenderEngine(
      * Visible page requests increment [activeDemandCount] so background prefetch yields immediately.
      */
     suspend fun getOrRenderPage(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
-        if (pageIndex !in 0 until pageCount) return@withContext null
+        if (isClosed.get() || pageIndex !in 0 until pageCount) return@withContext null
 
         cache.getHighRes(pageIndex)?.let { return@withContext it }
 
         activeDemandCount.incrementAndGet()
         try {
             rendererMutex.withLock {
+                if (isClosed.get()) return@withContext null
                 cache.getHighRes(pageIndex)?.let { return@withContext it }
 
-                val page = renderer.openPage(pageIndex)
-                val originalW = page.width
-                val originalH = page.height
-                val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
-                cache.setAspectRatio(pageIndex, aspectRatio)
-
-                val (targetW, targetH) = computeBoundedSize(
-                    originalW = originalW,
-                    originalH = originalH,
+                val bitmap = renderPageBitmapLocked(
+                    pageIndex = pageIndex,
                     desiredScale = config.scaleFactor,
                     maxDimensionPx = config.maxDimensionPx
-                )
+                ) ?: return@withContext null
 
-                val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(Color.WHITE)
-
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
-
-                cache.putHighRes(pageIndex, bitmap)
+                if (!isClosed.get()) {
+                    cache.putHighRes(pageIndex, bitmap)
+                }
                 bitmap
             }
         } catch (_: Exception) {
@@ -164,36 +183,26 @@ class PdfRenderEngine(
      * Fast lightweight thumbnail rendering for the side drawer or bottom thumbnail strip.
      */
     suspend fun getOrRenderThumbnail(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
-        if (pageIndex !in 0 until pageCount) return@withContext null
+        if (isClosed.get() || pageIndex !in 0 until pageCount) return@withContext null
 
         cache.getLowRes(pageIndex)?.let { return@withContext it }
         cache.getHighRes(pageIndex)?.let { return@withContext it }
 
         try {
             rendererMutex.withLock {
+                if (isClosed.get()) return@withContext null
                 cache.getLowRes(pageIndex)?.let { return@withContext it }
                 cache.getHighRes(pageIndex)?.let { return@withContext it }
 
-                val page = renderer.openPage(pageIndex)
-                val originalW = page.width
-                val originalH = page.height
-                val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
-                cache.setAspectRatio(pageIndex, aspectRatio)
-
-                val (targetW, targetH) = computeBoundedSize(
-                    originalW = originalW,
-                    originalH = originalH,
+                val bitmap = renderPageBitmapLocked(
+                    pageIndex = pageIndex,
                     desiredScale = config.lowResScaleFactor,
                     maxDimensionPx = config.lowResMaxDimensionPx
-                )
+                ) ?: return@withContext null
 
-                val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(Color.WHITE)
-
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
-
-                cache.putLowRes(pageIndex, bitmap)
+                if (!isClosed.get()) {
+                    cache.putLowRes(pageIndex, bitmap)
+                }
                 bitmap
             }
         } catch (_: Exception) {
@@ -206,9 +215,10 @@ class PdfRenderEngine(
      * and yields automatically whenever visible pages are waiting for the renderer.
      */
     fun prefetchSurroundingPages(visibleCenterIndex: Int) {
+        if (isClosed.get()) return
         prefetchJob?.cancel()
         prefetchJob = scope.launch {
-            delay(75)
+            delay(90)
             val total = pageCount
             val window = config.prefetchWindow
 
@@ -217,40 +227,30 @@ class PdfRenderEngine(
                 val next = visibleCenterIndex + step
                 if (next in 0 until total) prefetchList.add(next)
             }
-            for (step in 1..2.coerceAtMost(window)) {
+            for (step in 1..1.coerceAtMost(window)) {
                 val prev = visibleCenterIndex - step
                 if (prev in 0 until total) prefetchList.add(prev)
             }
 
             for (pageIndex in prefetchList) {
-                while (activeDemandCount.get() > 0) {
+                if (isClosed.get()) break
+                while (activeDemandCount.get() > 0 && !isClosed.get()) {
                     delay(45)
                 }
                 yield()
+                if (isClosed.get()) break
                 if (cache.getHighRes(pageIndex) == null) {
                     try {
                         rendererMutex.withLock {
-                            if (cache.getHighRes(pageIndex) == null) {
-                                val page = renderer.openPage(pageIndex)
-                                val originalW = page.width
-                                val originalH = page.height
-                                val aspectRatio = if (originalH > 0) originalW.toFloat() / originalH.toFloat() else 0.707f
-                                cache.setAspectRatio(pageIndex, aspectRatio)
-
-                                val (targetW, targetH) = computeBoundedSize(
-                                    originalW = originalW,
-                                    originalH = originalH,
+                            if (!isClosed.get() && cache.getHighRes(pageIndex) == null) {
+                                val bitmap = renderPageBitmapLocked(
+                                    pageIndex = pageIndex,
                                     desiredScale = config.scaleFactor,
                                     maxDimensionPx = config.maxDimensionPx
                                 )
-
-                                val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                                bitmap.eraseColor(Color.WHITE)
-
-                                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                page.close()
-
-                                cache.putHighRes(pageIndex, bitmap)
+                                if (bitmap != null && !isClosed.get()) {
+                                    cache.putHighRes(pageIndex, bitmap)
+                                }
                             }
                         }
                     } catch (_: Exception) {
@@ -261,7 +261,15 @@ class PdfRenderEngine(
     }
 
     fun close() {
+        if (!isClosed.compareAndSet(false, true)) return
+        prefetchJob?.cancel()
         scope.cancel()
         cache.clear()
+        if (ownsRenderer) {
+            try {
+                renderer.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 }

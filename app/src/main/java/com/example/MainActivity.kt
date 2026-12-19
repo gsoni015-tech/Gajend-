@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Activity
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -86,6 +87,9 @@ import com.example.analytics.AppAnalytics
 import com.example.data.cache.PdfFastCacheManager
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
+import com.example.pdf.render.PdfPageCache
+import com.example.pdf.text.PdfTextExtractor
+import com.example.pdf.thumbnail.PdfDocumentThumbnailLoader
 import com.example.ui.components.AppUpdateDialog
 import com.example.ui.screens.ExcelViewerScreen
 import com.example.ui.screens.FileListScreen
@@ -220,6 +224,26 @@ class MainActivity : ComponentActivity() {
         } catch (t: Throwable) {
             Log.w(MAIN_ACTIVITY_TAG, "AppUpdateManager resume failed", t)
         }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        PdfPageCache.trimAll(level)
+        PdfDocumentThumbnailLoader.trimMemory(level)
+        PdfTextExtractor.trimMemory(level)
+        AdMobManager.onTrimMemory(level)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        @Suppress("DEPRECATION")
+        super.onLowMemory()
+        @Suppress("DEPRECATION")
+        val critical = ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        PdfPageCache.trimAll(critical)
+        PdfDocumentThumbnailLoader.trimMemory(critical)
+        PdfTextExtractor.trimMemory(critical)
+        AdMobManager.onTrimMemory(critical)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -359,13 +383,21 @@ fun MainAppContent(
                     DocumentType.WORD, DocumentType.PPT, DocumentType.TEXT -> {
                         WordViewerScreen(
                             entity = screen.entity,
-                            onBack = { currentScreen = AppScreen.Main }
+                            onBack = { currentScreen = AppScreen.Main },
+                            onDelete = { entityToDelete ->
+                                currentScreen = AppScreen.Main
+                                viewModel.deletePdf(entityToDelete)
+                            }
                         )
                     }
                     DocumentType.EXCEL -> {
                         ExcelViewerScreen(
                             entity = screen.entity,
-                            onBack = { currentScreen = AppScreen.Main }
+                            onBack = { currentScreen = AppScreen.Main },
+                            onDelete = { entityToDelete ->
+                                currentScreen = AppScreen.Main
+                                viewModel.deletePdf(entityToDelete)
+                            }
                         )
                     }
                     else -> {
@@ -403,8 +435,6 @@ fun MainAppContent(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         AdMobBannerView(modifier = Modifier.fillMaxWidth().widthIn(max = 728.dp))
-
-                        Spacer(modifier = Modifier.height(6.dp))
 
                         MainBottomNavigationBar(
                             selectedNavTab = selectedNavTab,
@@ -586,8 +616,8 @@ fun MainBottomNavigationBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 560.dp)
-                    .defaultMinSize(minHeight = 58.dp)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .defaultMinSize(minHeight = 48.dp)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -599,29 +629,29 @@ fun MainBottomNavigationBar(
                         modifier = Modifier
                             .weight(1f)
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(10.dp))
                             .clickable { onSelectTab(tab) }
-                            .padding(horizontal = 3.dp, vertical = 4.dp)
+                            .padding(horizontal = 2.dp, vertical = 2.dp)
                             .testTag("nav_tab_${tab.name.lowercase()}")
                     ) {
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(if (isSelected) BrandPrimaryContainer else Color.Transparent)
-                                .padding(horizontal = 14.dp, vertical = 3.dp)
+                                .padding(horizontal = 12.dp, vertical = 2.dp)
                         ) {
                             Icon(
                                 imageVector = tab.icon,
                                 contentDescription = tab.title,
                                 tint = if (isSelected) BrandPrimary else TextSecondary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.height(2.dp))
+                        Spacer(modifier = Modifier.height(1.dp))
                         Text(
                             text = tab.title,
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,

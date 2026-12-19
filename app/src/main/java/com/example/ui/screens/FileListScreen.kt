@@ -334,6 +334,9 @@ fun FileListScreen(
         autoHideDelayMs = categoryAutoHideDelayMs
     )
 
+    var previousTopPath by remember { mutableStateOf<String?>(null) }
+    val currentTopPath = displayedItems.firstOrNull()?.path
+
     LaunchedEffect(sortScrollTrigger) {
         if (sortScrollTrigger > 0) {
             if (isGridView) {
@@ -342,6 +345,25 @@ fun FileListScreen(
                 listState.animateScrollToItem(0)
             }
         }
+    }
+
+    // Keep newly inserted/created top files immediately visible (prevents Compose key-anchoring from hiding index 0 above the fold)
+    LaunchedEffect(currentTopPath, isGridView) {
+        val prev = previousTopPath
+        if (prev != null && currentTopPath != null && currentTopPath != prev) {
+            val prevNewIndex = displayedItems.indexOfFirst { it.path == prev }
+            val currentFirstVisible = if (isGridView) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex
+            val wasAnchoredAtOldTop = prevNewIndex > 0 && currentFirstVisible in 0..prevNewIndex
+            val wasAtTop = currentFirstVisible <= 1
+            if (wasAnchoredAtOldTop || (wasAtTop && sortMode == SortMode.DATE_DESC)) {
+                if (isGridView) {
+                    gridState.scrollToItem(0)
+                } else {
+                    listState.scrollToItem(0)
+                }
+            }
+        }
+        previousTopPath = currentTopPath
     }
 
     val onQuickPreviewAction = remember { { entity: PdfEntity -> previewEntityForSheet = entity } }

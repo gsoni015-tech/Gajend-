@@ -73,10 +73,11 @@ object DocumentSearchUtils {
 
         // 2. Whitespace-tolerant regex match (handles line wraps or double kerning spaces in PDFs)
         val tokens = cleanNeedle.split(' ').filter { it.isNotEmpty() }
-        if (tokens.size > 1) {
-            val pattern = tokens.joinToString("\\s+") { Regex.escape(it) }
-            val regex = Regex(pattern, setOf(RegexOption.IGNORE_CASE))
-            val match = regex.find(normalizedHaystack, safeStart)
+        if (tokens.size in 2..12) {
+            val match = runCatching {
+                val pattern = tokens.joinToString("\\s+") { Regex.escape(it) }
+                Regex(pattern, setOf(RegexOption.IGNORE_CASE)).find(normalizedHaystack, safeStart)
+            }.getOrNull()
             if (match != null) {
                 return match.range.first to (match.range.last - match.range.first + 1)
             }
@@ -84,12 +85,13 @@ object DocumentSearchUtils {
 
         // 3. Kerning / spaced-character PDF match (e.g. "I n v o i c e" or "भ ा र त" -> "भारत")
         val compactNeedle = cleanNeedle.filter { !it.isWhitespace() }
-        if (compactNeedle.length in 2..36 && normalizedHaystack.contains(' ')) {
-            val charPattern = compactNeedle
-                .map { Regex.escape(it.toString()) }
-                .joinToString("\\s{0,3}")
-            val kernRegex = Regex(charPattern, setOf(RegexOption.IGNORE_CASE))
-            val kernMatch = kernRegex.find(normalizedHaystack, safeStart)
+        if (compactNeedle.length in 2..16 && normalizedHaystack.length <= 60_000 && normalizedHaystack.contains(' ')) {
+            val kernMatch = runCatching {
+                val charPattern = compactNeedle
+                    .map { Regex.escape(it.toString()) }
+                    .joinToString("\\s{0,3}")
+                Regex(charPattern, setOf(RegexOption.IGNORE_CASE)).find(normalizedHaystack, safeStart)
+            }.getOrNull()
             if (kernMatch != null) {
                 return kernMatch.range.first to (kernMatch.range.last - kernMatch.range.first + 1)
             }
