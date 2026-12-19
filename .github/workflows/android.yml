@@ -97,27 +97,47 @@ jobs:
       - name: Prepare or generate release keystore
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
+          STORE_PASS="${SECRET_STORE_PASSWORD:-android}"
+          KEY_PASS="${SECRET_KEY_PASSWORD:-$STORE_PASS}"
+          ALIAS_NAME="${SECRET_KEY_ALIAS:-upload}"
+
           if [ ! -f my-upload-key.jks ] && [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > my-upload-key.jks
           fi
           if [ ! -f my-upload-key.jks ]; then
             keytool -genkeypair -v \
               -keystore my-upload-key.jks \
-              -storepass android \
-              -alias upload \
-              -keypass android \
+              -storepass "$STORE_PASS" \
+              -alias "$ALIAS_NAME" \
+              -keypass "$KEY_PASS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Release Build,O=App,C=IN"
           fi
-          keytool -list -v -keystore my-upload-key.jks -alias upload -storepass android -keypass android | grep -E "SHA1:|SHA256:" || true
+          keytool -list -v -keystore my-upload-key.jks -alias "$ALIAS_NAME" -storepass "$STORE_PASS" -keypass "$KEY_PASS" | grep -E "SHA1:|SHA256:" || {
+            echo "::error::Failed to read my-upload-key.jks with alias '$ALIAS_NAME'. Check GitHub Secrets KEYSTORE_PASSWORD, KEY_PASSWORD, and KEY_ALIAS."
+            exit 1
+          }
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
 
       - name: Build Signed Release APK
         env:
-          STORE_PASSWORD: android
-          KEY_PASSWORD: android
-          KEY_ALIAS: upload
-        run: gradle assembleRelease -PENABLE_DIRECT_APK_UPDATE=true --no-configuration-cache
+          SECRET_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          export STORE_PASSWORD="${SECRET_STORE_PASSWORD:-android}"
+          export KEY_PASSWORD="${SECRET_KEY_PASSWORD:-$STORE_PASSWORD}"
+          export KEY_ALIAS="${SECRET_KEY_ALIAS:-upload}"
+          gradle assembleRelease -PENABLE_DIRECT_APK_UPDATE=true --no-configuration-cache
 
       - name: Upload Signed Release APK Artifact
         uses: actions/upload-artifact@v4
