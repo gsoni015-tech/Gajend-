@@ -40,9 +40,6 @@
 -keep @androidx.room.Dao class *
 -dontwarn androidx.room.paging.**
 
-# Manifest-registered Firebase Messaging service
--keep class com.example.notifications.NarayaniFirebaseMessagingService { *; }
-
 # Google Play Services / Ads / OkHttp benign warnings
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn javax.annotation.**

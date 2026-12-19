@@ -635,47 +635,6 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `notificationsToolsCard and notificationRationaleDialog trigger permission action`() {
-    var allowClicked = false
-    var enableClicked = false
-
-    composeTestRule.setContent {
-      com.example.ui.theme.MyApplicationTheme {
-        androidx.compose.foundation.layout.Column {
-          com.example.ui.components.NotificationsToolsCard(
-            uiState = com.example.notifications.NotificationUiState(
-              notificationsEnabled = false,
-              shouldShowSystemSettingsHint = false,
-              hasAskedPermission = false,
-              updatesTopicEnabled = true,
-              tipsTopicEnabled = false
-            ),
-            onRequestOrOpenSettings = { enableClicked = true }
-          )
-          com.example.ui.components.NotificationRationaleDialog(
-            visible = true,
-            onAllow = { allowClicked = true },
-            onDismiss = {}
-          )
-        }
-      }
-    }
-    composeTestRule.waitForIdle()
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("notification_rationale_allow_button")
-    ).performClick()
-    composeTestRule.waitForIdle()
-    assertEquals(true, allowClicked)
-
-    composeTestRule.onNode(
-      androidx.compose.ui.test.hasTestTag("tools_notification_enable_button")
-    ).performClick()
-    composeTestRule.waitForIdle()
-    assertEquals(true, enableClicked)
-  }
-
-  @Test
   fun `fileListScreen category bar auto-hides when idle and re-appears on touch`() {
     val selectedTabState = androidx.compose.runtime.mutableStateOf(
       com.example.ui.viewmodel.FileListTab.ALL

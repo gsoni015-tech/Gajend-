@@ -1,6 +1,5 @@
 package com.example
 
-import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -12,9 +11,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.IntentCompat
 import androidx.compose.animation.AnimatedVisibility
@@ -89,10 +86,7 @@ import com.example.analytics.AppAnalytics
 import com.example.data.cache.PdfFastCacheManager
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
-import com.example.notifications.NotificationTarget
-import com.example.notifications.PushNotificationManager
 import com.example.ui.components.AppUpdateDialog
-import com.example.ui.components.NotificationRationaleDialog
 import com.example.ui.screens.ExcelViewerScreen
 import com.example.ui.screens.FileListScreen
 import com.example.ui.screens.PdfEditorScreen
@@ -112,7 +106,6 @@ import com.example.ui.viewmodel.PdfViewModel
 import com.example.update.AppUpdateManager
 import com.example.util.PermissionUtils
 import com.google.firebase.FirebaseApp
-import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 
 enum class MainNavTab(val title: String, val icon: ImageVector) {
@@ -145,7 +138,6 @@ private fun isFirebaseReady(context: Context): Boolean {
 
 class MainActivity : ComponentActivity() {
     private val viewModel: PdfViewModel by viewModels()
-    private val pendingNotificationTarget = MutableStateFlow<NotificationTarget?>(null)
 
     private fun configureHighRefreshRate() {
         try {
@@ -193,11 +185,6 @@ class MainActivity : ComponentActivity() {
             Log.w(MAIN_ACTIVITY_TAG, "AppAnalytics initialization failed", t)
         }
         try {
-            PushNotificationManager.initialize(this)
-        } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "PushNotificationManager initialization failed", t)
-        }
-        try {
             AdMobManager.initialize(this)
         } catch (t: Throwable) {
             Log.w(MAIN_ACTIVITY_TAG, "AdMobManager initialization failed", t)
@@ -208,16 +195,12 @@ class MainActivity : ComponentActivity() {
             Log.w(MAIN_ACTIVITY_TAG, "AppUpdateManager bindActivity failed", t)
         }
 
-        // Handle external Intent if opened with document or notification deep link
+        // Handle external Intent if opened with a document
         handleIncomingIntent(intent)
 
         setContent {
             MyApplicationTheme {
-                MainAppContent(
-                    viewModel = viewModel,
-                    pendingNotificationTargetFlow = pendingNotificationTarget,
-                    onClearNotificationTarget = { pendingNotificationTarget.value = null }
-                )
+                MainAppContent(viewModel = viewModel)
             }
         }
     }
@@ -237,11 +220,6 @@ class MainActivity : ComponentActivity() {
         } catch (t: Throwable) {
             Log.w(MAIN_ACTIVITY_TAG, "AppUpdateManager resume failed", t)
         }
-        try {
-            PushNotificationManager.refreshPermissionState(this, this)
-        } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "PushNotificationManager resume failed", t)
-        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -253,21 +231,6 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
-
-        val rawNotifTarget = intent.getStringExtra(PushNotificationManager.EXTRA_NOTIFICATION_TARGET)
-            ?: intent.getStringExtra("target_tab")
-            ?: intent.getStringExtra("notification_target")
-        val rawNotifAction = intent.getStringExtra("action")
-        val fcmMessageId = intent.getStringExtra("google.message_id")
-            ?: intent.getStringExtra("gcm.message_id")
-        if (!rawNotifTarget.isNullOrBlank() || !rawNotifAction.isNullOrBlank()) {
-            pendingNotificationTarget.value = PushNotificationManager.parseNotificationTarget(
-                rawTarget = rawNotifTarget,
-                rawAction = rawNotifAction
-            )
-        } else if (!fcmMessageId.isNullOrBlank()) {
-            AppAnalytics.logNotificationOpened(this, "general")
-        }
 
         val uri: Uri? = when (intent.action) {
             Intent.ACTION_VIEW -> intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
@@ -294,9 +257,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun MainAppContent(
-    viewModel: PdfViewModel,
-    pendingNotificationTargetFlow: MutableStateFlow<NotificationTarget?> = remember { MutableStateFlow(null) },
-    onClearNotificationTarget: () -> Unit = {}
+    viewModel: PdfViewModel
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -304,16 +265,8 @@ fun MainAppContent(
     var currentScreen by remember { mutableStateOf<AppScreen>(AppScreen.Main) }
     var selectedNavTab by remember { mutableStateOf(MainNavTab.FILES) }
     val pendingOpenDocument by viewModel.pendingOpenDocument.collectAsState()
-    val pendingNotifTarget by pendingNotificationTargetFlow.collectAsState()
     val updateState by AppUpdateManager.state.collectAsState()
     val isUpdateDialogVisible by AppUpdateManager.dialogVisible.collectAsState()
-    var showNotificationRationale by remember { mutableStateOf(false) }
-
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        PushNotificationManager.onPermissionResult(context, granted, activity)
-    }
 
     LaunchedEffect(Unit) {
         try {
@@ -326,29 +279,6 @@ fun MainAppContent(
         } catch (t: Throwable) {
             Log.w(MAIN_ACTIVITY_TAG, "App update check failed on launch", t)
         }
-        try {
-            if (PushNotificationManager.shouldShowFirstLaunchRationale(context)) {
-                showNotificationRationale = true
-            }
-        } catch (t: Throwable) {
-            Log.w(MAIN_ACTIVITY_TAG, "Notification rationale check failed", t)
-        }
-    }
-
-    LaunchedEffect(pendingNotifTarget) {
-        val target = pendingNotifTarget ?: return@LaunchedEffect
-        AppAnalytics.logNotificationOpened(context, target.wireValue)
-        currentScreen = AppScreen.Main
-        when (target) {
-            NotificationTarget.DOCUMENTS -> selectedNavTab = MainNavTab.FILES
-            NotificationTarget.RECENT -> selectedNavTab = MainNavTab.RECENT
-            NotificationTarget.TOOLS -> selectedNavTab = MainNavTab.TOOLS
-            NotificationTarget.UPDATE_CHECK -> {
-                selectedNavTab = MainNavTab.TOOLS
-                AppUpdateManager.startCheckForUpdates(activity ?: context, isManual = true)
-            }
-        }
-        onClearNotificationTarget()
     }
 
     LaunchedEffect(currentScreen, selectedNavTab) {
@@ -630,24 +560,6 @@ fun MainAppContent(
             } catch (t: Throwable) {
                 Log.w(MAIN_ACTIVITY_TAG, "Manual update check failed", t)
             }
-        }
-    )
-
-    NotificationRationaleDialog(
-        visible = showNotificationRationale,
-        onAllow = {
-            showNotificationRationale = false
-            PushNotificationManager.markPermissionAsked(context)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                PushNotificationManager.onPermissionResult(context, true, activity)
-            }
-        },
-        onDismiss = {
-            showNotificationRationale = false
-            PushNotificationManager.markPermissionAsked(context)
-            AppAnalytics.logNotificationPermissionResult(context, false)
         }
     )
 }

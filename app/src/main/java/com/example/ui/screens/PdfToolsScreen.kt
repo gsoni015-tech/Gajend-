@@ -1,11 +1,9 @@
 package com.example.ui.screens
 
-import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -88,11 +86,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ads.AdMobManager
 import com.example.analytics.AppAnalytics
-import com.example.notifications.PushNotificationManager
 import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.AppUpdateToolsCard
 import com.example.ui.components.DocumentPinDialog
-import com.example.ui.components.NotificationsToolsCard
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -130,17 +126,9 @@ fun PdfToolsScreen(
     val progressMessage by viewModel.progressMessage.collectAsState()
     val isRewardedAdLoading by AdMobManager.isRewardedLoadingFlow.collectAsState()
     val updateState by AppUpdateManager.state.collectAsState()
-    val notificationUiState by PushNotificationManager.uiState.collectAsState()
-
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        PushNotificationManager.onPermissionResult(context, granted, activity)
-    }
 
     LaunchedEffect(Unit) {
         AdMobManager.preloadAds(context.applicationContext)
-        PushNotificationManager.refreshPermissionState(context, activity)
     }
 
     var isProUnlocked by remember { mutableStateOf(false) }
@@ -477,22 +465,6 @@ fun PdfToolsScreen(
                         },
                         onShowChangelog = {
                             AppUpdateManager.showDialog()
-                        }
-                    )
-                }
-
-                item(span = { GridItemSpan(maxLineSpan) }, key = "notifications_card") {
-                    NotificationsToolsCard(
-                        uiState = notificationUiState,
-                        onRequestOrOpenSettings = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                !notificationUiState.shouldShowSystemSettingsHint
-                            ) {
-                                PushNotificationManager.markPermissionAsked(context)
-                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                PushNotificationManager.openNotificationSettings(activity ?: context)
-                            }
                         }
                     )
                 }

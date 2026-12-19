@@ -729,32 +729,6 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun pushNotificationManager_parsesNotificationTargetsAndTopics() {
-    assertEquals(
-      com.example.notifications.NotificationTarget.UPDATE_CHECK,
-      com.example.notifications.PushNotificationManager.parseNotificationTarget("update_check", null)
-    )
-    assertEquals(
-      com.example.notifications.NotificationTarget.UPDATE_CHECK,
-      com.example.notifications.PushNotificationManager.parseNotificationTarget(null, "app_update")
-    )
-    assertEquals(
-      com.example.notifications.NotificationTarget.TOOLS,
-      com.example.notifications.PushNotificationManager.parseNotificationTarget("TOOLS", null)
-    )
-    assertEquals(
-      com.example.notifications.NotificationTarget.RECENT,
-      com.example.notifications.PushNotificationManager.parseNotificationTarget("recent", null)
-    )
-    assertEquals(
-      com.example.notifications.NotificationTarget.DOCUMENTS,
-      com.example.notifications.PushNotificationManager.parseNotificationTarget(null, null)
-    )
-    assertEquals("app_updates", com.example.notifications.PushNotificationManager.TOPIC_APP_UPDATES)
-    assertEquals("feature_tips", com.example.notifications.PushNotificationManager.TOPIC_FEATURE_TIPS)
-  }
-
-  @Test
   fun documentSearchUtils_matchesHindiEnglishNfcAndDiacritics() {
     // Query length rules: any non-blank char (Hindi, English, digits) is searchable
     assertTrue(com.example.pdf.text.DocumentSearchUtils.isSearchableQuery("अ"))

@@ -138,41 +138,6 @@ object AppAnalytics {
         )
     }
 
-    fun logNotificationPermissionResult(context: Context, granted: Boolean) {
-        logEvent(
-            context = context,
-            eventName = "notification_permission_result",
-            params = mapOf("result" to if (granted) "granted" else "denied")
-        )
-    }
-
-    fun logNotificationTopicChanged(context: Context, topic: String, enabled: Boolean) {
-        logEvent(
-            context = context,
-            eventName = "notification_topic_changed",
-            params = mapOf(
-                "topic" to topic,
-                "enabled" to if (enabled) "true" else "false"
-            )
-        )
-    }
-
-    fun logNotificationReceived(context: Context, target: String) {
-        logEvent(
-            context = context,
-            eventName = "notification_received",
-            params = mapOf("target" to target)
-        )
-    }
-
-    fun logNotificationOpened(context: Context, target: String) {
-        logEvent(
-            context = context,
-            eventName = "notification_opened",
-            params = mapOf("target" to target)
-        )
-    }
-
     fun logAppUpdateCheckResult(context: Context, status: String) {
         logEvent(
             context = context,
