@@ -139,11 +139,7 @@ fun AdMobBannerView(
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (bannerState == BannerAdState.LOADING) {
-                                        "Sponsored • Loading ad..."
-                                    } else {
-                                        "Narayani PDF Reader"
-                                    },
+                                    text = "Narayani PDF Reader",
                                     fontSize = 11.5.sp,
                                     color = TextSecondary,
                                     fontWeight = FontWeight.Medium,
@@ -153,7 +149,9 @@ fun AdMobBannerView(
                             }
                         }
                     }
-                } else {
+                }
+
+                if (isSdkInitialized) {
                     AndroidView(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -167,18 +165,21 @@ fun AdMobBannerView(
                             }
                         },
                         update = { host ->
-                            val sharedAdView = AdMobManager.acquireSharedBannerAdView()
-                            if (sharedAdView != null && sharedAdView.parent !== host) {
-                                host.removeAllViews()
-                                (sharedAdView.parent as? ViewGroup)?.removeView(sharedAdView)
-                                host.addView(
-                                    sharedAdView,
-                                    FrameLayout.LayoutParams(
-                                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                                        Gravity.CENTER
+                            val sharedAdView = AdMobManager.getOrCreateSharedBannerAdView(context)
+                            if (sharedAdView != null) {
+                                if (sharedAdView.parent !== host) {
+                                    host.removeAllViews()
+                                    (sharedAdView.parent as? ViewGroup)?.removeView(sharedAdView)
+                                    host.addView(
+                                        sharedAdView,
+                                        FrameLayout.LayoutParams(
+                                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                                            FrameLayout.LayoutParams.WRAP_CONTENT,
+                                            Gravity.CENTER
+                                        )
                                     )
-                                )
+                                }
+                                host.alpha = if (bannerState == BannerAdState.LOADED) 1f else 0f
                             }
                         },
                         onRelease = { host ->

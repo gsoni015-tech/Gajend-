@@ -16,12 +16,12 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun adMobManager_usesExactAdUnitIdsAnd30SecondCooldown() {
+  fun adMobManager_usesExactAdUnitIdsAnd60SecondCooldown() {
     assertEquals("ca-app-pub-9152382053485083~6422928689", AdMobManager.ADMOB_APP_ID)
     assertEquals("ca-app-pub-9152382053485083/1469984904", AdMobManager.INTERSTITIAL_AD_UNIT_ID)
     assertEquals("ca-app-pub-9152382053485083/8342515019", AdMobManager.REWARDED_INTERSTITIAL_AD_UNIT_ID)
     assertEquals("ca-app-pub-9152382053485083/7221005039", AdMobManager.BANNER_AD_UNIT_ID)
-    assertEquals(30_000L, AdMobManager.INTERSTITIAL_COOLDOWN_MS)
+    assertEquals(60_000L, AdMobManager.INTERSTITIAL_COOLDOWN_MS)
 
     AdMobManager.resetForTesting()
     assertTrue(AdMobManager.canShowInterstitial(100_000L))
@@ -29,11 +29,11 @@ class ExampleUnitTest {
 
     AdMobManager.setLastInterstitialShownTimestampForTesting(100_000L)
     assertFalse(AdMobManager.canShowInterstitial(110_000L))
-    assertEquals(20_000L, AdMobManager.remainingInterstitialCooldownMs(110_000L))
-    assertFalse(AdMobManager.canShowInterstitial(129_999L))
-    assertEquals(1L, AdMobManager.remainingInterstitialCooldownMs(129_999L))
-    assertTrue(AdMobManager.canShowInterstitial(130_000L))
-    assertEquals(0L, AdMobManager.remainingInterstitialCooldownMs(130_000L))
+    assertEquals(50_000L, AdMobManager.remainingInterstitialCooldownMs(110_000L))
+    assertFalse(AdMobManager.canShowInterstitial(159_999L))
+    assertEquals(1L, AdMobManager.remainingInterstitialCooldownMs(159_999L))
+    assertTrue(AdMobManager.canShowInterstitial(160_000L))
+    assertEquals(0L, AdMobManager.remainingInterstitialCooldownMs(160_000L))
     AdMobManager.resetForTesting()
   }
 
@@ -45,75 +45,35 @@ class ExampleUnitTest {
     assertEquals(10_000L, AdMobManager.retryDelayForAttempt(1))
     assertEquals(25_000L, AdMobManager.retryDelayForAttempt(2))
     assertEquals(25_000L, AdMobManager.retryDelayForAttempt(99))
-    assertEquals(90_000L, AdMobManager.RETRY_EXHAUSTED_COOLDOWN_MS)
+    assertEquals(60_000L, AdMobManager.RETRY_EXHAUSTED_COOLDOWN_MS)
     assertFalse(AdMobManager.canAttemptRetryLoad(0, 100_000L, 0L, hasNetwork = false))
     assertTrue(AdMobManager.canAttemptRetryLoad(0, 100_000L, 0L, hasNetwork = true))
-    assertFalse(AdMobManager.canAttemptRetryLoad(3, 100_000L + 89_999L, 100_000L, hasNetwork = true))
-    assertTrue(AdMobManager.canAttemptRetryLoad(3, 100_000L + 90_000L, 100_000L, hasNetwork = true))
+    assertFalse(AdMobManager.canAttemptRetryLoad(3, 100_000L + 59_999L, 100_000L, hasNetwork = true))
+    assertTrue(AdMobManager.canAttemptRetryLoad(3, 100_000L + 60_000L, 100_000L, hasNetwork = true))
     assertFalse(AdMobManager.isRewardedAdReady())
     assertFalse(AdMobManager.isInterstitialReadyFlow.value)
   }
 
   @Test
-  fun adMobManager_bannerCooldownPreventsRetrySpamAndRespectsNetwork() {
+  fun adMobManager_bannerLoadsOnceWithoutRetrySpam() {
     AdMobManager.resetForTesting()
-    assertEquals(3, AdMobManager.MAX_BANNER_RETRIES)
-    assertEquals(6_000L, AdMobManager.bannerRetryDelayForAttempt(0))
-    assertEquals(15_000L, AdMobManager.bannerRetryDelayForAttempt(1))
-    assertEquals(35_000L, AdMobManager.bannerRetryDelayForAttempt(2))
-    assertEquals(90_000L, AdMobManager.BANNER_RETRY_COOLDOWN_MS)
     assertEquals(com.example.ads.BannerAdState.LOADING, AdMobManager.bannerStateFlow.value)
 
-    // Allowed when online, not loaded, not loading, and no prior failure
+    // Allowed only on the initial online load before any attempt has been made
     assertTrue(
       AdMobManager.canAttemptBannerLoad(
         isLoaded = false,
         isLoading = false,
-        nowMs = 10_000L,
-        lastFailureMs = 0L,
-        hasNetwork = true,
-        retryCount = 0
+        hasAttempted = false,
+        hasNetwork = true
       )
     )
 
-    // Allowed for bounded transient retry before retries are exhausted
-    assertTrue(
-      AdMobManager.canAttemptBannerLoad(
-        isLoaded = false,
-        isLoading = false,
-        nowMs = 10_000L,
-        lastFailureMs = 5_000L,
-        hasNetwork = true,
-        retryCount = 1
-      )
-    )
-
-    // Blocked when offline, already loaded, or already loading
-    assertFalse(AdMobManager.canAttemptBannerLoad(false, false, 10_000L, 0L, hasNetwork = false))
-    assertFalse(AdMobManager.canAttemptBannerLoad(isLoaded = true, false, 10_000L, 0L, hasNetwork = true))
-    assertFalse(AdMobManager.canAttemptBannerLoad(false, isLoading = true, 10_000L, 0L, hasNetwork = true))
-
-    // Blocked within 90-second cooldown after exhausted retries; allowed once 90s elapses
-    assertFalse(
-      AdMobManager.canAttemptBannerLoad(
-        isLoaded = false,
-        isLoading = false,
-        nowMs = 100_000L + 89_999L,
-        lastFailureMs = 100_000L,
-        hasNetwork = true,
-        retryCount = 3
-      )
-    )
-    assertTrue(
-      AdMobManager.canAttemptBannerLoad(
-        isLoaded = false,
-        isLoading = false,
-        nowMs = 100_000L + 90_000L,
-        lastFailureMs = 100_000L,
-        hasNetwork = true,
-        retryCount = 3
-      )
-    )
+    // Blocked when offline, already loaded, already loading, or already attempted (no manual retry)
+    assertFalse(AdMobManager.canAttemptBannerLoad(false, false, false, hasNetwork = false))
+    assertFalse(AdMobManager.canAttemptBannerLoad(true, false, false, hasNetwork = true))
+    assertFalse(AdMobManager.canAttemptBannerLoad(false, true, false, hasNetwork = true))
+    assertFalse(AdMobManager.canAttemptBannerLoad(false, false, hasAttempted = true, hasNetwork = true))
   }
 
   @Test

@@ -58,14 +58,11 @@ object AdMobManager {
     const val REWARDED_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-9152382053485083/8342515019"
     const val BANNER_AD_UNIT_ID = "ca-app-pub-9152382053485083/7221005039"
 
-    // 30-second cooldown between Interstitial displays (responsive while preventing back-to-back spam)
-    const val INTERSTITIAL_COOLDOWN_MS = 30_000L
+    // Strict 60-second cooldown between Interstitial displays
+    const val INTERSTITIAL_COOLDOWN_MS = 60_000L
 
-    // Bounded retries before entering cooldown; avoids 3-minute stalls on transient errors while preventing OOM retry storms
-    const val MAX_BANNER_RETRIES = 3
-    private val BANNER_RETRY_DELAYS_MS = longArrayOf(6_000L, 15_000L, 35_000L)
-    const val BANNER_RETRY_COOLDOWN_MS = 90_000L
-    const val RETRY_EXHAUSTED_COOLDOWN_MS = 90_000L
+    // 60-second cooldown after exhausted Interstitial/Rewarded retries; prevents OOM retry storms
+    const val RETRY_EXHAUSTED_COOLDOWN_MS = 60_000L
 
     // Bounded retry backoff schedule for Interstitial / Rewarded ads
     const val MAX_LOAD_RETRIES = 3
@@ -98,11 +95,7 @@ object AdMobManager {
     @Volatile
     private var isBannerLoaded = false
     @Volatile
-    private var bannerRetryCount = 0
-    @Volatile
-    private var lastBannerFailureMs: Long = 0L
-    @Volatile
-    private var bannerRetryRunnable: Runnable? = null
+    private var bannerLoadRequested = false
 
     @Volatile
     private var currentActivityRef: WeakReference<Activity>? = null
@@ -143,11 +136,6 @@ object AdMobManager {
         return RETRY_DELAYS_MS[attemptIndex.coerceIn(0, RETRY_DELAYS_MS.lastIndex)]
     }
 
-    fun bannerRetryDelayForAttempt(attemptIndex: Int): Long {
-        if (BANNER_RETRY_DELAYS_MS.isEmpty()) return 6_000L
-        return BANNER_RETRY_DELAYS_MS[attemptIndex.coerceIn(0, BANNER_RETRY_DELAYS_MS.lastIndex)]
-    }
-
     private fun isActivityValid(activity: Activity?): Boolean {
         return activity != null && !activity.isFinishing && !activity.isDestroyed
     }
@@ -182,37 +170,41 @@ object AdMobManager {
     fun canAttemptBannerLoad(
         isLoaded: Boolean,
         isLoading: Boolean,
-        nowMs: Long,
-        lastFailureMs: Long,
-        hasNetwork: Boolean,
-        retryCount: Int = MAX_BANNER_RETRIES
+        hasAttempted: Boolean,
+        hasNetwork: Boolean
     ): Boolean {
-        if (isLoaded || isLoading || !hasNetwork) return false
-        if (retryCount >= MAX_BANNER_RETRIES &&
-            lastFailureMs > 0L &&
-            (nowMs - lastFailureMs) < BANNER_RETRY_COOLDOWN_MS
-        ) {
-            return false
-        }
-        return true
+        return !isLoaded && !isLoading && !hasAttempted && hasNetwork
     }
 
-    private fun scheduleBannerRetry(context: Context) {
-        val currentAttempt = bannerRetryCount
-        if (currentAttempt >= MAX_BANNER_RETRIES) return
-        val delayMs = bannerRetryDelayForAttempt(currentAttempt)
-        bannerRetryCount = currentAttempt + 1
+    private fun createSharedBannerAdViewIfNeeded(appContext: Context): AdView? {
+        return sharedBannerAdView ?: try {
+            AdView(appContext).apply {
+                setAdSize(AdSize.BANNER)
+                adUnitId = BANNER_AD_UNIT_ID
+                adListener = object : AdListener() {
+                    override fun onAdLoaded() {
+                        isBannerLoading = false
+                        isBannerLoaded = true
+                        _bannerStateFlow.value = BannerAdState.LOADED
+                        Log.d(TAG, "Shared AdMob banner loaded")
+                    }
 
-        bannerRetryRunnable?.let { mainHandler.removeCallbacks(it) }
-        val appContext = context.applicationContext ?: context
-        val runnable = Runnable {
-            bannerRetryRunnable = null
-            preloadBannerAd(appContext)
+                    override fun onAdFailedToLoad(loadAdError: LoadAdError) {
+                        isBannerLoading = false
+                        isBannerLoaded = false
+                        _bannerStateFlow.value = BannerAdState.UNAVAILABLE
+                        Log.w(TAG, "AdMob banner failed (${loadAdError.message}); no manual retry")
+                    }
+                }
+                sharedBannerAdView = this
+            }
+        } catch (t: Throwable) {
+            isBannerLoading = false
+            isBannerLoaded = false
+            _bannerStateFlow.value = BannerAdState.UNAVAILABLE
+            Log.e(TAG, "Failed to create shared AdMob banner", t)
+            null
         }
-        bannerRetryRunnable = runnable
-        try {
-            mainHandler.postDelayed(runnable, delayMs)
-        } catch (_: Throwable) {}
     }
 
     fun preloadBannerAd(context: Context) {
@@ -225,63 +217,49 @@ object AdMobManager {
                 }
                 return@runOnMainThread
             }
-            if (isBannerLoading || bannerRetryRunnable != null) {
+            if (isBannerLoading || bannerLoadRequested) {
                 return@runOnMainThread
             }
-            val now = System.currentTimeMillis()
             val hasNetwork = isNetworkAvailable(appContext)
-            if (!hasNetwork) {
-                if (!isBannerLoaded && !isBannerLoading) {
+            if (!canAttemptBannerLoad(isBannerLoaded, isBannerLoading, bannerLoadRequested, hasNetwork)) {
+                if (!hasNetwork) {
                     _bannerStateFlow.value = BannerAdState.UNAVAILABLE
                 }
                 return@runOnMainThread
             }
-            if (!canAttemptBannerLoad(isBannerLoaded, isBannerLoading, now, lastBannerFailureMs, hasNetwork, bannerRetryCount)) {
-                return@runOnMainThread
-            }
-            if (bannerRetryCount >= MAX_BANNER_RETRIES) {
-                bannerRetryCount = 0
-            }
 
+            val adView = createSharedBannerAdViewIfNeeded(appContext) ?: return@runOnMainThread
+            bannerLoadRequested = true
             isBannerLoading = true
             _bannerStateFlow.value = BannerAdState.LOADING
             try {
-                val adView = sharedBannerAdView ?: AdView(appContext).apply {
-                    setAdSize(AdSize.BANNER)
-                    adUnitId = BANNER_AD_UNIT_ID
-                    adListener = object : AdListener() {
-                        override fun onAdLoaded() {
-                            bannerRetryRunnable?.let { mainHandler.removeCallbacks(it) }
-                            bannerRetryRunnable = null
-                            isBannerLoading = false
-                            isBannerLoaded = true
-                            bannerRetryCount = 0
-                            lastBannerFailureMs = 0L
-                            _bannerStateFlow.value = BannerAdState.LOADED
-                            Log.d(TAG, "Shared AdMob banner loaded")
-                        }
-
-                        override fun onAdFailedToLoad(loadAdError: LoadAdError) {
-                            isBannerLoading = false
-                            isBannerLoaded = false
-                            lastBannerFailureMs = System.currentTimeMillis()
-                            _bannerStateFlow.value = BannerAdState.UNAVAILABLE
-                            Log.w(TAG, "AdMob banner failed (${loadAdError.message}); attempt $bannerRetryCount/$MAX_BANNER_RETRIES")
-                            scheduleBannerRetry(appContext)
-                        }
-                    }
-                    sharedBannerAdView = this
-                }
                 adView.loadAd(AdRequest.Builder().build())
             } catch (t: Throwable) {
                 isBannerLoading = false
                 isBannerLoaded = false
-                lastBannerFailureMs = System.currentTimeMillis()
                 _bannerStateFlow.value = BannerAdState.UNAVAILABLE
-                Log.e(TAG, "Failed to preload shared AdMob banner", t)
-                scheduleBannerRetry(appContext)
+                Log.e(TAG, "Failed to load shared AdMob banner", t)
             }
         }
+    }
+
+    /**
+     * Returns the single shared AdView (creating it if SDK is initialized) so it can be attached
+     * to the visible layout immediately and display instantaneously once onAdLoaded() fires.
+     */
+    fun getOrCreateSharedBannerAdView(context: Context): AdView? {
+        if (!_isInitializedFlow.value) return null
+        val appContext = context.applicationContext ?: context
+        val adView = createSharedBannerAdViewIfNeeded(appContext) ?: return null
+        if (!bannerLoadRequested && !isBannerLoaded && !isBannerLoading) {
+            preloadBannerAd(appContext)
+        }
+        try {
+            if (isBannerLoaded) {
+                adView.resume()
+            }
+        } catch (_: Throwable) {}
+        return adView
     }
 
     fun acquireSharedBannerAdView(): AdView? {
@@ -369,11 +347,9 @@ object AdMobManager {
             if (!isSevere) return
             runOnMainThread {
                 try {
-                    bannerRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                     interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                     rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                 } catch (_: Throwable) {}
-                bannerRetryRunnable = null
                 interstitialRetryRunnable = null
                 rewardedRetryRunnable = null
                 try { sharedBannerAdView?.pause() } catch (_: Throwable) {}
@@ -439,14 +415,12 @@ object AdMobManager {
 
     internal fun resetForTesting() {
         try {
-            bannerRetryRunnable?.let { mainHandler.removeCallbacks(it) }
             interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
             rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingRewardedTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         } catch (_: Throwable) {
             // Looper may not be prepared in plain JVM unit tests
         }
-        bannerRetryRunnable = null
         interstitialRetryRunnable = null
         rewardedRetryRunnable = null
         pendingRewardedTimeoutRunnable = null
@@ -467,8 +441,7 @@ object AdMobManager {
         sharedBannerAdView = null
         isBannerLoading = false
         isBannerLoaded = false
-        bannerRetryCount = 0
-        lastBannerFailureMs = 0L
+        bannerLoadRequested = false
         _bannerStateFlow.value = BannerAdState.LOADING
         pendingRewardedRequest = null
         initStarted.set(false)
@@ -513,20 +486,30 @@ object AdMobManager {
         } catch (_: Throwable) {}
     }
 
-    fun loadInterstitial(context: Context) {
+    fun loadInterstitial(context: Context, ignoreCooldown: Boolean = false) {
         val appContext = context.applicationContext ?: context
         if (!_isInitializedFlow.value) return
         runOnMainThread {
-            if (interstitialAd != null || isInterstitialLoading || interstitialRetryRunnable != null) {
+            if (interstitialAd != null || isInterstitialLoading) {
+                return@runOnMainThread
+            }
+            if (!ignoreCooldown && interstitialRetryRunnable != null) {
                 return@runOnMainThread
             }
 
             val now = System.currentTimeMillis()
             val hasNetwork = isNetworkAvailable(appContext)
-            if (!canAttemptRetryLoad(interstitialRetryCount, now, lastInterstitialFailureMs, hasNetwork)) {
+            if (!hasNetwork) {
                 return@runOnMainThread
             }
-            if (interstitialRetryCount >= MAX_LOAD_RETRIES) {
+            if (!ignoreCooldown && !canAttemptRetryLoad(interstitialRetryCount, now, lastInterstitialFailureMs, true)) {
+                return@runOnMainThread
+            }
+            if (ignoreCooldown) {
+                interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                interstitialRetryRunnable = null
+                interstitialRetryCount = 0
+            } else if (interstitialRetryCount >= MAX_LOAD_RETRIES) {
                 interstitialRetryCount = 0
             }
 
@@ -603,7 +586,7 @@ object AdMobManager {
             val ad = interstitialAd
             if (ad == null || isShowingFullScreenAd) {
                 if (ad == null) {
-                    loadInterstitial(validActivity)
+                    loadInterstitial(validActivity, ignoreCooldown = true)
                 }
                 completeOnce()
                 return
