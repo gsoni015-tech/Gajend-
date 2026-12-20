@@ -8,13 +8,11 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDecay
-import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -894,6 +892,7 @@ fun WordViewerScreen(
                     val density = LocalDensity.current
                     val touchSlop = LocalViewConfiguration.current.touchSlop
                     val doubleTapSlopPx = with(density) { 28.dp.toPx() }
+                    val wordSplineDecay = rememberSplineBasedDecay<Float>()
                     var pendingWordScrollY by remember { mutableFloatStateOf(0f) }
 
                     BoxWithConstraints(
@@ -1178,11 +1177,7 @@ fun WordViewerScreen(
                                                         hasMoved &&
                                                         (abs(liveZoomScale / latestCommittedScale - 1f) > 0.02f || pannedAfterPinch)
                                                     ) {
-                                                        val panDelta = if (justStartedMove && !pannedAfterPinch) {
-                                                            p.position - downPosition
-                                                        } else {
-                                                            p.position - lastSinglePosition
-                                                        }
+                                                        val panDelta = p.position - lastSinglePosition
                                                         applyWordPanAndScroll(panDelta.x, panDelta.y)
                                                         gestureScale = liveZoomScale
                                                         gesturePanX = livePanX
@@ -1250,38 +1245,14 @@ fun WordViewerScreen(
                                                     (abs(boostedVx) > 50f || abs(boostedVy) > 50f)
                                                 ) {
                                                     panFlingJob = launch {
-                                                        kotlinx.coroutines.coroutineScope {
-                                                            if (abs(boostedVx) > 50f) {
-                                                                launch {
-                                                                    var prevX = 0f
-                                                                    AnimationState(0f, boostedVx).animateDecay(
-                                                                        exponentialDecay(
-                                                                            frictionMultiplier = com.example.ui.components.PdfZoomMath.ZOOM_FLING_FRICTION_MULTIPLIER
-                                                                        )
-                                                                    ) {
-                                                                        val dx = value - prevX
-                                                                        prevX = value
-                                                                        val (movedX, _) = applyWordPanAndScroll(dx, 0f, isFling = true)
-                                                                        if (!movedX) cancelAnimation()
-                                                                    }
-                                                                }
+                                                        com.example.ui.components.runUnifiedSplineFling(
+                                                            decaySpec = wordSplineDecay,
+                                                            initialVelocityX = boostedVx,
+                                                            initialVelocityY = boostedVy,
+                                                            onStep = { dx, dy ->
+                                                                applyWordPanAndScroll(dx, dy, isFling = true)
                                                             }
-                                                            if (abs(boostedVy) > 50f) {
-                                                                launch {
-                                                                    var prevY = 0f
-                                                                    AnimationState(0f, boostedVy).animateDecay(
-                                                                        exponentialDecay(
-                                                                            frictionMultiplier = com.example.ui.components.PdfZoomMath.ZOOM_FLING_FRICTION_MULTIPLIER
-                                                                        )
-                                                                    ) {
-                                                                        val dy = value - prevY
-                                                                        prevY = value
-                                                                        val (_, movedY) = applyWordPanAndScroll(0f, dy, isFling = true)
-                                                                        if (!movedY) cancelAnimation()
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
+                                                        )
                                                     }
                                                     panFlingJob?.join()
                                                 }

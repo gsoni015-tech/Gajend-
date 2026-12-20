@@ -8,13 +8,14 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.DecayAnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDecay
-import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -88,6 +89,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -720,6 +722,69 @@ internal object PdfZoomMath {
 }
 
 /**
+ * Single hardware-vsync-locked 2D fling runner powered by Android's native spline-based decay.
+ * Advances both X and Y inside one [withFrameNanos] callback per frame so 120Hz displays get
+ * silky-smooth 8.3ms pacing with zero dual-coroutine contention or premature cancellation.
+ */
+internal suspend fun runUnifiedSplineFling(
+    decaySpec: DecayAnimationSpec<Float>,
+    initialVelocityX: Float,
+    initialVelocityY: Float,
+    minVelocityThreshold: Float = 40f,
+    onStep: (deltaX: Float, deltaY: Float) -> Pair<Boolean, Boolean>
+) {
+    val activeXInit = if (abs(initialVelocityX) > minVelocityThreshold) initialVelocityX else 0f
+    val activeYInit = if (abs(initialVelocityY) > minVelocityThreshold) initialVelocityY else 0f
+    if (activeXInit == 0f && activeYInit == 0f) return
+
+    val vectorized = decaySpec.vectorize(Float.VectorConverter)
+    val zeroVec = AnimationVector1D(0f)
+    val velVecX = AnimationVector1D(activeXInit)
+    val velVecY = AnimationVector1D(activeYInit)
+
+    val durationX = if (activeXInit != 0f) vectorized.getDurationNanos(zeroVec, velVecX) else 0L
+    val durationY = if (activeYInit != 0f) vectorized.getDurationNanos(zeroVec, velVecY) else 0L
+    if (durationX <= 0L && durationY <= 0L) return
+
+    var keepX = durationX > 0L
+    var keepY = durationY > 0L
+    var prevX = 0f
+    var prevY = 0f
+    var startNanos = -1L
+
+    while (keepX || keepY) {
+        val frameNanos = withFrameNanos { it }
+        if (startNanos < 0L) {
+            startNanos = frameNanos
+            continue
+        }
+        val elapsedNanos = (frameNanos - startNanos).coerceAtLeast(0L)
+
+        var dx = 0f
+        if (keepX) {
+            val valX = vectorized.getValueFromNanos(elapsedNanos.coerceAtMost(durationX), zeroVec, velVecX).value
+            dx = valX - prevX
+            prevX = valX
+            if (elapsedNanos >= durationX) keepX = false
+        }
+
+        var dy = 0f
+        if (keepY) {
+            val valY = vectorized.getValueFromNanos(elapsedNanos.coerceAtMost(durationY), zeroVec, velVecY).value
+            dy = valY - prevY
+            prevY = valY
+            if (elapsedNanos >= durationY) keepY = false
+        }
+
+        if (abs(dx) > 0.0001f || abs(dy) > 0.0001f) {
+            val (movedX, movedY) = onStep(dx, dy)
+            if (dx != 0f && !movedX) keepX = false
+            if (dy != 0f && !movedY) keepY = false
+        }
+    }
+}
+
+/**
  * SmoothZoomableBox provides:
  * 1. Multi-touch smooth pinch-to-zoom (1.0x minScale fit-to-width up to 4.0x maxScale) with
  *    exact center-relative focal point tracking and subtle elastic pinch bounce back to 1.0x.
@@ -749,6 +814,7 @@ fun SmoothZoomableBox(
 ) {
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val splineDecay = rememberSplineBasedDecay<Float>()
     val effectiveMinScale = minScale.coerceAtLeast(1.0f)
     val effectiveMaxScale = maxScale.coerceAtLeast(effectiveMinScale)
     val effectiveDoubleTapScale = doubleTapScale.coerceIn(effectiveMinScale, effectiveMaxScale)
@@ -766,7 +832,7 @@ fun SmoothZoomableBox(
     var scaleState by remember { mutableFloatStateOf(effectiveMinScale) }
     var offsetXState by remember { mutableFloatStateOf(0f) }
     var offsetYState by remember { mutableFloatStateOf(0f) }
-    var pendingVerticalScrollPx by remember { mutableFloatStateOf(0f) }
+    val pendingVerticalScrollBox = remember { FloatArray(1) }
     var activeAnimJob by remember { mutableStateOf<Job?>(null) }
 
     val isZoomed by remember(effectiveMinScale) {
@@ -827,11 +893,12 @@ fun SmoothZoomableBox(
             val maxY = PdfZoomMath.maxPanOffset(currentScale, viewHeight)
             val split = PdfZoomMath.splitVerticalPanAndScroll(offsetYState, panDeltaY, maxY)
             offsetYState = split.newOffsetY
-            val absorbedByOffset = abs(split.leftoverPanDeltaY - panDeltaY) > 0.01f
+            val absorbedByOffset = abs(split.leftoverPanDeltaY - panDeltaY) > 0.005f
             var consumedByList = 0f
+            var keepAlive = false
             val scrollCallback = currentOnScrollVerticalDelta
             val canScrollCallback = currentCanScrollVertical
-            if (abs(split.leftoverPanDeltaY) > 0.01f && scrollCallback != null) {
+            if (abs(split.leftoverPanDeltaY) > 0.005f && scrollCallback != null) {
                 // Dragging finger UP (leftoverPanDeltaY < 0) scrolls LazyColumn forward (+delta)
                 val scrollRequest = PdfZoomMath.computeScrollRequestPx(
                     leftoverPanDelta = split.leftoverPanDeltaY,
@@ -840,20 +907,28 @@ fun SmoothZoomableBox(
                 )
                 val direction = if (scrollRequest > 0f) 1 else -1
                 if (canScrollCallback != null && !canScrollCallback.invoke(direction)) {
-                    pendingVerticalScrollPx = 0f
+                    pendingVerticalScrollBox[0] = 0f
                     return absorbedByOffset
                 }
-                if (pendingVerticalScrollPx != 0f && (pendingVerticalScrollPx > 0f) != (scrollRequest > 0f)) {
-                    pendingVerticalScrollPx = 0f
+                if (pendingVerticalScrollBox[0] != 0f && (pendingVerticalScrollBox[0] > 0f) != (scrollRequest > 0f)) {
+                    pendingVerticalScrollBox[0] = 0f
                 }
-                val totalToDispatch = pendingVerticalScrollPx + scrollRequest
+                val totalToDispatch = pendingVerticalScrollBox[0] + scrollRequest
                 consumedByList = scrollCallback.invoke(totalToDispatch)
                 val remaining = totalToDispatch - consumedByList
-                pendingVerticalScrollPx = if (abs(remaining) in 0.01f..12f) remaining else 0f
-            } else if (abs(split.leftoverPanDeltaY) <= 0.01f) {
-                pendingVerticalScrollPx = 0f
+                if (abs(consumedByList) > 0.001f) {
+                    pendingVerticalScrollBox[0] = if (abs(remaining) in 0.001f..24f) remaining else 0f
+                } else if (canScrollCallback == null || canScrollCallback.invoke(direction)) {
+                    // Preserve sub-pixel 120Hz deltas so flings never terminate early before crossing a pixel boundary
+                    pendingVerticalScrollBox[0] = totalToDispatch.coerceIn(-48f, 48f)
+                    keepAlive = true
+                } else {
+                    pendingVerticalScrollBox[0] = 0f
+                }
+            } else if (abs(split.leftoverPanDeltaY) <= 0.005f) {
+                pendingVerticalScrollBox[0] = 0f
             }
-            return absorbedByOffset || abs(consumedByList) > 0.01f
+            return absorbedByOffset || abs(consumedByList) > 0.001f || keepAlive
         }
 
         val eventPass = if (allowChildDragPassthrough) PointerEventPass.Main else PointerEventPass.Initial
@@ -872,7 +947,7 @@ fun SmoothZoomableBox(
                             pass = eventPass
                         )
                         activeAnimJob?.cancel()
-                        pendingVerticalScrollPx = 0f
+                        pendingVerticalScrollBox[0] = 0f
                         val downTime = down.uptimeMillis
                         var releaseTime = downTime
                         val downPosition = down.position
@@ -981,7 +1056,7 @@ fun SmoothZoomableBox(
                                     isPinchingCurrently = false
                                     pannedAfterPinch = true
                                     hasMoved = true
-                                    pendingVerticalScrollPx = 0f
+                                    pendingVerticalScrollBox[0] = 0f
                                     activeSinglePointerId = p.id
                                     lastSinglePosition = p.position
                                     velocityTracker.resetTracking()
@@ -1058,12 +1133,8 @@ fun SmoothZoomableBox(
                                         hasMoved &&
                                         (isZoomPanActive || shouldContinueVerticalScrollAfterPinch)
                                     ) {
-                                        // When zoomed in above 1.0x (or continuing scroll after pinch-out), drive X pan + Y pan/scroll
-                                        val panDelta = if (justStartedMove && !pannedAfterPinch) {
-                                            p.position - downPosition
-                                        } else {
-                                            p.position - lastSinglePosition
-                                        }
+                                        // Use incremental per-event delta to avoid a sudden touch-slop snap on frame 1
+                                        val panDelta = p.position - lastSinglePosition
 
                                         if (isZoomPanActive && !currentIsPageLocked) {
                                             val maxX = PdfZoomMath.maxPanOffset(scaleState, viewWidth)
@@ -1220,51 +1291,28 @@ fun SmoothZoomableBox(
                                     val canFlingY = abs(vy) > 50f && (maxY > 0.5f || currentOnScrollVerticalDelta != null)
                                     if (canFlingX || canFlingY) {
                                         activeAnimJob = coroutineScope.launch {
-                                            kotlinx.coroutines.coroutineScope {
-                                                if (canFlingX) {
-                                                    launch {
-                                                        var prevVal = 0f
-                                                        AnimationState(
-                                                            initialValue = 0f,
-                                                            initialVelocity = vx
-                                                        ).animateDecay(
-                                                            animationSpec = exponentialDecay(
-                                                                frictionMultiplier = PdfZoomMath.ZOOM_FLING_FRICTION_MULTIPLIER
-                                                            )
-                                                        ) {
-                                                            val deltaX = value - prevVal
-                                                            prevVal = value
-                                                            val curMaxX = PdfZoomMath.maxPanOffset(scaleState, viewWidth)
-                                                            val nextX = (offsetXState + deltaX).coerceIn(-curMaxX, curMaxX)
-                                                            val movedX = abs(nextX - offsetXState) > 0.01f
-                                                            offsetXState = nextX
-                                                            if (!movedX) {
-                                                                cancelAnimation()
-                                                            }
-                                                        }
+                                            runUnifiedSplineFling(
+                                                decaySpec = splineDecay,
+                                                initialVelocityX = if (canFlingX) vx else 0f,
+                                                initialVelocityY = if (canFlingY) vy else 0f,
+                                                onStep = { deltaX, deltaY ->
+                                                    val movedX = if (deltaX != 0f) {
+                                                        val curMaxX = PdfZoomMath.maxPanOffset(scaleState, viewWidth)
+                                                        val nextX = (offsetXState + deltaX).coerceIn(-curMaxX, curMaxX)
+                                                        val didMoveX = abs(nextX - offsetXState) > 0.005f
+                                                        offsetXState = nextX
+                                                        didMoveX
+                                                    } else {
+                                                        false
                                                     }
-                                                }
-                                                if (canFlingY) {
-                                                    launch {
-                                                        var prevVal = 0f
-                                                        AnimationState(
-                                                            initialValue = 0f,
-                                                            initialVelocity = vy
-                                                        ).animateDecay(
-                                                            animationSpec = exponentialDecay(
-                                                                frictionMultiplier = PdfZoomMath.ZOOM_FLING_FRICTION_MULTIPLIER
-                                                            )
-                                                        ) {
-                                                            val deltaY = value - prevVal
-                                                            prevVal = value
-                                                            val movedY = applyVerticalPanAndScroll(deltaY, isFling = true)
-                                                            if (!movedY) {
-                                                                cancelAnimation()
-                                                            }
-                                                        }
+                                                    val movedY = if (deltaY != 0f) {
+                                                        applyVerticalPanAndScroll(deltaY, isFling = true)
+                                                    } else {
+                                                        false
                                                     }
+                                                    movedX to movedY
                                                 }
-                                            }
+                                            )
                                         }
                                     }
                                 }
@@ -1277,6 +1325,8 @@ fun SmoothZoomableBox(
                     scaleY = scaleState
                     translationX = if (isPageLocked) 0f else offsetXState
                     translationY = offsetYState
+                    clip = false
+                    compositingStrategy = CompositingStrategy.Auto
                 }
         ) {
             content(scaleState)
