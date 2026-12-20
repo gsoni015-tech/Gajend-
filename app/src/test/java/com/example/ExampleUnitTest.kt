@@ -1025,4 +1025,75 @@ class ExampleUnitTest {
       com.example.ui.components.DocumentLockUtils.validateNewPin("567890", "567890")
     )
   }
+
+  @Test
+  fun pdfDecryptHelper_classifiesErrorsProperly() {
+    assertEquals(
+      com.example.pdf.PdfDecryptResult.InvalidPassword,
+      com.example.pdf.PdfDecryptHelper.classifyDecryptError(
+        IllegalStateException("Cannot decrypt PDF, incorrect user password")
+      )
+    )
+    val oomResult = com.example.pdf.PdfDecryptHelper.classifyDecryptError(OutOfMemoryError("heap full"))
+    assertTrue(oomResult is com.example.pdf.PdfDecryptResult.Error)
+    assertTrue((oomResult as com.example.pdf.PdfDecryptResult.Error).message.contains("memory", ignoreCase = true))
+
+    val otherResult = com.example.pdf.PdfDecryptHelper.classifyDecryptError(java.io.IOException("Corrupt header"))
+    assertTrue(otherResult is com.example.pdf.PdfDecryptResult.Error)
+    assertEquals("Corrupt header", (otherResult as com.example.pdf.PdfDecryptResult.Error).message)
+  }
+
+  @Test
+  fun pdfDecryptHelper_pdfBoxRoundTripsPasswordProtectedPdf() {
+    val encryptedFile = java.io.File.createTempFile("enc_test_", ".pdf")
+    val decryptedFile = java.io.File.createTempFile("dec_test_", ".pdf")
+    try {
+      com.tom_roush.pdfbox.pdmodel.PDDocument().use { doc ->
+        doc.addPage(com.tom_roush.pdfbox.pdmodel.PDPage())
+        val ap = com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission()
+        val policy = com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy("owner99", "user123", ap)
+        policy.encryptionKeyLength = 128
+        doc.protect(policy)
+        doc.save(encryptedFile)
+      }
+
+      var caughtWrongPw: com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException? = null
+      try {
+        com.tom_roush.pdfbox.pdmodel.PDDocument.load(
+          encryptedFile,
+          "wrongpw",
+          com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly()
+        ).close()
+      } catch (e: com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException) {
+        caughtWrongPw = e
+      }
+      assertNotNull("Wrong password must be rejected with InvalidPasswordException", caughtWrongPw)
+      assertEquals(
+        com.example.pdf.PdfDecryptResult.InvalidPassword,
+        com.example.pdf.PdfDecryptHelper.classifyDecryptError(caughtWrongPw!!)
+      )
+      assertEquals(
+        com.example.pdf.PdfDecryptResult.InvalidPassword,
+        com.example.pdf.PdfDecryptHelper.classifyDecryptError(RuntimeException("Wrapped", caughtWrongPw))
+      )
+
+      com.tom_roush.pdfbox.pdmodel.PDDocument.load(
+        encryptedFile,
+        "user123",
+        com.tom_roush.pdfbox.io.MemoryUsageSetting.setupTempFileOnly()
+      ).use { doc ->
+        assertTrue(doc.isEncrypted)
+        doc.isAllSecurityToBeRemoved = true
+        doc.save(decryptedFile)
+      }
+
+      com.tom_roush.pdfbox.pdmodel.PDDocument.load(decryptedFile).use { unlocked ->
+        assertFalse(unlocked.isEncrypted)
+        assertEquals(1, unlocked.numberOfPages)
+      }
+    } finally {
+      encryptedFile.delete()
+      decryptedFile.delete()
+    }
+  }
 }

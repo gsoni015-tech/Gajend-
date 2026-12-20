@@ -147,6 +147,7 @@ fun PdfViewerScreen(
             PdfFastCacheManager.getFastReadableFileIfPresent(context, entity) ?: File(entity.path)
         )
     }
+    var unlockedFileForText by remember(entity.path) { mutableStateOf<File?>(null) }
     LaunchedEffect(entity.path) {
         val fastFile = PdfFastCacheManager.getOrWarmFastFile(context, entity)
         if (fastFile != null && (!file.exists() || !file.canRead())) {
@@ -219,11 +220,13 @@ fun PdfViewerScreen(
 
     val activeSearchMatch = if (isSearchActive) searchMatches.getOrNull(currentMatchIndex) else null
 
-    LaunchedEffect(file.absolutePath, isSearchActive, showExtractDialog) {
+    LaunchedEffect(file.absolutePath, unlockedFileForText?.absolutePath, isSearchActive, showExtractDialog) {
         if ((isSearchActive || showExtractDialog) && allPdfTextMap.isEmpty()) {
             isIndexingPdfText = true
             try {
-                val (textMap, layoutMap) = PdfTextExtractor.extractAllTextWithLayouts(file, context, entity.uriString)
+                val activeTextFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
+                val activeUriString = if (activeTextFile == unlockedFileForText) null else entity.uriString
+                val (textMap, layoutMap) = PdfTextExtractor.extractAllTextWithLayouts(activeTextFile, context, activeUriString)
                 allPdfTextMap = textMap
                 allPdfTextLayoutMap = layoutMap
             } catch (e: Exception) {
@@ -269,12 +272,14 @@ fun PdfViewerScreen(
         coroutineScope.launch {
             isExtractingPage = true
             try {
+                val activeTextFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
+                val activeUriString = if (activeTextFile == unlockedFileForText) null else entity.uriString
                 val content = PdfTextExtractor.extractPageText(
-                    file = file,
+                    file = activeTextFile,
                     pageIndex = pageNumber - 1,
                     totalPages = totalPages,
                     context = context,
-                    uriString = entity.uriString
+                    uriString = activeUriString
                 )
                 extractedTextContent = content
                 showExtractDialog = true
@@ -803,6 +808,15 @@ fun PdfViewerScreen(
                 },
                 onOpenExternal = {
                     openPdfInExternalApp(context, file, entity.uriString)
+                },
+                onDecryptedFileReady = { decryptedFile ->
+                    if (unlockedFileForText?.absolutePath != decryptedFile?.absolutePath) {
+                        unlockedFileForText = decryptedFile
+                        if (decryptedFile != null) {
+                            allPdfTextMap = emptyMap()
+                            allPdfTextLayoutMap = emptyMap()
+                        }
+                    }
                 }
             )
 

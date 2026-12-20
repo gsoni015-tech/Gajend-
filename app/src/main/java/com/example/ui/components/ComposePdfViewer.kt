@@ -115,9 +115,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.pdf.PdfDecryptHelper
+import com.example.pdf.PdfDecryptResult
 import com.example.pdf.render.PdfRenderEngine
 import com.example.pdf.text.NormalizedTextRect
 import com.example.ui.viewmodel.ReaderThemeMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -175,17 +178,22 @@ fun ComposePdfViewer(
     onPagePillClick: () -> Unit = {},
     onPageLongPress: (Int) -> Unit = {},
     onPageChanged: (Int, Int) -> Unit = { _, _ -> },
-    onOpenExternal: (() -> Unit)? = null
+    onOpenExternal: (() -> Unit)? = null,
+    onDecryptedFileReady: ((File?) -> Unit)? = null
 ) {
     val context = LocalContext.current
     var pageCount by remember { mutableIntStateOf(0) }
     var renderEngine by remember { mutableStateOf<PdfRenderEngine?>(null) }
     var pfd by remember { mutableStateOf<ParcelFileDescriptor?>(null) }
+    var activeTempFile by remember { mutableStateOf<File?>(null) }
     var isLoading by remember { mutableStateOf(true) }
+    var isUnlocking by remember { mutableStateOf(false) }
     var openError by remember { mutableStateOf<PdfOpenError?>(null) }
     var submittedPassword by remember(file, uriString) { mutableStateOf<String?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
     var activePageNumber by remember(file, uriString) { mutableIntStateOf((targetPage ?: 1).coerceAtLeast(1)) }
+
+    val latestOnDecryptedFileReady by rememberUpdatedState(onDecryptedFileReady)
 
     DisposableEffect(file, uriString, submittedPassword, reloadTrigger) {
         onDispose {
@@ -193,118 +201,219 @@ fun ComposePdfViewer(
             try { pfd?.close() } catch (_: Exception) {}
             renderEngine = null
             pfd = null
+            val tempToDelete = activeTempFile
+            activeTempFile = null
+            if (tempToDelete != null) {
+                PdfDecryptHelper.deleteTempFileSafely(tempToDelete)
+                try {
+                    if (tempToDelete.name.startsWith("temp_view_") && tempToDelete.exists()) {
+                        tempToDelete.delete()
+                    }
+                } catch (_: Exception) {}
+                latestOnDecryptedFileReady?.invoke(null)
+            }
         }
     }
 
     LaunchedEffect(file, uriString, submittedPassword, reloadTrigger) {
         isLoading = true
+        isUnlocking = !submittedPassword.isNullOrEmpty()
         openError = null
         var tempFileToClean: File? = null
+        var decryptedTempFile: File? = null
         var openedDescriptor: ParcelFileDescriptor? = null
         var openedEngine: PdfRenderEngine? = null
         var errorResult: PdfOpenError? = null
 
         val passwordAttempt = submittedPassword
-        withContext(Dispatchers.IO) {
-            try {
-                val descriptor: ParcelFileDescriptor? = if (file.exists() && file.canRead()) {
-                    try {
-                        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                    } catch (_: Exception) {
-                        null
-                    }
-                } else if (!uriString.isNullOrBlank()) {
-                    try {
-                        context.contentResolver.openFileDescriptor(Uri.parse(uriString), "r")
-                    } catch (_: Exception) {
-                        null
-                    }
-                } else {
-                    try {
-                        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                    } catch (_: Exception) {
-                        null
-                    }
-                } ?: run {
-                    val uriToTry = if (!uriString.isNullOrBlank()) Uri.parse(uriString) else Uri.fromFile(file)
-                    try {
-                        val cacheTemp = File(context.cacheDir, "temp_view_${System.currentTimeMillis()}.pdf")
-                        context.contentResolver.openInputStream(uriToTry)?.use { input ->
-                            cacheTemp.outputStream().use { output -> input.copyTo(output) }
-                        }
-                        if (cacheTemp.exists() && cacheTemp.length() > 0) {
-                            tempFileToClean = cacheTemp
-                            ParcelFileDescriptor.open(cacheTemp, ParcelFileDescriptor.MODE_READ_ONLY)
-                        } else {
-                            try { cacheTemp.delete() } catch (_: Exception) {}
-                            null
-                        }
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
 
-                if (descriptor == null) {
-                    errorResult = PdfOpenError.Failed(
-                        "This file could not be read. It may have been moved, deleted, or restricted by the source app."
-                    )
-                } else {
-                    openedDescriptor = descriptor
-                    val pdfRenderer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && !passwordAttempt.isNullOrEmpty()) {
-                        val params = LoadParams.Builder().setPassword(passwordAttempt).build()
-                        PdfRenderer(descriptor, params)
-                    } else {
-                        PdfRenderer(descriptor)
-                    }
-                    val engine = PdfRenderEngine(pdfRenderer, ownsRenderer = true)
+        suspend fun openViaPdfBox(passwordToUse: String): Boolean {
+            return when (val result = PdfDecryptHelper.decryptToTempFile(context, file, uriString, passwordToUse)) {
+                is PdfDecryptResult.Success -> {
+                    val unlockedFile = result.decryptedFile
+                    decryptedTempFile = unlockedFile
+                    val unlockedPfd = ParcelFileDescriptor.open(unlockedFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    openedDescriptor = unlockedPfd
+                    val renderer = PdfRenderer(unlockedPfd)
+                    val engine = PdfRenderEngine(renderer, ownsRenderer = true)
                     if (engine.pageCount <= 0) {
                         engine.close()
-                        openedDescriptor?.close()
+                        unlockedPfd.close()
                         openedDescriptor = null
                         errorResult = PdfOpenError.Failed("This PDF contains no readable pages.")
+                        false
                     } else {
                         openedEngine = engine
+                        true
                     }
                 }
-            } catch (_: SecurityException) {
-                try { openedDescriptor?.close() } catch (_: Exception) {}
-                openedDescriptor = null
-                errorResult = PdfOpenError.PasswordRequired(wrongPassword = !passwordAttempt.isNullOrEmpty())
-            } catch (t: Throwable) {
-                try { openedDescriptor?.close() } catch (_: Exception) {}
-                openedDescriptor = null
-                val rawMsg = t.message.orEmpty()
-                val looksPassword = rawMsg.contains("password", ignoreCase = true) ||
-                    rawMsg.contains("encrypted", ignoreCase = true)
-                errorResult = if (looksPassword) {
-                    PdfOpenError.PasswordRequired(wrongPassword = !passwordAttempt.isNullOrEmpty())
-                } else {
-                    PdfOpenError.Failed(
-                        rawMsg.ifBlank { "Unable to open this PDF. It may be corrupted or use an unsupported format." }
-                    )
+                is PdfDecryptResult.InvalidPassword -> {
+                    errorResult = PdfOpenError.PasswordRequired(wrongPassword = passwordToUse.isNotEmpty())
+                    false
+                }
+                is PdfDecryptResult.Error -> {
+                    errorResult = if (passwordToUse.isEmpty()) {
+                        PdfOpenError.PasswordRequired(wrongPassword = false)
+                    } else {
+                        PdfOpenError.Failed(result.message)
+                    }
+                    false
                 }
             }
         }
 
+        try {
+            withContext(Dispatchers.IO) {
+                try {
+                    if (!passwordAttempt.isNullOrEmpty() && Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                        openViaPdfBox(passwordAttempt)
+                        return@withContext
+                    }
+
+                    val descriptor: ParcelFileDescriptor? = if (file.exists() && file.canRead()) {
+                        try {
+                            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else if (!uriString.isNullOrBlank()) {
+                        try {
+                            context.contentResolver.openFileDescriptor(Uri.parse(uriString), "r")
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
+                        try {
+                            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } ?: run {
+                        val uriToTry = if (!uriString.isNullOrBlank()) Uri.parse(uriString) else Uri.fromFile(file)
+                        try {
+                            val cacheTemp = File(context.cacheDir, "temp_view_${System.currentTimeMillis()}.pdf")
+                            context.contentResolver.openInputStream(uriToTry)?.use { input ->
+                                cacheTemp.outputStream().use { output -> input.copyTo(output) }
+                            }
+                            if (cacheTemp.exists() && cacheTemp.length() > 0) {
+                                tempFileToClean = cacheTemp
+                                ParcelFileDescriptor.open(cacheTemp, ParcelFileDescriptor.MODE_READ_ONLY)
+                            } else {
+                                try { cacheTemp.delete() } catch (_: Exception) {}
+                                null
+                            }
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+
+                    if (descriptor == null) {
+                        if (!passwordAttempt.isNullOrEmpty()) {
+                            openViaPdfBox(passwordAttempt)
+                        } else {
+                            errorResult = PdfOpenError.Failed(
+                                "This file could not be read. It may have been moved, deleted, or restricted by the source app."
+                            )
+                        }
+                    } else {
+                        openedDescriptor = descriptor
+                        val pdfRenderer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && !passwordAttempt.isNullOrEmpty()) {
+                            val params = LoadParams.Builder().setPassword(passwordAttempt).build()
+                            PdfRenderer(descriptor, params)
+                        } else {
+                            PdfRenderer(descriptor)
+                        }
+                        val engine = PdfRenderEngine(pdfRenderer, ownsRenderer = true)
+                        if (engine.pageCount <= 0) {
+                            engine.close()
+                            openedDescriptor?.close()
+                            openedDescriptor = null
+                            errorResult = PdfOpenError.Failed("This PDF contains no readable pages.")
+                        } else {
+                            openedEngine = engine
+                        }
+                    }
+                } catch (_: SecurityException) {
+                    try { openedDescriptor?.close() } catch (_: Exception) {}
+                    openedDescriptor = null
+                    if (passwordAttempt.isNullOrEmpty()) {
+                        // Some bank statements use an empty user password (owner-restricted PDF).
+                        // Try unlocking silently with PdfBox before prompting the user.
+                        openViaPdfBox("")
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                        errorResult = PdfOpenError.PasswordRequired(wrongPassword = true)
+                    } else {
+                        openViaPdfBox(passwordAttempt)
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    try { openedDescriptor?.close() } catch (_: Exception) {}
+                    openedDescriptor = null
+                    val rawMsg = t.message.orEmpty()
+                    val looksPassword = rawMsg.contains("password", ignoreCase = true) ||
+                        rawMsg.contains("encrypted", ignoreCase = true)
+                    if (!passwordAttempt.isNullOrEmpty()) {
+                        // Fallback to PdfBox for PDFs with encryption variants native PdfRenderer rejects
+                        openViaPdfBox(passwordAttempt)
+                    } else if (looksPassword) {
+                        openViaPdfBox("")
+                    } else {
+                        errorResult = PdfOpenError.Failed(
+                            rawMsg.ifBlank { "Unable to open this PDF. It may be corrupted or use an unsupported format." }
+                        )
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            PdfDecryptHelper.deleteTempFileSafely(decryptedTempFile)
+            try { tempFileToClean?.delete() } catch (_: Exception) {}
+            try { openedEngine?.close() } catch (_: Exception) {}
+            try { openedDescriptor?.close() } catch (_: Exception) {}
+            throw ce
+        }
+
         if (openedEngine != null && openedDescriptor != null) {
+            if (decryptedTempFile != null) {
+                try { tempFileToClean?.delete() } catch (_: Exception) {}
+                activeTempFile = decryptedTempFile
+                latestOnDecryptedFileReady?.invoke(decryptedTempFile)
+            } else {
+                activeTempFile = tempFileToClean
+                latestOnDecryptedFileReady?.invoke(null)
+            }
             pfd = openedDescriptor
             renderEngine = openedEngine
             pageCount = openedEngine!!.pageCount
             isLoading = false
+            isUnlocking = false
             openError = null
         } else {
+            PdfDecryptHelper.deleteTempFileSafely(decryptedTempFile)
             try { tempFileToClean?.delete() } catch (_: Exception) {}
             renderEngine = null
             pfd = null
+            activeTempFile = null
             pageCount = 0
             openError = errorResult ?: PdfOpenError.Failed("Unable to open this PDF file.")
             isLoading = false
+            isUnlocking = false
         }
     }
 
     if (isLoading) {
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                if (isUnlocking) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Unlocking PDF...",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
         return
     }
@@ -1734,7 +1843,6 @@ private fun PdfOpenErrorStateView(
     onOpenExternal: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
-    val supportsNativePasswordUnlock = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
     var password by remember(error) { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
 
@@ -1777,108 +1885,87 @@ private fun PdfOpenErrorStateView(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = if (supportsNativePasswordUnlock) {
-                                "Aadhaar cards and bank statements are usually locked with a password. Enter the PDF password to open it."
-                            } else {
-                                "Aadhaar cards and bank statements are locked with a password. This Android version does not support unlocking password-protected PDFs inside the built-in viewer — open it in an external PDF app to enter the password."
-                            },
+                            text = "Enter the PDF password to unlock and view this file (such as Aadhaar cards or bank statements).",
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                             lineHeight = 18.sp
                         )
 
-                        if (supportsNativePasswordUnlock) {
-                            Spacer(modifier = Modifier.height(14.dp))
-                            OutlinedTextField(
-                                value = password,
-                                onValueChange = { password = it },
-                                label = { Text("PDF Password") },
-                                singleLine = true,
-                                isError = error.wrongPassword,
-                                visualTransformation = if (showPassword) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
-                                trailingIcon = {
-                                    IconButton(onClick = { showPassword = !showPassword }) {
-                                        Icon(
-                                            imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                            contentDescription = if (showPassword) "Hide password" else "Show password"
-                                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("PDF Password") },
+                            singleLine = true,
+                            isError = error.wrongPassword,
+                            visualTransformation = if (showPassword) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { showPassword = !showPassword },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(
+                                        imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = if (showPassword) "Hide password" else "Show password"
+                                    )
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    if (password.isNotEmpty()) {
+                                        onSubmitPassword(password)
                                     }
-                                },
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
-                                    imeAction = ImeAction.Done
-                                ),
-                                keyboardActions = KeyboardActions(
-                                    onDone = {
-                                        if (password.isNotEmpty()) {
-                                            onSubmitPassword(password)
-                                        }
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("pdf_password_input")
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("pdf_password_input")
+                        )
+                        if (error.wrongPassword) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Incorrect password. Please try again.",
+                                color = MaterialTheme.colorScheme.error,
+                                fontSize = 12.sp
                             )
-                            if (error.wrongPassword) {
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = "Incorrect password. Please try again.",
-                                    color = MaterialTheme.colorScheme.error,
-                                    fontSize = 12.sp
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(14.dp))
-                            Button(
-                                onClick = { if (password.isNotEmpty()) onSubmitPassword(password) },
-                                enabled = password.isNotEmpty(),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("pdf_unlock_button")
-                            ) {
-                                Text("Unlock & Open PDF")
-                            }
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Button(
+                            onClick = { if (password.isNotEmpty()) onSubmitPassword(password) },
+                            enabled = password.isNotEmpty(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("pdf_unlock_button")
+                        ) {
+                            Text("Unlock & Open PDF")
                         }
 
                         if (onOpenExternal != null) {
                             Spacer(modifier = Modifier.height(10.dp))
-                            if (supportsNativePasswordUnlock) {
-                                OutlinedButton(
-                                    onClick = onOpenExternal,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("pdf_open_external_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.OpenInNew,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Open in External App")
-                                }
-                            } else {
-                                Button(
-                                    onClick = onOpenExternal,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("pdf_open_external_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.OpenInNew,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Open in External App")
-                                }
+                            OutlinedButton(
+                                onClick = onOpenExternal,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("pdf_open_external_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.OpenInNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Open in External App")
                             }
                         }
                     }

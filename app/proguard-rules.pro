@@ -45,3 +45,19 @@
 -dontwarn javax.annotation.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# PdfBox-Android (for unlocking password-protected PDFs on all Android versions)
+-keep class com.tom_roush.pdfbox.** { *; }
+-dontwarn com.tom_roush.pdfbox.**
+
+# BouncyCastle / SpongyCastle (used by PdfBox for RC4/AES PDF decryption via reflection)
+-keep class org.bouncycastle.** { *; }
+-keep,includedescriptorclasses class org.bouncycastle.** { *; }
+-dontwarn org.bouncycastle.**
+-keep class org.spongycastle.** { *; }
+-dontwarn org.spongycastle.**
+
+# Suppress benign Java SE AWT/ImageIO warnings from PdfBox on Android
+-dontnote sun.java2d.cmm.kcms.KcmsServiceProvider
+-dontwarn java.awt.**
+-dontwarn javax.imageio.**
