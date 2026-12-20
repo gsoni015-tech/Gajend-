@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
@@ -133,6 +134,7 @@ import com.example.pdf.text.DocumentSearchUtils
 import com.example.reader.OfficeDocumentHelper
 import com.example.reader.WordDocument
 import com.example.reader.WordParagraph
+import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.DocumentLongPressSheet
 import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.components.LongPressActionItem
@@ -164,6 +166,7 @@ fun WordViewerScreen(
     val context = LocalContext.current
     val activity = context as? Activity
     var showMoreMenu by remember { mutableStateOf(false) }
+    var showDetailsDialog by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     val handleBack: () -> Unit = {
         if (activity != null) {
@@ -601,6 +604,21 @@ fun WordViewerScreen(
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Details") },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        showDetailsDialog = true
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Info,
+                                            contentDescription = "File Details",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("viewer_details_option")
                                 )
                                 if (onDelete != null) {
                                     HorizontalDivider()
@@ -1589,6 +1607,13 @@ fun WordViewerScreen(
                 longPressedParagraph = null
                 longPressedParagraphIndex = null
             }
+        )
+    }
+
+    if (showDetailsDialog) {
+        DocumentDetailsDialog(
+            entity = entity,
+            onDismiss = { showDetailsDialog = false }
         )
     }
 

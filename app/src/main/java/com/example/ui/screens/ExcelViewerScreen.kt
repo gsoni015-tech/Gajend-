@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -137,6 +138,7 @@ import com.example.pdf.text.DocumentSearchUtils
 import com.example.reader.ExcelDocument
 import com.example.reader.ExcelTableData
 import com.example.reader.OfficeDocumentHelper
+import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.DocumentLongPressSheet
 import com.example.ui.components.HorizontalFastScrollbar
 import com.example.ui.components.LazyListFastScrollbar
@@ -188,6 +190,7 @@ fun ExcelViewerScreen(
     val context = LocalContext.current
     val activity = context as? Activity
     var showMoreMenu by remember { mutableStateOf(false) }
+    var showDetailsDialog by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     val handleBack: () -> Unit = {
         if (activity != null) {
@@ -757,6 +760,21 @@ fun ExcelViewerScreen(
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Details") },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        showDetailsDialog = true
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Info,
+                                            contentDescription = "File Details",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("viewer_details_option")
                                 )
                                 if (onDelete != null) {
                                     HorizontalDivider()
@@ -2264,6 +2282,13 @@ fun ExcelViewerScreen(
                 currentMatchPos = 0
             },
             onDismiss = { longPressSelection = null }
+        )
+    }
+
+    if (showDetailsDialog) {
+        DocumentDetailsDialog(
+            entity = entity,
+            onDismiss = { showDetailsDialog = false }
         )
     }
 

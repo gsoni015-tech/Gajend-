@@ -47,6 +47,8 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -117,6 +119,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.pdf.PdfDecryptHelper
 import com.example.pdf.PdfDecryptResult
+import com.example.pdf.PdfPasswordHints
 import com.example.pdf.render.PdfRenderEngine
 import com.example.pdf.text.NormalizedTextRect
 import com.example.ui.viewmodel.ReaderThemeMode
@@ -179,7 +182,8 @@ fun ComposePdfViewer(
     onPageLongPress: (Int) -> Unit = {},
     onPageChanged: (Int, Int) -> Unit = { _, _ -> },
     onOpenExternal: (() -> Unit)? = null,
-    onDecryptedFileReady: ((File?) -> Unit)? = null
+    onDecryptedFileReady: ((File?) -> Unit)? = null,
+    documentTitle: String? = null
 ) {
     val context = LocalContext.current
     var pageCount by remember { mutableIntStateOf(0) }
@@ -420,8 +424,16 @@ fun ComposePdfViewer(
 
     val currentError = openError
     if (currentError != null || renderEngine == null || pageCount == 0) {
+        val matchedPasswordHints = remember(documentTitle, file.name, uriString) {
+            PdfPasswordHints.detectHints(
+                documentTitle = documentTitle,
+                fileName = file.name,
+                uriString = uriString
+            )
+        }
         PdfOpenErrorStateView(
             error = currentError ?: PdfOpenError.Failed("Unable to open this PDF file."),
+            matchedHints = matchedPasswordHints,
             onSubmitPassword = { pw -> submittedPassword = pw },
             onRetry = {
                 submittedPassword = null
@@ -1838,6 +1850,7 @@ fun PdfPageItem(
 @Composable
 private fun PdfOpenErrorStateView(
     error: PdfOpenError,
+    matchedHints: List<com.example.pdf.PdfPasswordHint> = emptyList(),
     onSubmitPassword: (String) -> Unit,
     onRetry: () -> Unit,
     onOpenExternal: (() -> Unit)?,
@@ -1848,7 +1861,8 @@ private fun PdfOpenErrorStateView(
 
     Box(
         modifier = modifier
-            .padding(24.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp)
             .testTag("pdf_open_error_state"),
         contentAlignment = Alignment.Center
     ) {
@@ -1885,12 +1899,21 @@ private fun PdfOpenErrorStateView(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Enter the PDF password to unlock and view this file (such as Aadhaar cards or bank statements).",
+                            text = if (matchedHints.isNotEmpty()) {
+                                "Enter the PDF password to unlock this document."
+                            } else {
+                                "Enter the PDF password to unlock and view this file (such as Aadhaar cards or bank statements)."
+                            },
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                             lineHeight = 18.sp
                         )
+
+                        if (matchedHints.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            PdfPasswordMatchedHintsCard(hints = matchedHints)
+                        }
 
                         Spacer(modifier = Modifier.height(14.dp))
                         OutlinedTextField(
@@ -1933,7 +1956,7 @@ private fun PdfOpenErrorStateView(
                         if (error.wrongPassword) {
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Incorrect password. Please try again.",
+                                text = "Incorrect password. Please check the hint and try again.",
                                 color = MaterialTheme.colorScheme.error,
                                 fontSize = 12.sp
                             )
@@ -1968,6 +1991,9 @@ private fun PdfOpenErrorStateView(
                                 Text("Open in External App")
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        PdfCommonPasswordHintsSection(hasMatchedHint = matchedHints.isNotEmpty())
                     }
 
                     is PdfOpenError.Failed -> {

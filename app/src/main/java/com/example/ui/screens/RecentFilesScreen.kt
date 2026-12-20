@@ -144,6 +144,7 @@ fun RecentFilesScreenContent(
     var renameEntity by remember { mutableStateOf<PdfEntity?>(null) }
     var deleteEntity by remember { mutableStateOf<PdfEntity?>(null) }
     var pinEntity by remember { mutableStateOf<PdfEntity?>(null) }
+    var detailsEntity by remember { mutableStateOf<PdfEntity?>(null) }
     var showClearDialog by remember { mutableStateOf(false) }
     val recentListState = rememberLazyListState()
 
@@ -329,6 +330,7 @@ fun RecentFilesScreenContent(
                                 onShare = { onShareDocument(entity) },
                                 onRename = { renameEntity = entity },
                                 onSetPin = { pinEntity = entity },
+                                onShowDetails = { detailsEntity = entity },
                                 onRemoveFromRecent = { onRemoveFromRecent(entity) },
                                 onDelete = { deleteEntity = entity }
                             )
@@ -351,6 +353,7 @@ fun RecentFilesScreenContent(
         renameEntity = renameEntity,
         deleteEntity = deleteEntity,
         pinEntity = pinEntity,
+        detailsEntity = detailsEntity,
         onDismissClearDialog = { showClearDialog = false },
         onConfirmClearHistory = {
             showClearDialog = false
@@ -370,7 +373,8 @@ fun RecentFilesScreenContent(
         onConfirmPin = { entity, pin ->
             onSetPin(entity, pin)
             pinEntity = null
-        }
+        },
+        onDismissDetails = { detailsEntity = null }
     )
 
     previewEntity?.let { entity ->

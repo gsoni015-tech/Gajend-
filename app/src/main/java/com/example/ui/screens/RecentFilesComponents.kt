@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -60,6 +61,7 @@ import com.example.R
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
 import com.example.pdf.PdfPrintHelper
+import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.DocumentPinDialog
 import com.example.ui.components.DocumentThumbnailView
 import com.example.ui.theme.BrandCrimson
@@ -84,6 +86,7 @@ internal fun RecentDocumentCard(
     onShare: () -> Unit,
     onRename: () -> Unit,
     onSetPin: () -> Unit,
+    onShowDetails: () -> Unit = {},
     onRemoveFromRecent: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -224,6 +227,15 @@ internal fun RecentDocumentCard(
                         leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) }
                     )
                     DropdownMenuItem(
+                        text = { Text("Details") },
+                        onClick = {
+                            menuExpanded = false
+                            onShowDetails()
+                        },
+                        leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(18.dp)) },
+                        modifier = Modifier.testTag("recent_menu_details_${entity.title}")
+                    )
+                    DropdownMenuItem(
                         text = { Text("Share") },
                         onClick = {
                             menuExpanded = false
@@ -286,6 +298,7 @@ internal fun RecentFilesDialogs(
     renameEntity: PdfEntity?,
     deleteEntity: PdfEntity?,
     pinEntity: PdfEntity?,
+    detailsEntity: PdfEntity? = null,
     onDismissClearDialog: () -> Unit,
     onConfirmClearHistory: () -> Unit,
     onDismissRename: () -> Unit,
@@ -293,7 +306,8 @@ internal fun RecentFilesDialogs(
     onDismissDelete: () -> Unit,
     onConfirmDelete: (PdfEntity) -> Unit,
     onDismissPin: () -> Unit,
-    onConfirmPin: (PdfEntity, String) -> Unit
+    onConfirmPin: (PdfEntity, String) -> Unit,
+    onDismissDetails: () -> Unit = {}
 ) {
     if (showClearDialog) {
         AlertDialog(
@@ -392,6 +406,13 @@ internal fun RecentFilesDialogs(
             onDismiss = onDismissPin,
             onSavePin = { newPin -> onConfirmPin(entity, newPin) },
             onRemoveLock = { onConfirmPin(entity, "") }
+        )
+    }
+
+    detailsEntity?.let { entity ->
+        DocumentDetailsDialog(
+            entity = entity,
+            onDismiss = onDismissDetails
         )
     }
 }

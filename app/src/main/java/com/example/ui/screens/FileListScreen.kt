@@ -74,6 +74,7 @@ import com.example.ui.components.DocumentQuickPreviewBottomSheet
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -140,6 +141,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
+import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.DocumentPinDialog
 import com.example.ui.components.LazyGridFastScrollbar
 import com.example.ui.components.LazyListFastScrollbar
@@ -318,6 +320,7 @@ fun FileListScreen(
 
     var showRenameDialogFor by remember { mutableStateOf<PdfEntity?>(null) }
     var showPinDialogFor by remember { mutableStateOf<PdfEntity?>(null) }
+    var showDetailsDialogFor by remember { mutableStateOf<PdfEntity?>(null) }
     var showDeleteConfirmFor by remember { mutableStateOf<PdfEntity?>(null) }
     var showMultiDeleteConfirmDialog by remember { mutableStateOf(false) }
     var showSortSheet by remember { mutableStateOf(false) }
@@ -371,6 +374,7 @@ fun FileListScreen(
     val onRenameAction = remember { { entity: PdfEntity -> showRenameDialogFor = entity } }
     val onDeleteAction = remember { { entity: PdfEntity -> showDeleteConfirmFor = entity } }
     val onSetPinAction = remember { { entity: PdfEntity -> showPinDialogFor = entity } }
+    val onShowDetailsAction = remember { { entity: PdfEntity -> showDetailsDialogFor = entity } }
     val onShareAction = remember(context) { { entity: PdfEntity -> shareDocument(context, entity) } }
     val onToggleSelectAction = remember(viewModel) { { entity: PdfEntity -> viewModel.toggleSelection(entity.path) } }
     val onEnterMultiSelectAction = remember(viewModel) { { entity: PdfEntity -> viewModel.enterMultiSelectMode(entity.path) } }
@@ -896,6 +900,7 @@ fun FileListScreen(
                                     onRename = onRenameAction,
                                     onDelete = onDeleteAction,
                                     onSetPin = onSetPinAction,
+                                    onShowDetails = onShowDetailsAction,
                                     onShare = onShareAction
                                 )
                             }
@@ -931,6 +936,7 @@ fun FileListScreen(
                                     onRename = onRenameAction,
                                     onDelete = onDeleteAction,
                                     onSetPin = onSetPinAction,
+                                    onShowDetails = onShowDetailsAction,
                                     onShare = onShareAction
                                 )
                             }
@@ -1079,6 +1085,13 @@ fun FileListScreen(
                 viewModel.setLockPin(entity, "")
                 showPinDialogFor = null
             }
+        )
+    }
+
+    showDetailsDialogFor?.let { entity ->
+        DocumentDetailsDialog(
+            entity = entity,
+            onDismiss = { showDetailsDialogFor = null }
         )
     }
 
@@ -1367,6 +1380,7 @@ fun DocumentItemCard(
     onRename: (PdfEntity) -> Unit,
     onDelete: (PdfEntity) -> Unit,
     onSetPin: (PdfEntity) -> Unit,
+    onShowDetails: (PdfEntity) -> Unit = {},
     onShare: (PdfEntity) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1532,6 +1546,15 @@ fun DocumentItemCard(
                                 leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) }
                             )
                             DropdownMenuItem(
+                                text = { Text("Details") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onShowDetails(entity)
+                                },
+                                leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(18.dp)) },
+                                modifier = Modifier.testTag("menu_details_${entity.title}")
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Share") },
                                 onClick = {
                                     menuExpanded = false
@@ -1606,6 +1629,7 @@ fun DocumentGridItemCard(
     onRename: (PdfEntity) -> Unit,
     onDelete: (PdfEntity) -> Unit,
     onSetPin: (PdfEntity) -> Unit,
+    onShowDetails: (PdfEntity) -> Unit = {},
     onShare: (PdfEntity) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1751,6 +1775,15 @@ fun DocumentGridItemCard(
                                             onQuickPreview(entity)
                                         },
                                         leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Details") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onShowDetails(entity)
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(18.dp)) },
+                                        modifier = Modifier.testTag("grid_menu_details_${entity.title}")
                                     )
                                     DropdownMenuItem(
                                         text = { Text("Share") },

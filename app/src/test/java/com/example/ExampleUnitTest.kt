@@ -1096,4 +1096,42 @@ class ExampleUnitTest {
       decryptedFile.delete()
     }
   }
+
+  @Test
+  fun pdfPasswordHints_detectsOfficialIssuersAndAvoidsFalsePositives() {
+    val aadhaarHints = com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "EAadhaar_123456789012.pdf")
+    assertTrue(aadhaarHints.isNotEmpty())
+    assertEquals("aadhaar", aadhaarHints.first().id)
+    assertTrue(aadhaarHints.first().formatSummary.contains("CAPITAL", ignoreCase = true))
+    assertTrue(aadhaarHints.first().formatSummary.contains("YYYY", ignoreCase = true))
+
+    val epanHints = com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "e-PAN_card.pdf")
+    assertTrue(epanHints.any { it.id == "epan" })
+
+    val iciciHints = com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "ICICI_Statement_Jan2026.pdf")
+    assertEquals("icici_bank", iciciHints.first().id)
+    assertTrue(iciciHints.first().formatSummary.contains("lowercase", ignoreCase = true))
+
+    val hdfcCardHints = com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "HDFC_Credit_Card_Bill.pdf")
+    assertEquals("hdfc_card", hdfcCardHints.first().id)
+
+    val sbiBankHints = com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "SBI_Account_Statement.pdf")
+    assertEquals("sbi_bank", sbiBankHints.first().id)
+
+    val cdslHints = com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "CDSL_eCAS_Oct.pdf")
+    assertEquals("cdsl_cas", cdslHints.first().id)
+
+    // Generic filenames must return empty matched list (common reference section remains available)
+    assertTrue(com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "document.pdf").isEmpty())
+    assertTrue(com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "panchayat_report.pdf").isEmpty())
+    assertTrue(com.example.pdf.PdfPasswordHints.detectHints(documentTitle = "panel_notes.pdf").isEmpty())
+
+    // Common reference list must always include Aadhaar, e-PAN, and major banks
+    val commonIds = com.example.pdf.PdfPasswordHints.getCommonHints().map { it.id }.toSet()
+    assertTrue(commonIds.contains("aadhaar"))
+    assertTrue(commonIds.contains("epan"))
+    assertTrue(commonIds.contains("sbi_bank"))
+    assertTrue(commonIds.contains("hdfc_bank"))
+    assertTrue(commonIds.contains("icici_bank"))
+  }
 }

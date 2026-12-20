@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Print
@@ -117,6 +118,7 @@ import com.example.pdf.PdfPrintHelper
 import com.example.pdf.PdfToolsHelper
 import com.example.pdf.text.DocumentSearchUtils
 import com.example.ui.components.ComposePdfViewer
+import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.PdfBookmarksSheet
 import com.example.ui.components.PdfSearchResultsListOverlay
 import com.example.ui.components.PdfViewerScrollMode
@@ -312,6 +314,7 @@ fun PdfViewerScreen(
     var showMenu by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
     var showCompressDialog by remember { mutableStateOf(false) }
+    var showDetailsDialog by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
 
     val isBookmarked by viewModel.currentBookmarkStatus.collectAsState()
@@ -723,6 +726,15 @@ fun PdfViewerScreen(
                                     },
                                     leadingIcon = { Icon(Icons.Default.Share, null, modifier = Modifier.size(18.dp)) }
                                 )
+                                DropdownMenuItem(
+                                    text = { Text("Details") },
+                                    onClick = {
+                                        showMenu = false
+                                        showDetailsDialog = true
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Info, contentDescription = "File Details", modifier = Modifier.size(18.dp)) },
+                                    modifier = Modifier.testTag("viewer_details_option")
+                                )
                                 HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text("Delete File", color = BrandCrimson) },
@@ -775,6 +787,7 @@ fun PdfViewerScreen(
             ComposePdfViewer(
                 file = file,
                 uriString = entity.uriString,
+                documentTitle = entity.title,
                 scrollMode = scrollMode,
                 readerTheme = readerTheme,
                 targetPage = targetPageToJump,
@@ -1022,6 +1035,14 @@ fun PdfViewerScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    if (showDetailsDialog) {
+        DocumentDetailsDialog(
+            entity = entity,
+            overridePageCount = totalPages.takeIf { it > 0 },
+            onDismiss = { showDetailsDialog = false }
         )
     }
 
