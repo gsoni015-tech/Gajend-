@@ -16,12 +16,12 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun adMobManager_usesExactAdUnitIdsAnd60SecondCooldown() {
+  fun adMobManager_usesExactAdUnitIdsAnd30SecondCooldown() {
     assertEquals("ca-app-pub-9152382053485083~6422928689", AdMobManager.ADMOB_APP_ID)
     assertEquals("ca-app-pub-9152382053485083/1469984904", AdMobManager.INTERSTITIAL_AD_UNIT_ID)
     assertEquals("ca-app-pub-9152382053485083/8342515019", AdMobManager.REWARDED_INTERSTITIAL_AD_UNIT_ID)
     assertEquals("ca-app-pub-9152382053485083/7221005039", AdMobManager.BANNER_AD_UNIT_ID)
-    assertEquals(60_000L, AdMobManager.INTERSTITIAL_COOLDOWN_MS)
+    assertEquals(30_000L, AdMobManager.INTERSTITIAL_COOLDOWN_MS)
 
     AdMobManager.resetForTesting()
     assertTrue(AdMobManager.canShowInterstitial(100_000L))
@@ -29,11 +29,11 @@ class ExampleUnitTest {
 
     AdMobManager.setLastInterstitialShownTimestampForTesting(100_000L)
     assertFalse(AdMobManager.canShowInterstitial(110_000L))
-    assertEquals(50_000L, AdMobManager.remainingInterstitialCooldownMs(110_000L))
-    assertFalse(AdMobManager.canShowInterstitial(159_999L))
-    assertEquals(1L, AdMobManager.remainingInterstitialCooldownMs(159_999L))
-    assertTrue(AdMobManager.canShowInterstitial(160_000L))
-    assertEquals(0L, AdMobManager.remainingInterstitialCooldownMs(160_000L))
+    assertEquals(20_000L, AdMobManager.remainingInterstitialCooldownMs(110_000L))
+    assertFalse(AdMobManager.canShowInterstitial(129_999L))
+    assertEquals(1L, AdMobManager.remainingInterstitialCooldownMs(129_999L))
+    assertTrue(AdMobManager.canShowInterstitial(130_000L))
+    assertEquals(0L, AdMobManager.remainingInterstitialCooldownMs(130_000L))
     AdMobManager.resetForTesting()
   }
 

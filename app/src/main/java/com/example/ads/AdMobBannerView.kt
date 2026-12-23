@@ -59,7 +59,12 @@ fun AdMobBannerView(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val isSdkInitialized by AdMobManager.isInitializedFlow.collectAsState()
+    val isBannerViewCreated by AdMobManager.isBannerViewCreatedFlow.collectAsState()
     val bannerState by AdMobManager.bannerStateFlow.collectAsState()
+
+    LaunchedEffect(Unit) {
+        AdMobManager.preloadBannerAd(context)
+    }
 
     LaunchedEffect(isSdkInitialized) {
         if (isSdkInitialized) {
@@ -151,7 +156,7 @@ fun AdMobBannerView(
                     }
                 }
 
-                if (isSdkInitialized) {
+                if (isBannerViewCreated || isSdkInitialized) {
                     AndroidView(
                         modifier = Modifier
                             .fillMaxWidth()
