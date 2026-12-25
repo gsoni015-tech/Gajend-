@@ -1134,4 +1134,61 @@ class ExampleUnitTest {
     assertTrue(commonIds.contains("hdfc_bank"))
     assertTrue(commonIds.contains("icici_bank"))
   }
+
+  @Test
+  fun pdfSplitRangeParser_parsesValidRangesAndRejectsInvalidInputs() {
+    val valid = com.example.pdf.PdfSplitRangeParser.parse("1-3, 5, 8-10", totalPages = 12)
+    assertTrue(valid is com.example.pdf.SplitRangeParseResult.Valid)
+    val ok = valid as com.example.pdf.SplitRangeParseResult.Valid
+    assertEquals(3, ok.groups.size)
+    assertEquals(com.example.pdf.SplitRangeGroup(1, 3), ok.groups[0])
+    assertEquals(com.example.pdf.SplitRangeGroup(5, 5), ok.groups[1])
+    assertEquals(com.example.pdf.SplitRangeGroup(8, 10), ok.groups[2])
+    assertEquals(listOf(1, 2, 3, 5, 8, 9, 10), ok.flattenedPages)
+    assertEquals(7, ok.uniquePageCount)
+    assertEquals("p1-3", ok.groups[0].label)
+    assertEquals("p5", ok.groups[1].label)
+
+    // Overlapping pages preserve order in flattenedPages while tracking unique count
+    val overlap = com.example.pdf.PdfSplitRangeParser.parse("2-4; 3, 1", totalPages = 5)
+    assertTrue(overlap is com.example.pdf.SplitRangeParseResult.Valid)
+    val overlapOk = overlap as com.example.pdf.SplitRangeParseResult.Valid
+    assertEquals(listOf(2, 3, 4, 3, 1), overlapOk.flattenedPages)
+    assertEquals(4, overlapOk.uniquePageCount)
+
+    // Error cases
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("", totalPages = 10) is com.example.pdf.SplitRangeParseResult.Error)
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("   ", totalPages = 10) is com.example.pdf.SplitRangeParseResult.Error)
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("1-5", totalPages = 0) is com.example.pdf.SplitRangeParseResult.Error)
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("0-3", totalPages = 10) is com.example.pdf.SplitRangeParseResult.Error)
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("1-11", totalPages = 10) is com.example.pdf.SplitRangeParseResult.Error)
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("12", totalPages = 10) is com.example.pdf.SplitRangeParseResult.Error)
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("7-3", totalPages = 10) is com.example.pdf.SplitRangeParseResult.Error)
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("1-abc", totalPages = 10) is com.example.pdf.SplitRangeParseResult.Error)
+    assertTrue(com.example.pdf.PdfSplitRangeParser.parse("1-", totalPages = 10) is com.example.pdf.SplitRangeParseResult.Error)
+  }
+
+  @Test
+  fun sortPreferences_parsesAppearanceModeSafely() {
+    assertEquals(
+      com.example.data.local.AppearanceMode.DARK,
+      com.example.data.local.SortPreferences.parseAppearanceMode("DARK")
+    )
+    assertEquals(
+      com.example.data.local.AppearanceMode.SYSTEM,
+      com.example.data.local.SortPreferences.parseAppearanceMode("SYSTEM")
+    )
+    assertEquals(
+      com.example.data.local.AppearanceMode.LIGHT,
+      com.example.data.local.SortPreferences.parseAppearanceMode("LIGHT")
+    )
+    assertEquals(
+      com.example.data.local.AppearanceMode.LIGHT,
+      com.example.data.local.SortPreferences.parseAppearanceMode(null)
+    )
+    assertEquals(
+      com.example.data.local.AppearanceMode.LIGHT,
+      com.example.data.local.SortPreferences.parseAppearanceMode("UNKNOWN_MODE")
+    )
+  }
 }

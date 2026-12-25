@@ -7,25 +7,36 @@ import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.cache.PdfFastCacheManager
+import com.example.data.local.AppearanceMode
 import com.example.data.local.BookmarkEntity
+import com.example.data.local.CustomFolderEntity
+import com.example.data.local.CustomTagEntity
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
 import com.example.data.local.SortPreferences
+import com.example.data.local.TrashedPdfEntity
 import com.example.data.repository.PdfRepository
 import com.example.data.sync.StorageContentObserver
+import com.example.pdf.OrganizerPageItem
+import com.example.pdf.PdfPageOrganizerHelper
 import com.example.pdf.PdfToolsHelper
+import com.example.pdf.SplitRangeGroup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -125,6 +136,11 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     val sortMode = MutableStateFlow(SortMode.DATE_DESC)
     val sortScrollTrigger = MutableStateFlow(0)
     val viewMode = MutableStateFlow(ViewMode.LIST)
+    val appearanceMode = MutableStateFlow(AppearanceMode.LIGHT)
+
+    // Virtual custom folder & tag filters (null = no filter active)
+    val activeFolderFilterId = MutableStateFlow<String?>(null)
+    val activeTagFilterId = MutableStateFlow<String?>(null)
 
     val isMultiSelectMode = MutableStateFlow(false)
     val selectedPaths = MutableStateFlow<Set<String>>(emptySet())
@@ -164,6 +180,58 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         emptyList()
     )
 
+    val trashedFiles: StateFlow<List<TrashedPdfEntity>> = repository.trashedFiles.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
+    val trashedCount: StateFlow<Int> = repository.trashedCount.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        0
+    )
+
+    data class TrashUndoEvent(val message: String, val trashIds: List<String>)
+    private val _trashUndoEvents = MutableSharedFlow<TrashUndoEvent>(extraBufferCapacity = 4)
+    val trashUndoEvents: SharedFlow<TrashUndoEvent> = _trashUndoEvents.asSharedFlow()
+
+    val customFolders: StateFlow<List<CustomFolderEntity>> = repository.customFolders.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
+    val customTags: StateFlow<List<CustomTagEntity>> = repository.customTags.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
+    val documentFolderMap: StateFlow<Map<String, String>> = repository.documentFolderLinks
+        .map { links -> links.associate { it.documentPath to it.folderId } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val documentTagsMap: StateFlow<Map<String, Set<String>>> = repository.documentTagLinks
+        .map { links ->
+            val grouped = mutableMapOf<String, MutableSet<String>>()
+            for (link in links) {
+                grouped.getOrPut(link.documentPath) { mutableSetOf() }.add(link.tagId)
+            }
+            grouped
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    data class SplitResult(val createdFiles: List<File>, val usedFallback: Boolean)
+
+    sealed class QuickPdfToolRequest {
+        data class Split(val entity: PdfEntity) : QuickPdfToolRequest()
+        data class Organize(val entity: PdfEntity) : QuickPdfToolRequest()
+        data class Merge(val entity: PdfEntity) : QuickPdfToolRequest()
+    }
+
+    val pendingQuickPdfTool = MutableStateFlow<QuickPdfToolRequest?>(null)
+
     val recentSearchQuery = MutableStateFlow("")
     val recentFilterMode = MutableStateFlow(RecentFilterMode.ALL)
 
@@ -190,14 +258,32 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private data class FilterCriteria(
+        val tab: FileListTab,
+        val query: String,
+        val sort: SortMode,
+        val folderId: String?,
+        val tagId: String?
+    )
+
+    private val filterCriteriaFlow = combine(
+        selectedTab,
+        searchQuery,
+        sortMode,
+        activeFolderFilterId,
+        activeTagFilterId
+    ) { tab, query, sort, folderId, tagId ->
+        FilterCriteria(tab, query, sort, folderId, tagId)
+    }
+
     // Filtered & sorted documents list without dummy items or ads
     val displayedItems: StateFlow<List<PdfEntity>> = combine(
         allPdfs,
-        selectedTab,
-        searchQuery,
-        sortMode
-    ) { pdfs, tab, query, sort ->
-        var filtered = when (tab) {
+        filterCriteriaFlow,
+        documentFolderMap,
+        documentTagsMap
+    ) { pdfs, criteria, folderMap, tagsMap ->
+        var filtered = when (criteria.tab) {
             FileListTab.ALL -> pdfs
             FileListTab.PDF -> pdfs.filter { it.documentType == DocumentType.PDF }
             FileListTab.WORD -> pdfs.filter { it.documentType == DocumentType.WORD }
@@ -208,20 +294,31 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             FileListTab.FAVORITES -> pdfs.filter { it.isFavorite }
         }
 
-        if (query.isNotBlank()) {
-            filtered = filtered.filter { it.title.contains(query, ignoreCase = true) }
+        if (!criteria.folderId.isNullOrBlank()) {
+            filtered = filtered.filter { folderMap[it.path] == criteria.folderId }
+        }
+
+        if (!criteria.tagId.isNullOrBlank()) {
+            filtered = filtered.filter { tagsMap[it.path]?.contains(criteria.tagId) == true }
+        }
+
+        if (criteria.query.isNotBlank()) {
+            filtered = filtered.filter { it.title.contains(criteria.query, ignoreCase = true) }
         }
 
         SortMode.sortEntities(
             items = filtered,
-            mode = sort,
-            isRecentTab = (tab == FileListTab.RECENT)
+            mode = criteria.sort,
+            isRecentTab = (criteria.tab == FileListTab.RECENT)
         )
     }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
         viewModelScope.launch {
             sortMode.value = sortPreferences.sortModeFlow.first()
+        }
+        viewModelScope.launch {
+            appearanceMode.value = sortPreferences.appearanceModeFlow.first()
         }
         try {
             storageContentObserver.register()
@@ -256,6 +353,109 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             sortPreferences.saveSortMode(mode)
+        }
+    }
+
+    fun setAppearanceMode(mode: AppearanceMode) {
+        appearanceMode.value = mode
+        viewModelScope.launch {
+            sortPreferences.saveAppearanceMode(mode)
+        }
+    }
+
+    fun requestQuickPdfTool(request: QuickPdfToolRequest) {
+        pendingQuickPdfTool.value = request
+    }
+
+    fun clearQuickPdfTool() {
+        pendingQuickPdfTool.value = null
+    }
+
+    fun setActiveFolderFilter(folderId: String?) {
+        activeFolderFilterId.value = if (activeFolderFilterId.value == folderId) null else folderId
+    }
+
+    fun setActiveTagFilter(tagId: String?) {
+        activeTagFilterId.value = if (activeTagFilterId.value == tagId) null else tagId
+    }
+
+    fun clearFolderAndTagFilters() {
+        activeFolderFilterId.value = null
+        activeTagFilterId.value = null
+    }
+
+    fun createFolder(name: String, colorHex: Long, onCreated: (CustomFolderEntity?) -> Unit = {}) {
+        viewModelScope.launch {
+            val created = repository.createFolder(name, colorHex)
+            onCreated(created)
+        }
+    }
+
+    fun updateFolder(folderId: String, name: String, colorHex: Long) {
+        viewModelScope.launch {
+            repository.updateFolder(folderId, name, colorHex)
+        }
+    }
+
+    fun deleteFolder(folderId: String) {
+        viewModelScope.launch {
+            repository.deleteFolder(folderId)
+            if (activeFolderFilterId.value == folderId) {
+                activeFolderFilterId.value = null
+            }
+        }
+    }
+
+    fun createTag(name: String, colorHex: Long, onCreated: (CustomTagEntity?) -> Unit = {}) {
+        viewModelScope.launch {
+            val created = repository.createTag(name, colorHex)
+            onCreated(created)
+        }
+    }
+
+    fun updateTag(tagId: String, name: String, colorHex: Long) {
+        viewModelScope.launch {
+            repository.updateTag(tagId, name, colorHex)
+        }
+    }
+
+    fun deleteTag(tagId: String) {
+        viewModelScope.launch {
+            repository.deleteTag(tagId)
+            if (activeTagFilterId.value == tagId) {
+                activeTagFilterId.value = null
+            }
+        }
+    }
+
+    fun setDocumentFolder(documentPath: String, folderId: String?) {
+        viewModelScope.launch {
+            repository.setDocumentFolder(documentPath, folderId)
+        }
+    }
+
+    fun setDocumentsFolder(documentPaths: Collection<String>, folderId: String?) {
+        viewModelScope.launch {
+            repository.setDocumentsFolder(documentPaths, folderId)
+        }
+    }
+
+    fun setDocumentTags(documentPath: String, tagIds: Set<String>) {
+        viewModelScope.launch {
+            repository.setDocumentTags(documentPath, tagIds)
+        }
+    }
+
+    fun addTagToDocuments(documentPaths: Collection<String>, tagId: String) {
+        viewModelScope.launch {
+            repository.addTagToDocuments(documentPaths, tagId)
+        }
+    }
+
+    fun toggleDocumentTag(documentPath: String, tagId: String) {
+        val assigned = documentTagsMap.value[documentPath]?.contains(tagId) == true
+        viewModelScope.launch {
+            repository.toggleDocumentTag(documentPath, tagId, assigned)
         }
     }
 
@@ -459,14 +659,20 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deletePdf(entity: PdfEntity) {
         viewModelScope.launch {
-            repository.deletePdf(entity.path)
+            val trashId = repository.movePdfToTrash(entity.path)
             if (selectedPdf.value?.path == entity.path) {
                 selectedPdf.value = null
             }
             if (entity.path in selectedPaths.value) {
                 selectedPaths.value = selectedPaths.value - entity.path
             }
-            Toast.makeText(getApplication(), "Deleted: ${entity.title}", Toast.LENGTH_SHORT).show()
+            if (trashId != null) {
+                _trashUndoEvents.tryEmit(
+                    TrashUndoEvent("Moved \"${entity.title}\" to Recycle Bin", listOf(trashId))
+                )
+            } else {
+                Toast.makeText(getApplication(), "Removed: ${entity.title}", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -477,18 +683,65 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            repository.deletePdfs(pathsToDelete)
+            val trashIds = repository.movePdfsToTrash(pathsToDelete)
             if (selectedPdf.value?.path in pathsToDelete) {
                 selectedPdf.value = null
             }
             selectedPaths.value = emptySet()
             isMultiSelectMode.value = false
-            val msg = if (pathsToDelete.size == 1) {
-                "1 file deleted"
+            val count = pathsToDelete.size
+            val msg = if (count == 1) {
+                "Moved 1 file to Recycle Bin"
             } else {
-                "${pathsToDelete.size} files deleted"
+                "Moved $count files to Recycle Bin"
             }
-            Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+            if (trashIds.isNotEmpty()) {
+                _trashUndoEvents.tryEmit(TrashUndoEvent(msg, trashIds))
+            } else {
+                Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun undoTrashBatch(trashIds: List<String>) {
+        if (trashIds.isEmpty()) return
+        viewModelScope.launch {
+            val restored = repository.restoreBatchFromTrash(trashIds)
+            if (restored > 0) {
+                val msg = if (restored == 1) "File restored" else "$restored files restored"
+                Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun restoreFromTrash(item: TrashedPdfEntity) {
+        viewModelScope.launch {
+            val restored = repository.restoreFromTrash(item.trashId)
+            if (restored != null) {
+                Toast.makeText(getApplication(), "Restored: ${restored.title}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(getApplication(), "Could not restore file", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun restoreAllFromTrash() {
+        val ids = trashedFiles.value.map { it.trashId }
+        if (ids.isEmpty()) return
+        undoTrashBatch(ids)
+    }
+
+    fun permanentlyDeleteFromTrash(item: TrashedPdfEntity) {
+        viewModelScope.launch {
+            repository.permanentlyDeleteFromTrash(item.trashId)
+            Toast.makeText(getApplication(), "Deleted permanently", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun emptyTrash() {
+        viewModelScope.launch {
+            repository.emptyTrash()
+            Toast.makeText(getApplication(), "Recycle Bin emptied", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -605,18 +858,115 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         viewModelScope.launch {
             isProcessing.value = true
-            progressMessage.value = "Merging PDF files..."
+            progressMessage.value = "Merging ${pdfFiles.size} PDF files..."
             val outDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
             val cleanTitle = if (title.endsWith(".pdf", true)) title else "$title.pdf"
             val outFile = File(outDir, cleanTitle)
 
-            val success = PdfToolsHelper.mergePdfs(pdfFiles, outFile)
+            val success = PdfPageOrganizerHelper.mergePdfsLossless(context, pdfFiles, outFile)
             isProcessing.value = false
             if (success) {
                 repository.addCreatedPdf(outFile, "Merged")
                 Toast.makeText(context, "Merged PDF Created: $cleanTitle", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Failed to merge PDFs", Toast.LENGTH_SHORT).show()
             }
             onComplete(success)
+        }
+    }
+
+    fun executeOrganizePdf(
+        context: Context,
+        sourceFile: File,
+        pages: List<OrganizerPageItem>,
+        title: String,
+        onComplete: (Boolean) -> Unit
+    ) {
+        viewModelScope.launch {
+            isProcessing.value = true
+            progressMessage.value = "Saving organized PDF..."
+            val outDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
+            val cleanTitle = if (title.endsWith(".pdf", true)) title else "$title.pdf"
+            val outFile = File(outDir, cleanTitle)
+
+            val success = PdfPageOrganizerHelper.saveOrganizedPdf(context, sourceFile, pages, outFile)
+            isProcessing.value = false
+            if (success) {
+                repository.addCreatedPdf(outFile, "Organized")
+                Toast.makeText(context, "Saved: $cleanTitle", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Failed to save organized PDF", Toast.LENGTH_SHORT).show()
+            }
+            onComplete(success)
+        }
+    }
+
+    fun executeSplitPdfLossless(
+        context: Context,
+        sourceFile: File,
+        groups: List<SplitRangeGroup>,
+        flattenedPages: List<Int>,
+        separateFiles: Boolean,
+        title: String,
+        onComplete: (SplitResult) -> Unit
+    ) {
+        viewModelScope.launch {
+            isProcessing.value = true
+            progressMessage.value = if (separateFiles) {
+                "Splitting into ${groups.size} PDF files..."
+            } else {
+                "Extracting ${flattenedPages.size} page${if (flattenedPages.size == 1) "" else "s"}..."
+            }
+            val outDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
+            val cleanBase = title.removeSuffix(".pdf").removeSuffix(".PDF").trim().ifEmpty { "Split" }
+
+            val result = if (separateFiles) {
+                val (files, usedFallback) = PdfPageOrganizerHelper.splitPdfIntoSeparateFiles(
+                    context = context,
+                    sourceFile = sourceFile,
+                    groups = groups,
+                    outputDir = outDir,
+                    baseName = cleanBase
+                )
+                files.forEach { file -> repository.addCreatedPdf(file, "Split Pages") }
+                SplitResult(createdFiles = files, usedFallback = usedFallback)
+            } else {
+                val cleanTitle = "$cleanBase.pdf"
+                var outFile = File(outDir, cleanTitle)
+                var suffix = 2
+                while (outFile.exists()) {
+                    outFile = File(outDir, "${cleanBase}_$suffix.pdf")
+                    suffix++
+                }
+                val (success, usedFallback) = PdfPageOrganizerHelper.splitPdfByPagesLossless(
+                    context = context,
+                    sourceFile = sourceFile,
+                    oneBasedPages = flattenedPages,
+                    outputFile = outFile
+                )
+                if (success) {
+                    repository.addCreatedPdf(outFile, "Split Pages")
+                    SplitResult(createdFiles = listOf(outFile), usedFallback = usedFallback)
+                } else {
+                    SplitResult(createdFiles = emptyList(), usedFallback = usedFallback)
+                }
+            }
+
+            isProcessing.value = false
+            if (result.createdFiles.isEmpty()) {
+                Toast.makeText(context, "Failed to split PDF", Toast.LENGTH_SHORT).show()
+            } else if (result.usedFallback) {
+                Toast.makeText(
+                    context,
+                    "Split saved (${result.createdFiles.size} file${if (result.createdFiles.size == 1) "" else "s"}) using compatibility mode",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else if (result.createdFiles.size == 1) {
+                Toast.makeText(context, "Saved: ${result.createdFiles.first().name}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Created ${result.createdFiles.size} split PDF files", Toast.LENGTH_SHORT).show()
+            }
+            onComplete(result)
         }
     }
 
@@ -628,20 +978,18 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         title: String,
         onComplete: (Boolean) -> Unit
     ) {
-        viewModelScope.launch {
-            isProcessing.value = true
-            progressMessage.value = "Extracting pages..."
-            val outDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
-            val cleanTitle = if (title.endsWith(".pdf", true)) title else "$title.pdf"
-            val outFile = File(outDir, cleanTitle)
-
-            val success = PdfToolsHelper.splitPdf(sourceFile, startPage, endPage, outFile)
-            isProcessing.value = false
-            if (success) {
-                repository.addCreatedPdf(outFile, "Split Pages")
-                Toast.makeText(context, "Pages extracted to $cleanTitle", Toast.LENGTH_SHORT).show()
-            }
-            onComplete(success)
+        val group = SplitRangeGroup(startPage, endPage)
+        val pages = (startPage..endPage).toList()
+        executeSplitPdfLossless(
+            context = context,
+            sourceFile = sourceFile,
+            groups = listOf(group),
+            flattenedPages = pages,
+            separateFiles = false,
+            title = title
+        ) { result ->
+            onComplete(result.createdFiles.isNotEmpty())
         }
     }
 }
+

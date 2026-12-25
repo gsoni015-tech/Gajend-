@@ -1591,8 +1591,8 @@ fun WordViewerScreen(
     if (showDeleteConfirmDialog && onDelete != null) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirmDialog = false },
-            title = { Text("Delete Document?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("Are you sure you want to delete \"${entity.title}\"? This action cannot be undone.") },
+            title = { Text("Move to Recycle Bin?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = { Text("Move \"${entity.title}\" to Recycle Bin? You can restore it within 30 days.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -1602,7 +1602,7 @@ fun WordViewerScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson),
                     modifier = Modifier.testTag("viewer_delete_confirm_button")
                 ) {
-                    Text("Delete")
+                    Text("Move to Bin")
                 }
             },
             dismissButton = {

@@ -10,9 +10,14 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import com.example.data.cache.PdfFastCacheManager
 import com.example.data.local.BookmarkEntity
+import com.example.data.local.CustomFolderEntity
+import com.example.data.local.CustomTagEntity
+import com.example.data.local.DocumentFolderLinkEntity
+import com.example.data.local.DocumentTagLinkEntity
 import com.example.data.local.PdfDao
 import com.example.data.local.PdfDatabase
 import com.example.data.local.PdfEntity
+import com.example.data.local.TrashedPdfEntity
 import com.example.util.PermissionUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -21,6 +26,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.UUID
 
 class PdfRepository(private val context: Context) {
     private val dao: PdfDao = PdfDatabase.getInstance(context).pdfDao()
@@ -29,14 +35,26 @@ class PdfRepository(private val context: Context) {
     val allPdfs: Flow<List<PdfEntity>> = dao.getAllPdfs()
     val favoritePdfs: Flow<List<PdfEntity>> = dao.getFavoritePdfs()
     val recentPdfs: Flow<List<PdfEntity>> = dao.getRecentPdfs()
+    val trashedFiles: Flow<List<TrashedPdfEntity>> = dao.getAllTrashedPdfs()
+    val trashedCount: Flow<Int> = dao.getTrashedCount()
+    val customFolders: Flow<List<CustomFolderEntity>> = dao.getAllCustomFolders()
+    val customTags: Flow<List<CustomTagEntity>> = dao.getAllCustomTags()
+    val documentFolderLinks: Flow<List<DocumentFolderLinkEntity>> = dao.getAllDocumentFolderLinks()
+    val documentTagLinks: Flow<List<DocumentTagLinkEntity>> = dao.getAllDocumentTagLinks()
 
     private val narayaniDirCanonical: String by lazy {
         canonicalPathSafe(File(context.filesDir, "NarayaniDocuments"))
     }
 
+    private val recycleBinDir: File by lazy {
+        File(context.filesDir, ".recycle_bin").apply { mkdirs() }
+    }
+
     suspend fun initialize() = withContext(Dispatchers.IO) {
         // Clean up any old demo files per user request
         cleanupDemoFiles()
+        // Auto-purge expired Recycle Bin entries (older than 30 days)
+        purgeExpiredTrash()
         // Automatically fetch real documents from device memory
         autoFetchDeviceDocuments()
     }
@@ -596,6 +614,8 @@ class PdfRepository(private val context: Context) {
     }
 
     private companion object {
+        const val TRASH_RETENTION_MS = 30L * 24L * 60L * 60L * 1000L
+
         val SKIPPED_MEDIA_AND_SYSTEM_DIRS = setOf(
             "dcim",
             "pictures",
@@ -937,26 +957,84 @@ class PdfRepository(private val context: Context) {
         dao.updateLock(path, isLocked, pin)
     }
 
-    suspend fun deletePdf(path: String) = withContext(Dispatchers.IO) {
-        val existing = dao.getPdfByPath(path)
-        deletePhysicalFiles(listOf(path))
-        dao.deletePdf(path)
-        PdfFastCacheManager.evictByPath(
-            context = context,
-            path = path,
-            title = existing?.title.orEmpty(),
-            sizeBytes = existing?.sizeBytes ?: 0L
-        )
+    suspend fun movePdfToTrash(path: String): String? = withContext(Dispatchers.IO) {
+        movePdfsToTrash(listOf(path)).firstOrNull()
     }
 
-    suspend fun deletePdfs(paths: List<String>) = withContext(Dispatchers.IO) {
-        if (paths.isEmpty()) return@withContext
+    suspend fun movePdfsToTrash(paths: List<String>): List<String> = withContext(Dispatchers.IO) {
+        if (paths.isEmpty()) return@withContext emptyList()
         val allByPath = dao.getAllPdfsList().associateBy { it.path }
-        deletePhysicalFiles(paths)
-        paths.chunked(500).forEach { chunk ->
+        val now = System.currentTimeMillis()
+        val createdTrashIds = mutableListOf<String>()
+        val deletedFromLibrary = mutableListOf<String>()
+
+        recycleBinDir.mkdirs()
+
+        for (path in paths) {
+            val existing = allByPath[path] ?: dao.getPdfByPath(path) ?: continue
+            val trashId = UUID.randomUUID().toString()
+            val safeName = existing.title.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "document.pdf" }
+            val destFile = File(recycleBinDir, "${trashId}_$safeName")
+
+            val copied = try {
+                if (path.startsWith("content://")) {
+                    context.contentResolver.openInputStream(Uri.parse(path))?.use { input ->
+                        FileOutputStream(destFile).use { output -> input.copyTo(output) }
+                        true
+                    } ?: false
+                } else {
+                    val srcFile = File(path)
+                    if (srcFile.exists() && srcFile.canRead()) {
+                        srcFile.inputStream().use { input ->
+                            FileOutputStream(destFile).use { output -> input.copyTo(output) }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } catch (_: Exception) {
+                false
+            }
+
+            if (copied && destFile.exists() && destFile.length() > 0L) {
+                val trashed = TrashedPdfEntity(
+                    trashId = trashId,
+                    originalPath = existing.path,
+                    originalUriString = existing.uriString,
+                    trashFilePath = destFile.absolutePath,
+                    title = existing.title,
+                    sizeBytes = destFile.length().coerceAtLeast(existing.sizeBytes),
+                    lastModifiedTimestamp = existing.lastModifiedTimestamp,
+                    lastOpenedTimestamp = existing.lastOpenedTimestamp,
+                    isFavorite = existing.isFavorite,
+                    pageCount = existing.pageCount,
+                    isLocked = existing.isLocked,
+                    password = existing.password,
+                    folderName = existing.folderName,
+                    fileType = existing.fileType,
+                    deletedAtTimestamp = now,
+                    expiresAtTimestamp = now + TRASH_RETENTION_MS
+                )
+                dao.insertTrashedPdf(trashed)
+                createdTrashIds.add(trashId)
+                // Only remove the original once the private backup succeeded
+                deletePhysicalFiles(listOf(path))
+                deletedFromLibrary.add(path)
+            } else {
+                try { if (destFile.exists()) destFile.delete() } catch (_: Exception) {}
+                // If original file was already missing on disk, just drop the stale DB row
+                val missingOnDisk = !path.startsWith("content://") && !File(path).exists()
+                if (missingOnDisk) {
+                    deletedFromLibrary.add(path)
+                }
+            }
+        }
+
+        deletedFromLibrary.chunked(500).forEach { chunk ->
             dao.deletePdfsByPaths(chunk)
         }
-        paths.forEach { p ->
+        deletedFromLibrary.forEach { p ->
             val entity = allByPath[p]
             PdfFastCacheManager.evictByPath(
                 context = context,
@@ -965,6 +1043,124 @@ class PdfRepository(private val context: Context) {
                 sizeBytes = entity?.sizeBytes ?: 0L
             )
         }
+        createdTrashIds
+    }
+
+    private fun uniqueDestinationFile(dir: File, desiredName: String): File {
+        var candidate = File(dir, desiredName)
+        if (!candidate.exists()) return candidate
+        val dotIdx = desiredName.lastIndexOf('.')
+        val base = if (dotIdx > 0) desiredName.substring(0, dotIdx) else desiredName
+        val ext = if (dotIdx > 0) desiredName.substring(dotIdx) else ""
+        var counter = 1
+        while (candidate.exists() && counter < 500) {
+            candidate = File(dir, "$base ($counter)$ext")
+            counter++
+        }
+        return candidate
+    }
+
+    suspend fun restoreFromTrash(trashId: String): PdfEntity? = withContext(Dispatchers.IO) {
+        val trashed = dao.getTrashedById(trashId) ?: return@withContext null
+        val backupFile = File(trashed.trashFilePath)
+        if (!backupFile.exists()) {
+            dao.deleteTrashedById(trashId)
+            return@withContext null
+        }
+
+        val targetFile: File? = try {
+            val originalFile = if (!trashed.originalPath.startsWith("content://")) {
+                File(trashed.originalPath)
+            } else {
+                null
+            }
+            val preferredDir = originalFile?.parentFile?.takeIf { it.exists() || it.mkdirs() }
+            if (preferredDir != null && preferredDir.canWrite()) {
+                val dest = uniqueDestinationFile(preferredDir, trashed.title)
+                backupFile.inputStream().use { input ->
+                    FileOutputStream(dest).use { output -> input.copyTo(output) }
+                }
+                dest
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } ?: try {
+            // Scoped storage fallback: restore safely into app NarayaniDocuments folder
+            val fallbackDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
+            val dest = uniqueDestinationFile(fallbackDir, trashed.title)
+            backupFile.inputStream().use { input ->
+                FileOutputStream(dest).use { output -> input.copyTo(output) }
+            }
+            dest
+        } catch (_: Exception) {
+            null
+        }
+
+        if (targetFile == null || !targetFile.exists()) return@withContext null
+
+        val canonical = canonicalPathSafe(targetFile)
+        val restored = PdfEntity(
+            path = canonical,
+            title = targetFile.name,
+            uriString = Uri.fromFile(targetFile).toString(),
+            sizeBytes = targetFile.length(),
+            lastModifiedTimestamp = trashed.lastModifiedTimestamp.coerceAtLeast(targetFile.lastModified()),
+            lastOpenedTimestamp = trashed.lastOpenedTimestamp,
+            isFavorite = trashed.isFavorite,
+            pageCount = trashed.pageCount,
+            isLocked = trashed.isLocked,
+            password = trashed.password,
+            folderName = if (targetFile.parentFile?.name == "NarayaniDocuments") "Restored" else trashed.folderName,
+            fileType = trashed.fileType
+        )
+        dao.insertPdf(restored)
+        dao.deleteTrashedById(trashId)
+        try { backupFile.delete() } catch (_: Exception) {}
+        PdfFastCacheManager.warmCacheAsync(context, restored)
+        restored
+    }
+
+    suspend fun restoreBatchFromTrash(trashIds: List<String>): Int = withContext(Dispatchers.IO) {
+        var count = 0
+        for (id in trashIds) {
+            if (restoreFromTrash(id) != null) count++
+        }
+        count
+    }
+
+    suspend fun permanentlyDeleteFromTrash(trashId: String) = withContext(Dispatchers.IO) {
+        val trashed = dao.getTrashedById(trashId)
+        if (trashed != null) {
+            try { File(trashed.trashFilePath).delete() } catch (_: Exception) {}
+        }
+        dao.deleteTrashedById(trashId)
+    }
+
+    suspend fun emptyTrash() = withContext(Dispatchers.IO) {
+        val all = dao.getAllTrashedList()
+        all.forEach { item ->
+            try { File(item.trashFilePath).delete() } catch (_: Exception) {}
+        }
+        dao.clearAllTrashed()
+    }
+
+    suspend fun purgeExpiredTrash(nowMs: Long = System.currentTimeMillis()) = withContext(Dispatchers.IO) {
+        val expired = dao.getExpiredTrashed(nowMs)
+        if (expired.isEmpty()) return@withContext
+        expired.forEach { item ->
+            try { File(item.trashFilePath).delete() } catch (_: Exception) {}
+        }
+        dao.deleteExpiredTrashed(nowMs)
+    }
+
+    suspend fun deletePdf(path: String) = withContext(Dispatchers.IO) {
+        movePdfToTrash(path)
+    }
+
+    suspend fun deletePdfs(paths: List<String>) = withContext(Dispatchers.IO) {
+        movePdfsToTrash(paths)
     }
 
     private fun deletePhysicalFiles(paths: List<String>) {
@@ -994,6 +1190,8 @@ class PdfRepository(private val context: Context) {
 
         val newUri = Uri.fromFile(newFile).toString()
         dao.renamePdf(oldPath, newFile.absolutePath, cleanName, newUri)
+        dao.migrateFolderLinkPath(oldPath, newFile.absolutePath)
+        dao.migrateTagLinkPath(oldPath, newFile.absolutePath)
         PdfFastCacheManager.evictByPath(context, oldPath)
         dao.getPdfByPath(newFile.absolutePath)?.let { renamed ->
             PdfFastCacheManager.warmCacheAsync(context, renamed)
@@ -1037,4 +1235,94 @@ class PdfRepository(private val context: Context) {
     suspend fun isBookmarked(path: String, page: Int): Boolean = withContext(Dispatchers.IO) {
         dao.isBookmarked(path, page)
     }
+
+    // Custom Folders (virtual grouping — never moves physical files)
+    suspend fun createFolder(name: String, colorHex: Long): CustomFolderEntity? = withContext(Dispatchers.IO) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return@withContext null
+        val folder = CustomFolderEntity(
+            id = "folder_${UUID.randomUUID()}",
+            name = clean,
+            colorHex = colorHex,
+            createdAt = System.currentTimeMillis()
+        )
+        dao.upsertCustomFolder(folder)
+        folder
+    }
+
+    suspend fun updateFolder(folderId: String, name: String, colorHex: Long) = withContext(Dispatchers.IO) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return@withContext
+        dao.updateCustomFolder(folderId, clean, colorHex)
+    }
+
+    suspend fun deleteFolder(folderId: String) = withContext(Dispatchers.IO) {
+        dao.deleteFolderLinksByFolderId(folderId)
+        dao.deleteCustomFolderById(folderId)
+    }
+
+    suspend fun setDocumentFolder(documentPath: String, folderId: String?) = withContext(Dispatchers.IO) {
+        if (folderId.isNullOrBlank()) {
+            dao.deleteDocumentFolderLink(documentPath)
+        } else {
+            dao.upsertDocumentFolderLink(DocumentFolderLinkEntity(documentPath, folderId))
+        }
+    }
+
+    suspend fun setDocumentsFolder(documentPaths: Collection<String>, folderId: String?) = withContext(Dispatchers.IO) {
+        for (path in documentPaths) {
+            if (folderId.isNullOrBlank()) {
+                dao.deleteDocumentFolderLink(path)
+            } else {
+                dao.upsertDocumentFolderLink(DocumentFolderLinkEntity(path, folderId))
+            }
+        }
+    }
+
+    // Custom Tags (many-to-many virtual labels)
+    suspend fun createTag(name: String, colorHex: Long): CustomTagEntity? = withContext(Dispatchers.IO) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return@withContext null
+        val tag = CustomTagEntity(
+            id = "tag_${UUID.randomUUID()}",
+            name = clean,
+            colorHex = colorHex,
+            createdAt = System.currentTimeMillis()
+        )
+        dao.upsertCustomTag(tag)
+        tag
+    }
+
+    suspend fun updateTag(tagId: String, name: String, colorHex: Long) = withContext(Dispatchers.IO) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return@withContext
+        dao.updateCustomTag(tagId, clean, colorHex)
+    }
+
+    suspend fun deleteTag(tagId: String) = withContext(Dispatchers.IO) {
+        dao.deleteTagLinksByTagId(tagId)
+        dao.deleteCustomTagById(tagId)
+    }
+
+    suspend fun setDocumentTags(documentPath: String, tagIds: Set<String>) = withContext(Dispatchers.IO) {
+        dao.deleteAllTagLinksForDocument(documentPath)
+        for (tagId in tagIds) {
+            dao.insertDocumentTagLink(DocumentTagLinkEntity(documentPath, tagId))
+        }
+    }
+
+    suspend fun addTagToDocuments(documentPaths: Collection<String>, tagId: String) = withContext(Dispatchers.IO) {
+        for (path in documentPaths) {
+            dao.insertDocumentTagLink(DocumentTagLinkEntity(path, tagId))
+        }
+    }
+
+    suspend fun toggleDocumentTag(documentPath: String, tagId: String, currentlyAssigned: Boolean) = withContext(Dispatchers.IO) {
+        if (currentlyAssigned) {
+            dao.deleteDocumentTagLink(documentPath, tagId)
+        } else {
+            dao.insertDocumentTagLink(DocumentTagLinkEntity(documentPath, tagId))
+        }
+    }
 }
+

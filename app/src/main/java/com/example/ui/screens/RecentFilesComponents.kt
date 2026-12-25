@@ -18,11 +18,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.CallMerge
+import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Print
@@ -33,8 +37,10 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -87,6 +93,10 @@ internal fun RecentDocumentCard(
     onRename: () -> Unit,
     onSetPin: () -> Unit,
     onShowDetails: () -> Unit = {},
+    onAssignLabels: () -> Unit = {},
+    onQuickOrganize: () -> Unit = {},
+    onQuickSplit: () -> Unit = {},
+    onQuickMerge: () -> Unit = {},
     onRemoveFromRecent: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -109,8 +119,8 @@ internal fun RecentDocumentCard(
                 onLongClick = { menuExpanded = true }
             ),
         shape = RoundedCornerShape(12.dp),
-        color = WhiteMixCard,
-        border = BorderStroke(1.dp, WhiteMixBorder)
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     ) {
         Row(
             modifier = Modifier
@@ -139,7 +149,7 @@ internal fun RecentDocumentCard(
                         style = TextStyle(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary
+                            color = MaterialTheme.colorScheme.onSurface
                         ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -162,7 +172,7 @@ internal fun RecentDocumentCard(
                     text = openedLabel,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
-                    color = BrandPrimary,
+                    color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -173,12 +183,12 @@ internal fun RecentDocumentCard(
                     Text(
                         text = formattedSize,
                         fontSize = 11.sp,
-                        color = TextSecondary
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
                         text = " • ${entity.folderName}",
                         fontSize = 11.sp,
-                        color = TextTertiary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -235,6 +245,42 @@ internal fun RecentDocumentCard(
                         leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(18.dp)) },
                         modifier = Modifier.testTag("recent_menu_details_${entity.title}")
                     )
+                    DropdownMenuItem(
+                        text = { Text("Folder & Tags") },
+                        onClick = {
+                            menuExpanded = false
+                            onAssignLabels()
+                        },
+                        leadingIcon = { Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp)) }
+                    )
+                    if (entity.documentType == DocumentType.PDF) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                        DropdownMenuItem(
+                            text = { Text("Split PDF (Lossless)") },
+                            onClick = {
+                                menuExpanded = false
+                                onQuickSplit()
+                            },
+                            leadingIcon = { Icon(Icons.Default.CallSplit, null, modifier = Modifier.size(18.dp)) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Organize Pages") },
+                            onClick = {
+                                menuExpanded = false
+                                onQuickOrganize()
+                            },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.RotateRight, null, modifier = Modifier.size(18.dp)) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Merge with PDF...") },
+                            onClick = {
+                                menuExpanded = false
+                                onQuickMerge()
+                            },
+                            leadingIcon = { Icon(Icons.Default.CallMerge, null, modifier = Modifier.size(18.dp)) }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    }
                     DropdownMenuItem(
                         text = { Text("Share") },
                         onClick = {
@@ -380,14 +426,14 @@ internal fun RecentFilesDialogs(
     deleteEntity?.let { entity ->
         AlertDialog(
             onDismissRequest = onDismissDelete,
-            title = { Text("Delete Document?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("Are you sure you want to delete \"${entity.title}\"? This action cannot be undone.") },
+            title = { Text("Move to Recycle Bin?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = { Text("Move \"${entity.title}\" to Recycle Bin? You can restore it within 30 days.") },
             confirmButton = {
                 Button(
                     onClick = { onConfirmDelete(entity) },
                     colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson)
                 ) {
-                    Text("Delete")
+                    Text("Move to Bin")
                 }
             },
             dismissButton = {

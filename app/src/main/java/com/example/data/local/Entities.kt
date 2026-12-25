@@ -67,3 +67,77 @@ data class BookmarkEntity(
     val title: String,
     val timestamp: Long = System.currentTimeMillis()
 )
+
+@Immutable
+@Entity(
+    tableName = "trashed_files",
+    indices = [Index(value = ["deletedAtTimestamp"])]
+)
+data class TrashedPdfEntity(
+    @PrimaryKey
+    val trashId: String,
+    val originalPath: String,
+    val originalUriString: String,
+    val trashFilePath: String,
+    val title: String,
+    val sizeBytes: Long,
+    val lastModifiedTimestamp: Long,
+    val lastOpenedTimestamp: Long,
+    val isFavorite: Boolean,
+    val pageCount: Int,
+    val isLocked: Boolean,
+    val password: String,
+    val folderName: String,
+    val fileType: String,
+    val deletedAtTimestamp: Long,
+    val expiresAtTimestamp: Long
+)
+
+@Immutable
+@Entity(
+    tableName = "custom_folders",
+    indices = [Index(value = ["name"])]
+)
+data class CustomFolderEntity(
+    @PrimaryKey
+    val id: String,
+    val name: String,
+    val colorHex: Long = 0xFF1E3A8AL,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Immutable
+@Entity(
+    tableName = "custom_tags",
+    indices = [Index(value = ["name"])]
+)
+data class CustomTagEntity(
+    @PrimaryKey
+    val id: String,
+    val name: String,
+    val colorHex: Long = 0xFF0F766EL,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Immutable
+@Entity(
+    tableName = "document_folder_links",
+    indices = [Index(value = ["folderId"])]
+)
+data class DocumentFolderLinkEntity(
+    @PrimaryKey
+    val documentPath: String,
+    val folderId: String
+)
+
+@Immutable
+@Entity(
+    tableName = "document_tag_links",
+    primaryKeys = ["documentPath", "tagId"],
+    indices = [Index(value = ["tagId"])]
+)
+data class DocumentTagLinkEntity(
+    val documentPath: String,
+    val tagId: String
+)
+

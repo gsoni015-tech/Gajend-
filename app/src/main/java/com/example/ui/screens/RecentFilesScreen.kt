@@ -42,6 +42,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -72,19 +73,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.data.local.CustomFolderEntity
+import com.example.data.local.CustomTagEntity
 import com.example.data.local.PdfEntity
+import com.example.ui.components.AssignFolderAndTagsSheet
 import com.example.ui.components.DocumentQuickPreviewBottomSheet
 import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandOnPrimaryContainer
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.BrandPrimaryContainer
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
-import com.example.ui.theme.TextTertiary
-import com.example.ui.theme.WhiteMixBackground
-import com.example.ui.theme.WhiteMixBorder
-import com.example.ui.theme.WhiteMixSurface
 import com.example.ui.viewmodel.PdfViewModel
 import com.example.ui.viewmodel.RecentFilterMode
 
@@ -100,6 +98,11 @@ fun RecentFilesScreen(
     val allRecentFiles by viewModel.allRecentFiles.collectAsState()
     val searchQuery by viewModel.recentSearchQuery.collectAsState()
     val filterMode by viewModel.recentFilterMode.collectAsState()
+    val customFolders by viewModel.customFolders.collectAsState()
+    val customTags by viewModel.customTags.collectAsState()
+    val documentFolderMap by viewModel.documentFolderMap.collectAsState()
+    val documentTagsMap by viewModel.documentTagsMap.collectAsState()
+    var assignLabelsForEntity by remember { mutableStateOf<PdfEntity?>(null) }
 
     RecentFilesScreenContent(
         recentFiles = recentFiles,
@@ -117,8 +120,31 @@ fun RecentFilesScreen(
         onDeleteDocument = { viewModel.deletePdf(it) },
         onSetPin = { entity, pin -> viewModel.setLockPin(entity, pin) },
         onShareDocument = { shareRecentDocument(context, it) },
+        onAssignLabels = { assignLabelsForEntity = it },
+        onQuickOrganize = { viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Organize(it)) },
+        onQuickSplit = { viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Split(it)) },
+        onQuickMerge = { viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Merge(it)) },
         modifier = modifier
     )
+
+    assignLabelsForEntity?.let { entity ->
+        AssignFolderAndTagsSheet(
+            title = entity.title,
+            folders = customFolders,
+            tags = customTags,
+            initialFolderId = documentFolderMap[entity.path],
+            initialTagIds = documentTagsMap[entity.path].orEmpty(),
+            isBulkMode = false,
+            onCreateFolder = { name, color -> viewModel.createFolder(name, color) },
+            onCreateTag = { name, color -> viewModel.createTag(name, color) },
+            onSave = { folderId, tagIds ->
+                viewModel.setDocumentFolder(entity.path, folderId)
+                viewModel.setDocumentTags(entity.path, tagIds)
+                assignLabelsForEntity = null
+            },
+            onDismiss = { assignLabelsForEntity = null }
+        )
+    }
 }
 
 @Composable
@@ -138,6 +164,10 @@ fun RecentFilesScreenContent(
     onDeleteDocument: (PdfEntity) -> Unit,
     onSetPin: (PdfEntity, String) -> Unit,
     onShareDocument: (PdfEntity) -> Unit,
+    onAssignLabels: (PdfEntity) -> Unit = {},
+    onQuickOrganize: (PdfEntity) -> Unit = {},
+    onQuickSplit: (PdfEntity) -> Unit = {},
+    onQuickMerge: (PdfEntity) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var previewEntity by remember { mutableStateOf<PdfEntity?>(null) }
@@ -153,9 +183,9 @@ fun RecentFilesScreenContent(
             .fillMaxSize()
             .testTag("recent_files_screen"),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        containerColor = WhiteMixBackground,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            Surface(color = WhiteMixSurface, shadowElevation = 1.dp) {
+            Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 1.dp) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -190,7 +220,7 @@ fun RecentFilesScreenContent(
                                     text = stringResource(R.string.recent_files_title),
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 17.sp,
-                                    color = TextPrimary
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                                 if (recentFiles.isNotEmpty()) {
                                     Spacer(modifier = Modifier.width(8.dp))
@@ -251,10 +281,10 @@ fun RecentFilesScreenContent(
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(16.dp))
-                                        .background(if (isSelected) BrandPrimary else WhiteMixSurface)
+                                        .background(if (isSelected) BrandPrimary else MaterialTheme.colorScheme.surface)
                                         .border(
                                             width = 1.dp,
-                                            color = if (isSelected) BrandPrimary else WhiteMixBorder,
+                                            color = if (isSelected) BrandPrimary else MaterialTheme.colorScheme.outlineVariant,
                                             shape = RoundedCornerShape(16.dp)
                                         )
                                         .clickable { onFilterModeChange(mode) }
@@ -273,7 +303,7 @@ fun RecentFilesScreenContent(
                                         }
                                         Text(
                                             text = mode.title,
-                                            color = if (isSelected) Color.White else TextSecondary,
+                                            color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                                             fontSize = 12.sp,
                                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
                                         )
@@ -331,6 +361,10 @@ fun RecentFilesScreenContent(
                                 onRename = { renameEntity = entity },
                                 onSetPin = { pinEntity = entity },
                                 onShowDetails = { detailsEntity = entity },
+                                onAssignLabels = { onAssignLabels(entity) },
+                                onQuickOrganize = { onQuickOrganize(entity) },
+                                onQuickSplit = { onQuickSplit(entity) },
+                                onQuickMerge = { onQuickMerge(entity) },
                                 onRemoveFromRecent = { onRemoveFromRecent(entity) },
                                 onDelete = { deleteEntity = entity }
                             )
@@ -431,7 +465,7 @@ private fun RecentEmptyState(
                 ),
                 fontSize = 17.sp,
                 fontWeight = FontWeight.Bold,
-                color = TextPrimary,
+                color = MaterialTheme.colorScheme.onSurface,
                 textAlign = TextAlign.Center
             )
 
@@ -442,7 +476,7 @@ private fun RecentEmptyState(
                     if (hasAnyRecent) R.string.recent_empty_filtered_subtitle else R.string.recent_empty_subtitle
                 ),
                 fontSize = 13.sp,
-                color = TextSecondary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 lineHeight = 18.sp
             )
@@ -502,8 +536,8 @@ private fun RecentSearchBox(
             .height(40.dp)
             .testTag("recent_search_box"),
         shape = RoundedCornerShape(20.dp),
-        color = WhiteMixBackground,
-        border = BorderStroke(1.dp, WhiteMixBorder)
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Row(
             modifier = Modifier
@@ -514,7 +548,7 @@ private fun RecentSearchBox(
             Icon(
                 imageVector = Icons.Default.Search,
                 contentDescription = "Search recent files",
-                tint = TextTertiary,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(16.dp)
             )
             Spacer(modifier = Modifier.width(8.dp))
@@ -522,7 +556,7 @@ private fun RecentSearchBox(
                 value = query,
                 onValueChange = onQueryChange,
                 singleLine = true,
-                textStyle = TextStyle(fontSize = 13.sp, color = TextPrimary),
+                textStyle = TextStyle(fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = SolidColor(BrandPrimary),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
@@ -532,7 +566,7 @@ private fun RecentSearchBox(
                         Text(
                             text = stringResource(R.string.recent_search_placeholder),
                             fontSize = 13.sp,
-                            color = TextTertiary
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     innerTextField()
@@ -546,7 +580,7 @@ private fun RecentSearchBox(
                     Icon(
                         imageVector = Icons.Default.Clear,
                         contentDescription = "Clear search",
-                        tint = TextTertiary,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(16.dp)
                     )
                 }

@@ -97,15 +97,19 @@ import com.example.ui.screens.PdfEditorScreen
 import com.example.ui.screens.PdfToolsScreen
 import com.example.ui.screens.PdfViewerScreen
 import com.example.ui.screens.RecentFilesScreen
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import com.example.ui.screens.PdfOrganizerScreen
+import com.example.ui.screens.RecycleBinScreen
 import com.example.ui.screens.WordViewerScreen
 import com.example.ui.theme.BrandCrimson
+import androidx.compose.foundation.isSystemInDarkTheme
+import com.example.ui.screens.resolveReadablePdfFile
+import com.example.data.local.AppearanceMode
 import com.example.ui.theme.BrandPrimary
-import com.example.ui.theme.BrandPrimaryContainer
 import com.example.ui.theme.MyApplicationTheme
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
-import com.example.ui.theme.WhiteMixBorder
-import com.example.ui.theme.WhiteMixSurface
 import com.example.ui.viewmodel.PdfViewModel
 import com.example.update.AppUpdateManager
 import com.example.util.PermissionUtils
@@ -122,6 +126,8 @@ sealed class AppScreen {
     object Main : AppScreen()
     data class Viewer(val entity: PdfEntity, val initialPage: Int = 1) : AppScreen()
     data class Editor(val file: File) : AppScreen()
+    data class Organizer(val file: File, val displayName: String) : AppScreen()
+    object RecycleBin : AppScreen()
 }
 
 private const val MAIN_ACTIVITY_TAG = "MainActivity"
@@ -203,7 +209,13 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         setContent {
-            MyApplicationTheme {
+            val appearanceMode by viewModel.appearanceMode.collectAsState()
+            val useDarkTheme = when (appearanceMode) {
+                AppearanceMode.SYSTEM -> isSystemInDarkTheme()
+                AppearanceMode.LIGHT -> false
+                AppearanceMode.DARK -> true
+            }
+            MyApplicationTheme(darkTheme = useDarkTheme) {
                 MainAppContent(viewModel = viewModel)
             }
         }
@@ -321,12 +333,35 @@ fun MainAppContent(
                 DocumentType.OTHER -> AppAnalytics.SCREEN_PDF_VIEWER
             }
             is AppScreen.Editor -> AppAnalytics.SCREEN_PDF_EDITOR
+            is AppScreen.Organizer -> "pdf_organizer"
+            is AppScreen.RecycleBin -> "recycle_bin"
         }
         AppAnalytics.logScreenView(context, screenName)
     }
 
     BackHandler(enabled = currentScreen is AppScreen.Main && selectedNavTab != MainNavTab.FILES) {
         selectedNavTab = MainNavTab.FILES
+    }
+
+    val pendingQuickTool by viewModel.pendingQuickPdfTool.collectAsState()
+    LaunchedEffect(pendingQuickTool) {
+        when (val req = pendingQuickTool) {
+            is PdfViewModel.QuickPdfToolRequest.Organize -> {
+                viewModel.clearQuickPdfTool()
+                val source = resolveReadablePdfFile(context, req.entity)
+                if (source != null) {
+                    currentScreen = AppScreen.Organizer(source, req.entity.title)
+                } else {
+                    Toast.makeText(context, "Unable to read this PDF for organizing", Toast.LENGTH_SHORT).show()
+                }
+            }
+            is PdfViewModel.QuickPdfToolRequest.Split,
+            is PdfViewModel.QuickPdfToolRequest.Merge -> {
+                currentScreen = AppScreen.Main
+                selectedNavTab = MainNavTab.TOOLS
+            }
+            null -> Unit
+        }
     }
 
     var pendingLockEntity by remember { mutableStateOf<PdfEntity?>(null) }
@@ -423,10 +458,40 @@ fun MainAppContent(
             )
         }
 
+        is AppScreen.Organizer -> {
+            PdfOrganizerScreen(
+                sourceFile = screen.file,
+                displayName = screen.displayName,
+                viewModel = viewModel,
+                onBack = { currentScreen = AppScreen.Main }
+            )
+        }
+
+        is AppScreen.RecycleBin -> {
+            RecycleBinScreen(
+                viewModel = viewModel,
+                onBack = { currentScreen = AppScreen.Main }
+            )
+        }
+
         is AppScreen.Main -> {
+            val snackbarHostState = remember { SnackbarHostState() }
+            LaunchedEffect(viewModel) {
+                viewModel.trashUndoEvents.collect { event ->
+                    val result = snackbarHostState.showSnackbar(
+                        message = event.message,
+                        actionLabel = "UNDO",
+                        duration = SnackbarDuration.Long
+                    )
+                    if (result == SnackbarResult.ActionPerformed) {
+                        viewModel.undoTrashBatch(event.trashIds)
+                    }
+                }
+            }
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
                 contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 bottomBar = {
                     Column(
                         modifier = Modifier
@@ -473,6 +538,23 @@ fun MainAppContent(
                                     viewModel = viewModel,
                                     onNavigateToEditWithFile = { file ->
                                         currentScreen = AppScreen.Editor(file)
+                                    },
+                                    onNavigateToOrganizeWithFile = { file, name ->
+                                        currentScreen = AppScreen.Organizer(file, name)
+                                    },
+                                    onNavigateToRecycleBin = {
+                                        currentScreen = AppScreen.RecycleBin
+                                    },
+                                    onOpenDocumentFile = { file ->
+                                        val entity = PdfEntity(
+                                            path = file.absolutePath,
+                                            title = file.name,
+                                            uriString = Uri.fromFile(file).toString(),
+                                            sizeBytes = file.length(),
+                                            lastModifiedTimestamp = file.lastModified(),
+                                            folderName = "Split Pages"
+                                        )
+                                        checkAndOpenDocument(entity)
                                     }
                                 )
                             }
@@ -506,7 +588,7 @@ fun MainAppContent(
             title = { Text("Enter Document PIN", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
             text = {
                 Column {
-                    Text("This document is protected with a security PIN.", fontSize = 13.sp, color = TextSecondary)
+                    Text("This document is protected with a security PIN.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedTextField(
                         value = pinInput,
@@ -601,9 +683,9 @@ fun MainBottomNavigationBar(
     modifier: Modifier = Modifier
 ) {
     Surface(
-        color = WhiteMixSurface,
+        color = MaterialTheme.colorScheme.surface,
         shadowElevation = 4.dp,
-        border = androidx.compose.foundation.BorderStroke(0.5.dp, WhiteMixBorder),
+        border = androidx.compose.foundation.BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
         modifier = modifier
             .fillMaxWidth()
             .testTag("main_bottom_navigation_bar")
@@ -638,13 +720,16 @@ fun MainBottomNavigationBar(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(if (isSelected) BrandPrimaryContainer else Color.Transparent)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                    else Color.Transparent
+                                )
                                 .padding(horizontal = 12.dp, vertical = 2.dp)
                         ) {
                             Icon(
                                 imageVector = tab.icon,
                                 contentDescription = tab.title,
-                                tint = if (isSelected) BrandPrimary else TextSecondary,
+                                tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -656,7 +741,7 @@ fun MainBottomNavigationBar(
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isSelected) BrandPrimary else TextSecondary
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }

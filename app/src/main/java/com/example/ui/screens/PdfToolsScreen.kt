@@ -40,13 +40,19 @@ import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.RotateRight
+import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.CallMerge
 import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Compress
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,6 +61,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -86,8 +93,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ads.AdMobManager
 import com.example.analytics.AppAnalytics
+import com.example.data.local.AppearanceMode
+import com.example.data.local.PdfEntity
 import com.example.pdf.PdfToolsHelper
 import com.example.ui.components.AppUpdateToolsCard
+import com.example.ui.components.AppearanceModeDialog
 import com.example.ui.components.DocumentPinDialog
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -100,6 +110,7 @@ import com.example.ui.theme.WhiteMixCard
 import com.example.ui.theme.WhiteMixSurface
 import com.example.ui.viewmodel.PdfViewModel
 import com.example.update.AppUpdateManager
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -117,6 +128,9 @@ data class ToolItem(
 fun PdfToolsScreen(
     viewModel: PdfViewModel,
     onNavigateToEditWithFile: (File) -> Unit,
+    onNavigateToOrganizeWithFile: (File, String) -> Unit = { _, _ -> },
+    onNavigateToRecycleBin: () -> Unit = {},
+    onOpenDocumentFile: (File) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -126,12 +140,15 @@ fun PdfToolsScreen(
     val progressMessage by viewModel.progressMessage.collectAsState()
     val isRewardedAdLoading by AdMobManager.isRewardedLoadingFlow.collectAsState()
     val updateState by AppUpdateManager.state.collectAsState()
+    val appearanceMode by viewModel.appearanceMode.collectAsState()
+    val pendingQuickTool by viewModel.pendingQuickPdfTool.collectAsState()
 
     LaunchedEffect(Unit) {
         AdMobManager.preloadAds(context.applicationContext)
     }
 
     var isProUnlocked by remember { mutableStateOf(false) }
+    var showAppearanceDialog by remember { mutableStateOf(false) }
 
     var showPdfToJpgDialog by remember { mutableStateOf(false) }
     var selectedPdfForJpg by remember { mutableStateOf<File?>(null) }
@@ -145,6 +162,8 @@ fun PdfToolsScreen(
 
     var showSplitDialog by remember { mutableStateOf(false) }
     var selectedPdfForSplit by remember { mutableStateOf<File?>(null) }
+    var selectedPdfDisplayNameForSplit by remember { mutableStateOf("") }
+    var splitCompletedResult by remember { mutableStateOf<PdfViewModel.SplitResult?>(null) }
 
     var showLockDialog by remember { mutableStateOf(false) }
     var selectedUriForLock by remember { mutableStateOf<Uri?>(null) }
@@ -152,7 +171,43 @@ fun PdfToolsScreen(
     var isDocCurrentlyLocked by remember { mutableStateOf(false) }
     var currentPinForDoc by remember { mutableStateOf("") }
 
+    var showMergeDialog by remember { mutableStateOf(false) }
+    var mergeSelectedFiles by remember { mutableStateOf<List<SelectedMergePdf>>(emptyList()) }
+
     val allPdfsList by viewModel.allPdfs.collectAsState()
+    val trashedCount by viewModel.trashedCount.collectAsState()
+
+    LaunchedEffect(pendingQuickTool) {
+        when (val req = pendingQuickTool) {
+            is PdfViewModel.QuickPdfToolRequest.Split -> {
+                viewModel.clearQuickPdfTool()
+                val readable = resolveReadablePdfFile(context, req.entity)
+                if (readable != null) {
+                    selectedPdfForSplit = readable
+                    selectedPdfDisplayNameForSplit = req.entity.title
+                    showSplitDialog = true
+                } else {
+                    Toast.makeText(context, "Unable to read this PDF for splitting", Toast.LENGTH_SHORT).show()
+                }
+            }
+            is PdfViewModel.QuickPdfToolRequest.Merge -> {
+                viewModel.clearQuickPdfTool()
+                val readable = resolveReadablePdfFile(context, req.entity)
+                if (readable != null) {
+                    val item = SelectedMergePdf(
+                        id = "quick_${System.currentTimeMillis()}_${readable.name}",
+                        displayName = req.entity.title,
+                        tempFile = readable
+                    )
+                    mergeSelectedFiles = listOf(item)
+                    showMergeDialog = true
+                } else {
+                    Toast.makeText(context, "Unable to read this PDF for merging", Toast.LENGTH_SHORT).show()
+                }
+            }
+            else -> Unit
+        }
+    }
 
     val pdfPickerForLock = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -219,16 +274,69 @@ fun PdfToolsScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         uri?.let {
+            val displayName = getFileNameFromUri(context, it)
             val file = copyUriToTempFile(context, it, "split_source_${System.currentTimeMillis() % 1000}.pdf")
             if (file != null) {
                 selectedPdfForSplit = file
+                selectedPdfDisplayNameForSplit = displayName
                 showSplitDialog = true
             }
         }
     }
 
-    val toolsList = remember {
+    val pdfPickerForOrganize = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let {
+            val name = getFileNameFromUri(context, it)
+            val file = copyUriToTempFile(context, it, "organize_source_${System.currentTimeMillis()}.pdf")
+            if (file != null) {
+                onNavigateToOrganizeWithFile(file, name)
+            }
+        }
+    }
+
+    val pdfPickerForMerge = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            val stamp = System.currentTimeMillis()
+            val added = uris.mapIndexedNotNull { idx, uri ->
+                val name = getFileNameFromUri(context, uri)
+                val temp = copyUriToTempFile(context, uri, "merge_${stamp}_$idx.pdf")
+                temp?.let {
+                    SelectedMergePdf(
+                        id = "${stamp}_${idx}_${it.name}",
+                        displayName = name,
+                        tempFile = it
+                    )
+                }
+            }
+            if (added.isNotEmpty()) {
+                mergeSelectedFiles = mergeSelectedFiles + added
+                showMergeDialog = true
+            }
+        }
+    }
+
+    val toolsList = remember(trashedCount) {
         listOf(
+            ToolItem(
+                id = "merge_pdf",
+                title = "Merge PDF",
+                description = "Combine multiple PDF documents into one ordered file",
+                icon = Icons.Default.CallMerge,
+                iconColor = Color(0xFF7C3AED),
+                iconBg = Color(0xFFEDE9FE)
+            ),
+            ToolItem(
+                id = "organize_pdf",
+                title = "Organize Pages",
+                description = "Visually reorder, rotate 90°, or delete pages in a PDF",
+                icon = Icons.AutoMirrored.Filled.RotateRight,
+                iconColor = Color(0xFF0F766E),
+                iconBg = Color(0xFFCCFBF1)
+            ),
             ToolItem(
                 id = "pdf_to_jpg",
                 title = "PDF to JPG",
@@ -276,6 +384,18 @@ fun PdfToolsScreen(
                 icon = Icons.Default.Lock,
                 iconColor = BrandCrimson,
                 iconBg = Color(0xFFFEE2E2)
+            ),
+            ToolItem(
+                id = "recycle_bin",
+                title = if (trashedCount > 0) "Recycle Bin ($trashedCount)" else "Recycle Bin",
+                description = if (trashedCount > 0) {
+                    "$trashedCount deleted file${if (trashedCount == 1) "" else "s"} ready to restore (30-day safety)"
+                } else {
+                    "Recover accidentally deleted documents within 30 days"
+                },
+                icon = Icons.Default.RestoreFromTrash,
+                iconColor = BrandPrimary,
+                iconBg = Color(0xFFEFF6FF)
             )
         )
     }
@@ -283,10 +403,10 @@ fun PdfToolsScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        containerColor = WhiteMixBackground,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             Surface(
-                color = WhiteMixSurface,
+                color = MaterialTheme.colorScheme.surface,
                 shadowElevation = 1.dp
             ) {
                 Column(
@@ -324,12 +444,28 @@ fun PdfToolsScreen(
                                     style = androidx.compose.ui.text.TextStyle(
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 17.sp,
-                                        color = TextPrimary
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
                                 )
                             }
 
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { showAppearanceDialog = true },
+                                    modifier = Modifier.testTag("tools_appearance_button")
+                                ) {
+                                    val themeIcon = when (appearanceMode) {
+                                        AppearanceMode.SYSTEM -> Icons.Default.BrightnessAuto
+                                        AppearanceMode.LIGHT -> Icons.Default.LightMode
+                                        AppearanceMode.DARK -> Icons.Default.DarkMode
+                                    }
+                                    Icon(
+                                        imageVector = themeIcon,
+                                        contentDescription = "Appearance Mode",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
                                 // Rewarded Ad trigger to unlock Pro tools
                                 if (!isProUnlocked) {
                                     OutlinedButton(
@@ -417,6 +553,8 @@ fun PdfToolsScreen(
                             AppAnalytics.logToolOpened(context, tool.id)
                             when (tool.id) {
                                 "pdf_to_jpg" -> pdfPickerForJpg.launch(arrayOf("application/pdf"))
+                                "merge_pdf" -> pdfPickerForMerge.launch(arrayOf("application/pdf"))
+                                "organize_pdf" -> pdfPickerForOrganize.launch(arrayOf("application/pdf"))
                                 "edit_pdf" -> pdfPickerForEdit.launch(arrayOf("application/pdf"))
                                 "image_to_pdf" -> imagePicker.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -424,6 +562,7 @@ fun PdfToolsScreen(
                                 "compress_pdf" -> pdfPickerForCompress.launch(arrayOf("application/pdf"))
                                 "split_pdf" -> pdfPickerForSplit.launch(arrayOf("application/pdf"))
                                 "lock_pdf" -> pdfPickerForLock.launch(arrayOf("application/pdf"))
+                                "recycle_bin" -> onNavigateToRecycleBin()
                             }
                         }
                     )
@@ -496,6 +635,54 @@ fun PdfToolsScreen(
                 }
             }
         }
+    }
+
+    if (showMergeDialog) {
+        MergePdfDialog(
+            selectedFiles = mergeSelectedFiles,
+            onMoveUp = { idx ->
+                if (idx > 0 && idx < mergeSelectedFiles.size) {
+                    val list = mergeSelectedFiles.toMutableList()
+                    val item = list.removeAt(idx)
+                    list.add(idx - 1, item)
+                    mergeSelectedFiles = list
+                }
+            },
+            onMoveDown = { idx ->
+                if (idx >= 0 && idx < mergeSelectedFiles.lastIndex) {
+                    val list = mergeSelectedFiles.toMutableList()
+                    val item = list.removeAt(idx)
+                    list.add(idx + 1, item)
+                    mergeSelectedFiles = list
+                }
+            },
+            onRemove = { idx ->
+                if (idx in mergeSelectedFiles.indices) {
+                    mergeSelectedFiles = mergeSelectedFiles.toMutableList().apply { removeAt(idx) }
+                }
+            },
+            onAddMoreClick = {
+                pdfPickerForMerge.launch(arrayOf("application/pdf"))
+            },
+            onDismiss = {
+                showMergeDialog = false
+                mergeSelectedFiles = emptyList()
+            },
+            onConfirmMerge = { outputTitle ->
+                val files = mergeSelectedFiles.map { it.tempFile }
+                showMergeDialog = false
+                mergeSelectedFiles = emptyList()
+                viewModel.executeMergePdfs(
+                    context = context,
+                    pdfFiles = files,
+                    title = outputTitle
+                ) { success ->
+                    if (success) {
+                        AdMobManager.showTaskCompletionInterstitial(activity) {}
+                    }
+                }
+            }
+        )
     }
 
     // PDF to JPG Dialog
@@ -768,109 +955,57 @@ fun PdfToolsScreen(
         )
     }
 
-    // Split Dialog
+    // Lossless Split PDF Dialog
     if (showSplitDialog && selectedPdfForSplit != null) {
         val file = selectedPdfForSplit!!
-        var totalPagesCount by remember(file) {
-            mutableIntStateOf(
-                try {
-                    val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                    val r = PdfRenderer(pfd)
-                    val count = r.pageCount
-                    r.close()
-                    pfd.close()
-                    count
-                } catch (e: Exception) {
-                    1
-                }
-            )
-        }
-        var fromPageStr by remember { mutableStateOf("1") }
-        var toPageStr by remember(totalPagesCount) { mutableStateOf(minOf(totalPagesCount, 5).toString()) }
-        var splitTitle by remember { mutableStateOf("${file.nameWithoutExtension}_part") }
-
-        AlertDialog(
-            onDismissRequest = { showSplitDialog = false },
-            title = {
-                Text(
-                    text = "Split / Extract PDF",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
-                )
-            },
-            text = {
-                Column {
-                    Text(
-                        text = "File: ${file.name}",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "Total Pages: $totalPagesCount",
-                        fontSize = 12.sp,
-                        color = BrandPrimary,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = fromPageStr,
-                            onValueChange = { if (it.all { ch -> ch.isDigit() }) fromPageStr = it },
-                            label = { Text("From Page") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = toPageStr,
-                            onValueChange = { if (it.all { ch -> ch.isDigit() }) toPageStr = it },
-                            label = { Text("To Page") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
+        LosslessSplitPdfDialog(
+            sourceFile = file,
+            displayName = selectedPdfDisplayNameForSplit.ifBlank { file.name },
+            onDismiss = { showSplitDialog = false },
+            onConfirmSplit = { groups, flattenedPages, separateFiles, baseName ->
+                showSplitDialog = false
+                viewModel.executeSplitPdfLossless(
+                    context = context,
+                    sourceFile = file,
+                    groups = groups,
+                    flattenedPages = flattenedPages,
+                    separateFiles = separateFiles,
+                    title = baseName
+                ) { result ->
+                    val ok = result.createdFiles.isNotEmpty()
+                    AppAnalytics.logToolCompleted(context, "split_pdf", success = ok)
+                    if (ok) {
+                        splitCompletedResult = result
+                        if (activity != null) {
+                            AdMobManager.showTaskCompletionInterstitial(activity) {}
+                        }
                     }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = splitTitle,
-                        onValueChange = { splitTitle = it },
-                        label = { Text("Output PDF Name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val from = fromPageStr.toIntOrNull() ?: 1
-                        val to = toPageStr.toIntOrNull() ?: totalPagesCount
-                        if (from < 1 || to > totalPagesCount || from > to) {
-                            Toast.makeText(context, "Invalid page range (1 to $totalPagesCount)", Toast.LENGTH_SHORT).show()
-                            return@Button
-                        }
-                        showSplitDialog = false
-                        viewModel.executeSplitPdf(context, file, from, to, splitTitle) { success ->
-                            AppAnalytics.logToolCompleted(context, "split_pdf", success = success)
-                            if (success && activity != null) {
-                                AdMobManager.showTaskCompletionInterstitial(activity) {}
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary)
-                ) {
-                    Text("Extract Pages")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSplitDialog = false }) {
-                    Text("Cancel")
                 }
             }
+        )
+    }
+
+    splitCompletedResult?.let { result ->
+        SplitCompletedDialog(
+            createdFiles = result.createdFiles,
+            usedFallback = result.usedFallback,
+            onOpenFile = { created ->
+                splitCompletedResult = null
+                onOpenDocumentFile(created)
+            },
+            onShareFile = { created ->
+                splitCompletedResult = null
+                shareGeneratedPdf(context, created)
+            },
+            onDismiss = { splitCompletedResult = null }
+        )
+    }
+
+    if (showAppearanceDialog) {
+        AppearanceModeDialog(
+            currentMode = appearanceMode,
+            onSelectMode = { mode -> viewModel.setAppearanceMode(mode) },
+            onDismiss = { showAppearanceDialog = false }
         )
     }
 
@@ -984,6 +1119,39 @@ private fun copyUriToTempFile(context: Context, uri: Uri, fileName: String): Fil
     }
 }
 
+private fun shareGeneratedPdf(context: Context, file: File) {
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Share PDF"))
+    } catch (e: Exception) {
+        Toast.makeText(context, "Unable to share PDF: ${e.message}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+internal fun resolveReadablePdfFile(context: Context, entity: PdfEntity): File? {
+    return try {
+        val direct = if (!entity.path.startsWith("content://")) File(entity.path) else null
+        if (direct != null && direct.exists() && direct.canRead() && direct.length() > 0L) {
+            direct
+        } else {
+            val uri = Uri.parse(entity.uriString.ifBlank { entity.path })
+            val dest = File(context.cacheDir, "tool_source_${System.currentTimeMillis()}.pdf")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                java.io.FileOutputStream(dest).use { output -> input.copyTo(output) }
+            }
+            if (dest.exists() && dest.length() > 0L) dest else null
+        }
+    } catch (e: Exception) {
+        e.printStackTrace()
+        null
+    }
+}
+
 @Composable
 fun ToolGridCard(
     tool: ToolItem,
@@ -996,8 +1164,8 @@ fun ToolGridCard(
             .clickable(onClick = onClick)
             .testTag("tool_card_${tool.id}"),
         shape = RoundedCornerShape(12.dp),
-        color = WhiteMixCard,
-        border = androidx.compose.foundation.BorderStroke(1.dp, WhiteMixBorder),
+        color = MaterialTheme.colorScheme.surface,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         shadowElevation = 0.5.dp
     ) {
         Column(
@@ -1021,7 +1189,7 @@ fun ToolGridCard(
                 text = tool.title,
                 fontSize = 13.5.sp,
                 fontWeight = FontWeight.Bold,
-                color = TextPrimary,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
@@ -1029,7 +1197,7 @@ fun ToolGridCard(
             Text(
                 text = tool.description,
                 fontSize = 11.sp,
-                color = TextSecondary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 lineHeight = 14.5.sp,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
