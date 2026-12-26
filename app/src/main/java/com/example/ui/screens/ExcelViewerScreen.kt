@@ -183,7 +183,8 @@ fun ExcelViewerScreen(
     entity: PdfEntity,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    onDelete: ((PdfEntity) -> Unit)? = null
+    onDelete: ((PdfEntity) -> Unit)? = null,
+    onDeletePermanently: ((PdfEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -2264,27 +2265,21 @@ fun ExcelViewerScreen(
     }
 
     if (showDeleteConfirmDialog && onDelete != null) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirmDialog = false },
-            title = { Text("Move to Recycle Bin?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("Move \"${entity.title}\" to Recycle Bin? You can restore it within 30 days.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteConfirmDialog = false
-                        onDelete(entity)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson),
-                    modifier = Modifier.testTag("viewer_delete_confirm_button")
-                ) {
-                    Text("Move to Bin")
+        com.example.ui.components.DeleteOptionsDialog(
+            itemNames = listOf(entity.title),
+            onMoveToRecycleBin = {
+                showDeleteConfirmDialog = false
+                onDelete(entity)
+            },
+            onDeletePermanently = {
+                showDeleteConfirmDialog = false
+                if (onDeletePermanently != null) {
+                    onDeletePermanently(entity)
+                } else {
+                    onDelete(entity)
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirmDialog = false }) {
-                    Text("Cancel")
-                }
-            }
+            onDismiss = { showDeleteConfirmDialog = false }
         )
     }
 }

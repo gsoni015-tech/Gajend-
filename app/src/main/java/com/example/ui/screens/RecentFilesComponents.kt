@@ -17,10 +17,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.CallMerge
 import androidx.compose.material.icons.filled.CallSplit
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Description
@@ -35,6 +39,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -67,6 +73,7 @@ import com.example.R
 import com.example.data.local.DocumentType
 import com.example.data.local.PdfEntity
 import com.example.pdf.PdfPrintHelper
+import com.example.ui.components.DeleteOptionsDialog
 import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.DocumentPinDialog
 import com.example.ui.components.DocumentThumbnailView
@@ -86,7 +93,11 @@ import java.util.Locale
 @Composable
 internal fun RecentDocumentCard(
     entity: PdfEntity,
+    isMultiSelectMode: Boolean = false,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
+    onToggleSelect: () -> Unit = {},
+    onEnterMultiSelect: () -> Unit = {},
     onQuickPreview: () -> Unit,
     onToggleFavorite: () -> Unit,
     onShare: () -> Unit,
@@ -94,6 +105,8 @@ internal fun RecentDocumentCard(
     onSetPin: () -> Unit,
     onShowDetails: () -> Unit = {},
     onAssignLabels: () -> Unit = {},
+    onMoveToFolder: () -> Unit = {},
+    onCopyToFolder: () -> Unit = {},
     onQuickOrganize: () -> Unit = {},
     onQuickSplit: () -> Unit = {},
     onQuickMerge: () -> Unit = {},
@@ -115,12 +128,15 @@ internal fun RecentDocumentCard(
             .fillMaxWidth()
             .testTag("recent_document_card_${entity.title}")
             .combinedClickable(
-                onClick = onClick,
-                onLongClick = { menuExpanded = true }
+                onClick = { if (isMultiSelectMode) onToggleSelect() else onClick() },
+                onLongClick = { if (isMultiSelectMode) onToggleSelect() else menuExpanded = true }
             ),
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        color = if (isMultiSelectMode && isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.1f) else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (isMultiSelectMode && isSelected) 1.5.dp else 1.dp,
+            color = if (isMultiSelectMode && isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+        )
     ) {
         Row(
             modifier = Modifier
@@ -128,6 +144,20 @@ internal fun RecentDocumentCard(
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            AnimatedVisibility(visible = isMultiSelectMode) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = isSelected,
+                        onCheckedChange = { onToggleSelect() },
+                        colors = CheckboxDefaults.colors(checkedColor = BrandPrimary),
+                        modifier = Modifier
+                            .size(36.dp)
+                            .testTag("recent_checkbox_${entity.title}")
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+            }
+
             DocumentThumbnailView(
                 entity = entity,
                 width = 46.dp,
@@ -135,8 +165,8 @@ internal fun RecentDocumentCard(
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .combinedClickable(
-                        onClick = onQuickPreview,
-                        onLongClick = { menuExpanded = true }
+                        onClick = { if (isMultiSelectMode) onToggleSelect() else onQuickPreview() },
+                        onLongClick = { if (isMultiSelectMode) onToggleSelect() else menuExpanded = true }
                     )
             )
 
@@ -229,6 +259,40 @@ internal fun RecentDocumentCard(
                     onDismissRequest = { menuExpanded = false }
                 ) {
                     DropdownMenuItem(
+                        text = { Text("Select", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary) },
+                        onClick = {
+                            menuExpanded = false
+                            onEnterMultiSelect()
+                        },
+                        leadingIcon = { Icon(Icons.Default.CheckBox, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp)) },
+                        modifier = Modifier.testTag("recent_menu_select_${entity.title}")
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                    DropdownMenuItem(
+                        text = { Text("Move to Folder") },
+                        onClick = {
+                            menuExpanded = false
+                            onMoveToFolder()
+                        },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, modifier = Modifier.size(18.dp)) }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Copy to Folder") },
+                        onClick = {
+                            menuExpanded = false
+                            onCopyToFolder()
+                        },
+                        leadingIcon = { Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp)) }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Folder & Tags") },
+                        onClick = {
+                            menuExpanded = false
+                            onAssignLabels()
+                        },
+                        leadingIcon = { Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp)) }
+                    )
+                    DropdownMenuItem(
                         text = { Text("Quick Preview") },
                         onClick = {
                             menuExpanded = false
@@ -244,14 +308,6 @@ internal fun RecentDocumentCard(
                         },
                         leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(18.dp)) },
                         modifier = Modifier.testTag("recent_menu_details_${entity.title}")
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Folder & Tags") },
-                        onClick = {
-                            menuExpanded = false
-                            onAssignLabels()
-                        },
-                        leadingIcon = { Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp)) }
                     )
                     if (entity.documentType == DocumentType.PDF) {
                         HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
@@ -351,6 +407,7 @@ internal fun RecentFilesDialogs(
     onConfirmRename: (PdfEntity, String) -> Unit,
     onDismissDelete: () -> Unit,
     onConfirmDelete: (PdfEntity) -> Unit,
+    onConfirmDeletePermanently: (PdfEntity) -> Unit = {},
     onDismissPin: () -> Unit,
     onConfirmPin: (PdfEntity, String) -> Unit,
     onDismissDetails: () -> Unit = {}
@@ -424,23 +481,11 @@ internal fun RecentFilesDialogs(
     }
 
     deleteEntity?.let { entity ->
-        AlertDialog(
-            onDismissRequest = onDismissDelete,
-            title = { Text("Move to Recycle Bin?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("Move \"${entity.title}\" to Recycle Bin? You can restore it within 30 days.") },
-            confirmButton = {
-                Button(
-                    onClick = { onConfirmDelete(entity) },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson)
-                ) {
-                    Text("Move to Bin")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismissDelete) {
-                    Text("Cancel")
-                }
-            }
+        DeleteOptionsDialog(
+            itemNames = listOf(entity.title),
+            onMoveToRecycleBin = { onConfirmDelete(entity) },
+            onDeletePermanently = { onConfirmDeletePermanently(entity) },
+            onDismiss = onDismissDelete
         )
     }
 

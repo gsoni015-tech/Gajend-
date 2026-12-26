@@ -658,22 +658,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deletePdf(entity: PdfEntity) {
-        viewModelScope.launch {
-            val trashId = repository.movePdfToTrash(entity.path)
-            if (selectedPdf.value?.path == entity.path) {
-                selectedPdf.value = null
-            }
-            if (entity.path in selectedPaths.value) {
-                selectedPaths.value = selectedPaths.value - entity.path
-            }
-            if (trashId != null) {
-                _trashUndoEvents.tryEmit(
-                    TrashUndoEvent("Moved \"${entity.title}\" to Recycle Bin", listOf(trashId))
-                )
-            } else {
-                Toast.makeText(getApplication(), "Removed: ${entity.title}", Toast.LENGTH_SHORT).show()
-            }
-        }
+        deletePathsToTrash(listOf(entity.path), exitSelection = false, singleLabel = entity.title)
     }
 
     fun deleteSelected() {
@@ -682,23 +667,148 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             exitMultiSelectMode()
             return
         }
+        deletePathsToTrash(pathsToDelete, exitSelection = true)
+    }
+
+    fun deletePathsToTrash(
+        pathsToDelete: List<String>,
+        exitSelection: Boolean = false,
+        singleLabel: String? = null
+    ) {
+        if (pathsToDelete.isEmpty()) return
         viewModelScope.launch {
-            val trashIds = repository.movePdfsToTrash(pathsToDelete)
+            val outcome = repository.movePdfsToTrashWithOutcome(pathsToDelete)
             if (selectedPdf.value?.path in pathsToDelete) {
                 selectedPdf.value = null
             }
-            selectedPaths.value = emptySet()
-            isMultiSelectMode.value = false
-            val count = pathsToDelete.size
-            val msg = if (count == 1) {
-                "Moved 1 file to Recycle Bin"
-            } else {
-                "Moved $count files to Recycle Bin"
+            selectedPaths.value = selectedPaths.value - pathsToDelete.toSet()
+            if (exitSelection) {
+                isMultiSelectMode.value = false
             }
-            if (trashIds.isNotEmpty()) {
-                _trashUndoEvents.tryEmit(TrashUndoEvent(msg, trashIds))
-            } else {
+
+            if (outcome.removedCount > 0) {
+                val msg = if (outcome.removedCount == 1 && singleLabel != null) {
+                    "Moved \"$singleLabel\" to Recycle Bin"
+                } else if (outcome.removedCount == 1) {
+                    "Moved 1 file to Recycle Bin"
+                } else {
+                    "Moved ${outcome.removedCount} files to Recycle Bin"
+                }
+                if (outcome.trashedIds.isNotEmpty()) {
+                    _trashUndoEvents.tryEmit(TrashUndoEvent(msg, outcome.trashedIds))
+                } else {
+                    Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+            if (outcome.failedTitles.isNotEmpty()) {
+                val failedMsg = if (outcome.failedTitles.size == 1) {
+                    "Could not delete \"${outcome.failedTitles.first()}\". Try Delete Permanently or check storage access."
+                } else {
+                    "Could not delete ${outcome.failedTitles.size} protected file(s). Try Delete Permanently or check storage access."
+                }
+                Toast.makeText(getApplication(), failedMsg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun permanentlyDeletePdf(entity: PdfEntity) {
+        permanentlyDeletePaths(listOf(entity.path), exitSelection = false, singleLabel = entity.title)
+    }
+
+    fun permanentlyDeleteSelected() {
+        val pathsToDelete = selectedPaths.value.toList()
+        if (pathsToDelete.isEmpty()) {
+            exitMultiSelectMode()
+            return
+        }
+        permanentlyDeletePaths(pathsToDelete, exitSelection = true)
+    }
+
+    fun permanentlyDeletePaths(
+        pathsToDelete: List<String>,
+        exitSelection: Boolean = false,
+        singleLabel: String? = null
+    ) {
+        if (pathsToDelete.isEmpty()) return
+        viewModelScope.launch {
+            val outcome = repository.permanentlyDeletePdfs(pathsToDelete)
+            if (selectedPdf.value?.path in pathsToDelete) {
+                selectedPdf.value = null
+            }
+            selectedPaths.value = selectedPaths.value - pathsToDelete.toSet()
+            if (exitSelection) {
+                isMultiSelectMode.value = false
+            }
+
+            if (outcome.removedCount > 0) {
+                val msg = if (outcome.removedCount == 1 && singleLabel != null) {
+                    "Permanently deleted \"$singleLabel\""
+                } else if (outcome.removedCount == 1) {
+                    "Permanently deleted 1 file"
+                } else {
+                    "Permanently deleted ${outcome.removedCount} files"
+                }
                 Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+            }
+            if (outcome.failedTitles.isNotEmpty()) {
+                val failedMsg = if (outcome.failedTitles.size == 1) {
+                    "Android blocked deleting \"${outcome.failedTitles.first()}\". Grant All Files Access or delete from file manager."
+                } else {
+                    "Could not delete ${outcome.failedTitles.size} file(s). Grant All Files Access in Settings."
+                }
+                Toast.makeText(getApplication(), failedMsg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun moveDocumentsToFolder(
+        paths: Collection<String>,
+        targetFolderId: String?,
+        targetFolderName: String?,
+        exitSelection: Boolean = true
+    ) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            repository.setDocumentsFolder(paths, targetFolderId)
+            if (exitSelection) {
+                exitMultiSelectMode()
+            }
+            val destLabel = targetFolderName?.takeIf { it.isNotBlank() } ?: "Unfiled"
+            val count = paths.size
+            Toast.makeText(
+                getApplication(),
+                if (count == 1) "Moved 1 file to $destLabel" else "Moved $count files to $destLabel",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun copyDocumentsToFolder(
+        paths: Collection<String>,
+        targetFolderId: String?,
+        targetFolderName: String?,
+        exitSelection: Boolean = true
+    ) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            isProcessing.value = true
+            progressMessage.value = "Copying ${paths.size} file${if (paths.size == 1) "" else "s"}..."
+            try {
+                val copied = repository.copyDocumentsToFolder(paths, targetFolderId, targetFolderName)
+                if (exitSelection) {
+                    exitMultiSelectMode()
+                }
+                val destLabel = targetFolderName?.takeIf { it.isNotBlank() } ?: "Unfiled"
+                val msg = if (copied == 0) {
+                    "Could not copy selected file(s)"
+                } else if (copied == 1) {
+                    "Copied 1 file to $destLabel"
+                } else {
+                    "Copied $copied files to $destLabel"
+                }
+                Toast.makeText(getApplication(), msg, Toast.LENGTH_SHORT).show()
+            } finally {
+                isProcessing.value = false
             }
         }
     }

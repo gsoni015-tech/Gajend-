@@ -57,6 +57,9 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bookmarks
@@ -69,8 +72,11 @@ import androidx.compose.material.icons.filled.SortByAlpha
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.ViewList
 import com.example.ui.components.AllSavedBookmarksDialog
+import com.example.ui.components.DeleteOptionsDialog
 import com.example.ui.components.DocumentThumbnailView
 import com.example.ui.components.DocumentQuickPreviewBottomSheet
+import com.example.ui.components.FolderTransferMode
+import com.example.ui.components.MoveOrCopyFolderSheet
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.CallMerge
@@ -361,6 +367,8 @@ fun FileListScreen(
     var showManageLabelsDialog by remember { mutableStateOf(false) }
     var assignLabelsForEntity by remember { mutableStateOf<PdfEntity?>(null) }
     var showBulkAssignLabelsSheet by remember { mutableStateOf(false) }
+    var transferMode by remember { mutableStateOf<FolderTransferMode?>(null) }
+    var transferPaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var showSortSheet by remember { mutableStateOf(false) }
     var showAllBookmarksDialog by remember { mutableStateOf(false) }
     var previewEntityForSheet by remember { mutableStateOf<PdfEntity?>(null) }
@@ -417,6 +425,18 @@ fun FileListScreen(
     val onToggleSelectAction = remember(viewModel) { { entity: PdfEntity -> viewModel.toggleSelection(entity.path) } }
     val onEnterMultiSelectAction = remember(viewModel) { { entity: PdfEntity -> viewModel.enterMultiSelectMode(entity.path) } }
     val onAssignLabelsAction = remember { { entity: PdfEntity -> assignLabelsForEntity = entity } }
+    val onMoveToFolderAction = remember {
+        { entity: PdfEntity ->
+            transferPaths = listOf(entity.path)
+            transferMode = FolderTransferMode.MOVE
+        }
+    }
+    val onCopyToFolderAction = remember {
+        { entity: PdfEntity ->
+            transferPaths = listOf(entity.path)
+            transferMode = FolderTransferMode.COPY
+        }
+    }
     val onQuickOrganizeAction = remember(viewModel) { { entity: PdfEntity -> viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Organize(entity)) } }
     val onQuickSplitAction = remember(viewModel) { { entity: PdfEntity -> viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Split(entity)) } }
     val onQuickMergeAction = remember(viewModel) { { entity: PdfEntity -> viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Merge(entity)) } }
@@ -459,43 +479,41 @@ fun FileListScreen(
                             if (isMultiSelectMode) {
                                 val visiblePaths = remember(displayedItems) { displayedItems.map { it.path } }
                                 val allVisibleSelected = visiblePaths.isNotEmpty() && visiblePaths.all { it in selectedPaths }
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(52.dp)
-                                        .background(BrandPrimary.copy(alpha = 0.08f))
-                                        .padding(horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
                                 ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        IconButton(
-                                            onClick = { viewModel.exitMultiSelectMode() },
-                                            modifier = Modifier
-                                                .size(48.dp)
-                                                .testTag("exit_multi_select_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Close,
-                                                contentDescription = "Cancel Selection",
-                                                tint = TextPrimary,
-                                                modifier = Modifier.size(22.dp)
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .padding(horizontal = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            IconButton(
+                                                onClick = { viewModel.exitMultiSelectMode() },
+                                                modifier = Modifier.testTag("exit_multi_select_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Close,
+                                                    contentDescription = "Cancel Selection",
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = if (selectedPaths.isEmpty()) "Select files" else "${selectedPaths.size} selected",
+                                                style = TextStyle(
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontSize = 15.sp,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
                                             )
                                         }
-                                        Text(
-                                            text = if (selectedPaths.isEmpty()) "Select files" else "${selectedPaths.size} selected",
-                                            style = TextStyle(
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 16.sp,
-                                                color = TextPrimary
-                                            )
-                                        )
-                                    }
 
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             modifier = Modifier
@@ -503,7 +521,7 @@ fun FileListScreen(
                                                 .clickable(enabled = visiblePaths.isNotEmpty()) {
                                                     viewModel.toggleSelectAll(visiblePaths)
                                                 }
-                                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                                                .padding(horizontal = 10.dp, vertical = 6.dp)
                                                 .testTag("select_all_checkbox")
                                         ) {
                                             Checkbox(
@@ -518,34 +536,154 @@ fun FileListScreen(
                                                 text = "All",
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = if (visiblePaths.isNotEmpty()) TextPrimary else TextTertiary
+                                                color = if (visiblePaths.isNotEmpty()) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
+                                    }
 
-                                        IconButton(
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        val hasSelection = selectedPaths.isNotEmpty()
+                                        Surface(
                                             onClick = {
-                                                if (selectedPaths.isNotEmpty()) {
+                                                if (hasSelection) {
+                                                    transferPaths = selectedPaths.toList()
+                                                    transferMode = FolderTransferMode.MOVE
+                                                }
+                                            },
+                                            enabled = hasSelection,
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (hasSelection) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                            modifier = Modifier.testTag("bulk_move_folder_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Filled.DriveFileMove,
+                                                    contentDescription = "Move to Folder",
+                                                    tint = if (hasSelection) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Text(
+                                                    text = "Move",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (hasSelection) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                                )
+                                            }
+                                        }
+
+                                        Surface(
+                                            onClick = {
+                                                if (hasSelection) {
+                                                    transferPaths = selectedPaths.toList()
+                                                    transferMode = FolderTransferMode.COPY
+                                                }
+                                            },
+                                            enabled = hasSelection,
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (hasSelection) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                            modifier = Modifier.testTag("bulk_copy_folder_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.ContentCopy,
+                                                    contentDescription = "Copy to Folder",
+                                                    tint = if (hasSelection) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Text(
+                                                    text = "Copy",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (hasSelection) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                                )
+                                            }
+                                        }
+
+                                        Surface(
+                                            onClick = {
+                                                if (hasSelection) {
+                                                    val entities = displayedItems.filter { it.path in selectedPaths }
+                                                    shareMultipleDocuments(context, entities)
+                                                }
+                                            },
+                                            enabled = hasSelection,
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (hasSelection) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                            modifier = Modifier.testTag("bulk_share_selected_button")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Share,
+                                                    contentDescription = "Share Selected",
+                                                    tint = if (hasSelection) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Text(
+                                                    text = "Share",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (hasSelection) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                                )
+                                            }
+                                        }
+
+                                        Surface(
+                                            onClick = {
+                                                if (hasSelection) {
                                                     showBulkAssignLabelsSheet = true
                                                 }
                                             },
-                                            enabled = selectedPaths.isNotEmpty(),
+                                            enabled = hasSelection,
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (hasSelection) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                                             modifier = Modifier.testTag("bulk_assign_folder_button")
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Folder,
-                                                contentDescription = "Assign Folder or Tags",
-                                                tint = if (selectedPaths.isNotEmpty()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                                                modifier = Modifier.size(20.dp)
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Folder,
+                                                    contentDescription = "Tags",
+                                                    tint = if (hasSelection) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Text(
+                                                    text = "Tags",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = if (hasSelection) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                                )
+                                            }
                                         }
 
                                         Button(
                                             onClick = {
-                                                if (selectedPaths.isNotEmpty()) {
+                                                if (hasSelection) {
                                                     showMultiDeleteConfirmDialog = true
                                                 }
                                             },
-                                            enabled = selectedPaths.isNotEmpty(),
+                                            enabled = hasSelection,
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = BrandCrimson,
                                                 contentColor = Color.White,
@@ -561,7 +699,7 @@ fun FileListScreen(
                                             Icon(
                                                 imageVector = Icons.Default.Delete,
                                                 contentDescription = "Delete Selected",
-                                                modifier = Modifier.size(16.dp)
+                                                modifier = Modifier.size(15.dp)
                                             )
                                             Spacer(modifier = Modifier.width(4.dp))
                                             Text(
@@ -571,6 +709,7 @@ fun FileListScreen(
                                             )
                                         }
                                     }
+                                    Spacer(modifier = Modifier.height(4.dp))
                                 }
                             } else {
                                 Row(
@@ -976,6 +1115,8 @@ fun FileListScreen(
                                     onSetPin = onSetPinAction,
                                     onShowDetails = onShowDetailsAction,
                                     onAssignLabels = onAssignLabelsAction,
+                                    onMoveToFolder = onMoveToFolderAction,
+                                    onCopyToFolder = onCopyToFolderAction,
                                     onQuickOrganize = onQuickOrganizeAction,
                                     onQuickSplit = onQuickSplitAction,
                                     onQuickMerge = onQuickMergeAction,
@@ -1018,6 +1159,8 @@ fun FileListScreen(
                                     onSetPin = onSetPinAction,
                                     onShowDetails = onShowDetailsAction,
                                     onAssignLabels = onAssignLabelsAction,
+                                    onMoveToFolder = onMoveToFolderAction,
+                                    onCopyToFolder = onCopyToFolderAction,
                                     onQuickOrganize = onQuickOrganizeAction,
                                     onQuickSplit = onQuickSplitAction,
                                     onQuickMerge = onQuickMergeAction,
@@ -1076,83 +1219,63 @@ fun FileListScreen(
     }
 
     showDeleteConfirmFor?.let { entity ->
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirmFor = null },
-            title = { Text("Move to Recycle Bin?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("Move \"${entity.title}\" to Recycle Bin? You can restore it within 30 days.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.deletePdf(entity)
-                        showDeleteConfirmFor = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson)
-                ) {
-                    Text("Move to Bin")
-                }
+        DeleteOptionsDialog(
+            itemNames = listOf(entity.title),
+            onMoveToRecycleBin = {
+                showDeleteConfirmFor = null
+                viewModel.deletePdf(entity)
             },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirmFor = null }) {
-                    Text("Cancel")
-                }
-            }
+            onDeletePermanently = {
+                showDeleteConfirmFor = null
+                viewModel.permanentlyDeletePdf(entity)
+            },
+            onDismiss = { showDeleteConfirmFor = null }
         )
     }
 
     if (showMultiDeleteConfirmDialog && selectedPaths.isNotEmpty()) {
-        val count = selectedPaths.size
         val selectedNames = displayedItems
             .filter { it.path in selectedPaths }
             .map { it.title }
             .ifEmpty { selectedPaths.map { File(it).name } }
-        val previewList = selectedNames.take(3).joinToString("\n") { "• $it" }
-        val extraCount = (count - 3).coerceAtLeast(0)
-        val extraLine = if (extraCount > 0) "\n...and $extraCount more" else ""
-        AlertDialog(
-            onDismissRequest = { showMultiDeleteConfirmDialog = false },
-            title = {
-                Text(
-                    text = "Move $count Document${if (count > 1) "s" else ""} to Bin?",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
+        DeleteOptionsDialog(
+            itemNames = selectedNames,
+            onMoveToRecycleBin = {
+                showMultiDeleteConfirmDialog = false
+                viewModel.deleteSelected()
             },
-            text = {
-                Column {
-                    Text(
-                        text = "Move $count selected file${if (count > 1) "s" else ""} to Recycle Bin? You can restore them within 30 days.",
-                        fontSize = 13.sp,
-                        color = TextSecondary
-                    )
-                    if (previewList.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = previewList + extraLine,
-                            fontSize = 12.sp,
-                            color = TextPrimary,
-                            lineHeight = 16.sp
-                        )
-                    }
-                }
+            onDeletePermanently = {
+                showMultiDeleteConfirmDialog = false
+                viewModel.permanentlyDeleteSelected()
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showMultiDeleteConfirmDialog = false
-                        viewModel.deleteSelected()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson),
-                    modifier = Modifier.testTag("confirm_multi_delete_button")
-                ) {
-                    Text("Move to Bin ($count)")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showMultiDeleteConfirmDialog = false }) {
-                    Text("Cancel")
-                }
-            }
+            onDismiss = { showMultiDeleteConfirmDialog = false }
         )
+    }
+
+    transferMode?.let { activeMode ->
+        if (transferPaths.isNotEmpty()) {
+            MoveOrCopyFolderSheet(
+                mode = activeMode,
+                selectedCount = transferPaths.size,
+                folders = customFolders,
+                folderCounts = folderCounts,
+                onCreateFolder = { name, color -> viewModel.createFolder(name, color) },
+                onConfirm = { targetFolderId, targetFolderName ->
+                    val pathsToProcess = transferPaths
+                    transferMode = null
+                    transferPaths = emptyList()
+                    if (activeMode == FolderTransferMode.MOVE) {
+                        viewModel.moveDocumentsToFolder(pathsToProcess, targetFolderId, targetFolderName, exitSelection = true)
+                    } else {
+                        viewModel.copyDocumentsToFolder(pathsToProcess, targetFolderId, targetFolderName, exitSelection = true)
+                    }
+                },
+                onDismiss = {
+                    transferMode = null
+                    transferPaths = emptyList()
+                }
+            )
+        }
     }
 
     showPinDialogFor?.let { entity ->
@@ -1526,6 +1649,8 @@ fun DocumentItemCard(
     onSetPin: (PdfEntity) -> Unit,
     onShowDetails: (PdfEntity) -> Unit = {},
     onAssignLabels: (PdfEntity) -> Unit = {},
+    onMoveToFolder: (PdfEntity) -> Unit = {},
+    onCopyToFolder: (PdfEntity) -> Unit = {},
     onQuickOrganize: (PdfEntity) -> Unit = {},
     onQuickSplit: (PdfEntity) -> Unit = {},
     onQuickMerge: (PdfEntity) -> Unit = {},
@@ -1747,6 +1872,43 @@ fun DocumentItemCard(
                             onDismissRequest = { menuExpanded = false }
                         ) {
                             DropdownMenuItem(
+                                text = { Text("Select", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onEnterMultiSelect(entity)
+                                },
+                                leadingIcon = { Icon(Icons.Default.CheckBox, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp)) },
+                                modifier = Modifier.testTag("menu_select_${entity.title}")
+                            )
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                            DropdownMenuItem(
+                                text = { Text("Move to Folder") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onMoveToFolder(entity)
+                                },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, modifier = Modifier.size(18.dp)) },
+                                modifier = Modifier.testTag("menu_move_folder_${entity.title}")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Copy to Folder") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCopyToFolder(entity)
+                                },
+                                leadingIcon = { Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp)) },
+                                modifier = Modifier.testTag("menu_copy_folder_${entity.title}")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Folder & Tags") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onAssignLabels(entity)
+                                },
+                                leadingIcon = { Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp)) },
+                                modifier = Modifier.testTag("menu_folder_tags_${entity.title}")
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Quick Preview") },
                                 onClick = {
                                     menuExpanded = false
@@ -1762,15 +1924,6 @@ fun DocumentItemCard(
                                 },
                                 leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(18.dp)) },
                                 modifier = Modifier.testTag("menu_details_${entity.title}")
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Folder & Tags") },
-                                onClick = {
-                                    menuExpanded = false
-                                    onAssignLabels(entity)
-                                },
-                                leadingIcon = { Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp)) },
-                                modifier = Modifier.testTag("menu_folder_tags_${entity.title}")
                             )
                             if (entity.documentType == DocumentType.PDF) {
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
@@ -1836,15 +1989,7 @@ fun DocumentItemCard(
                                 },
                                 leadingIcon = { Icon(Icons.Default.Lock, null, modifier = Modifier.size(18.dp)) }
                             )
-                            DropdownMenuItem(
-                                text = { Text("Delete Multiple", color = BrandCrimson) },
-                                onClick = {
-                                    menuExpanded = false
-                                    onEnterMultiSelect(entity)
-                                },
-                                leadingIcon = { Icon(Icons.Default.CheckBox, null, tint = BrandCrimson, modifier = Modifier.size(18.dp)) },
-                                modifier = Modifier.testTag("menu_delete_multiple_${entity.title}")
-                            )
+
                             DropdownMenuItem(
                                 text = { Text("Delete", color = BrandCrimson) },
                                 onClick = {
@@ -1882,6 +2027,8 @@ fun DocumentGridItemCard(
     onSetPin: (PdfEntity) -> Unit,
     onShowDetails: (PdfEntity) -> Unit = {},
     onAssignLabels: (PdfEntity) -> Unit = {},
+    onMoveToFolder: (PdfEntity) -> Unit = {},
+    onCopyToFolder: (PdfEntity) -> Unit = {},
     onQuickOrganize: (PdfEntity) -> Unit = {},
     onQuickSplit: (PdfEntity) -> Unit = {},
     onQuickMerge: (PdfEntity) -> Unit = {},
@@ -2024,6 +2171,40 @@ fun DocumentGridItemCard(
                                     onDismissRequest = { menuExpanded = false }
                                 ) {
                                     DropdownMenuItem(
+                                        text = { Text("Select", fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onEnterMultiSelect(entity)
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.CheckBox, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp)) },
+                                        modifier = Modifier.testTag("grid_menu_select_${entity.title}")
+                                    )
+                                    HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                                    DropdownMenuItem(
+                                        text = { Text("Move to Folder") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onMoveToFolder(entity)
+                                        },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, modifier = Modifier.size(18.dp)) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Copy to Folder") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onCopyToFolder(entity)
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(18.dp)) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Folder & Tags") },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onAssignLabels(entity)
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp)) }
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("Quick Preview") },
                                         onClick = {
                                             menuExpanded = false
@@ -2039,14 +2220,6 @@ fun DocumentGridItemCard(
                                         },
                                         leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(18.dp)) },
                                         modifier = Modifier.testTag("grid_menu_details_${entity.title}")
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Folder & Tags") },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onAssignLabels(entity)
-                                        },
-                                        leadingIcon = { Icon(Icons.Default.Folder, null, modifier = Modifier.size(18.dp)) }
                                     )
                                     if (entity.documentType == DocumentType.PDF) {
                                         HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
@@ -2099,15 +2272,7 @@ fun DocumentGridItemCard(
                                         },
                                         leadingIcon = { Icon(Icons.Default.Lock, null, modifier = Modifier.size(18.dp)) }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Delete Multiple", color = BrandCrimson) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onEnterMultiSelect(entity)
-                                        },
-                                        leadingIcon = { Icon(Icons.Default.CheckBox, null, tint = BrandCrimson, modifier = Modifier.size(18.dp)) },
-                                        modifier = Modifier.testTag("grid_menu_delete_multiple_${entity.title}")
-                                    )
+
                                     DropdownMenuItem(
                                         text = { Text("Delete", color = BrandCrimson) },
                                         onClick = {
@@ -2142,22 +2307,61 @@ private val SUPPORTED_DOCUMENT_MIME_TYPES = arrayOf(
 )
 
 private fun shareDocument(context: Context, entity: PdfEntity) {
+    shareMultipleDocuments(context, listOf(entity))
+}
+
+internal fun shareMultipleDocuments(context: Context, entities: List<PdfEntity>) {
+    if (entities.isEmpty()) return
     try {
-        val file = File(entity.path)
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = when (entity.documentType) {
-                DocumentType.PDF -> "application/pdf"
-                DocumentType.WORD -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                DocumentType.EXCEL -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                DocumentType.PPT -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                DocumentType.TEXT -> "text/plain"
-                DocumentType.OTHER -> "*/*"
+        val uris = ArrayList<Uri>()
+        for (entity in entities) {
+            val file = File(entity.path)
+            val uri = if (file.exists()) {
+                FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+            } else if (entity.uriString.startsWith("content://")) {
+                Uri.parse(entity.uriString)
+            } else {
+                null
             }
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (uri != null) uris.add(uri)
         }
-        context.startActivity(Intent.createChooser(shareIntent, "Share Document"))
+        if (uris.isEmpty()) return
+
+        val intent = if (uris.size == 1) {
+            val first = entities.first()
+            Intent(Intent.ACTION_SEND).apply {
+                type = when (first.documentType) {
+                    DocumentType.PDF -> "application/pdf"
+                    DocumentType.WORD -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    DocumentType.EXCEL -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    DocumentType.PPT -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                    DocumentType.TEXT -> "text/plain"
+                    DocumentType.OTHER -> "*/*"
+                }
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            val allSameType = entities.map { it.documentType }.distinct().size == 1
+            val mimeType = if (allSameType) {
+                when (entities.first().documentType) {
+                    DocumentType.PDF -> "application/pdf"
+                    DocumentType.WORD -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    DocumentType.EXCEL -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    DocumentType.PPT -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                    DocumentType.TEXT -> "text/plain"
+                    DocumentType.OTHER -> "*/*"
+                }
+            } else {
+                "*/*"
+            }
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mimeType
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        context.startActivity(Intent.createChooser(intent, if (uris.size == 1) "Share Document" else "Share ${uris.size} Documents"))
     } catch (e: Exception) {
         e.printStackTrace()
     }

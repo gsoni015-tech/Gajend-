@@ -28,6 +28,12 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 
+data class DeleteOutcome(
+    val removedCount: Int,
+    val trashedIds: List<String> = emptyList(),
+    val failedTitles: List<String> = emptyList()
+)
+
 class PdfRepository(private val context: Context) {
     private val dao: PdfDao = PdfDatabase.getInstance(context).pdfDao()
     private val scanMutex = Mutex()
@@ -958,46 +964,38 @@ class PdfRepository(private val context: Context) {
     }
 
     suspend fun movePdfToTrash(path: String): String? = withContext(Dispatchers.IO) {
-        movePdfsToTrash(listOf(path)).firstOrNull()
+        movePdfsToTrashWithOutcome(listOf(path)).trashedIds.firstOrNull()
     }
 
     suspend fun movePdfsToTrash(paths: List<String>): List<String> = withContext(Dispatchers.IO) {
-        if (paths.isEmpty()) return@withContext emptyList()
+        movePdfsToTrashWithOutcome(paths).trashedIds
+    }
+
+    suspend fun movePdfsToTrashWithOutcome(paths: List<String>): DeleteOutcome = withContext(Dispatchers.IO) {
+        if (paths.isEmpty()) return@withContext DeleteOutcome(0)
         val allByPath = dao.getAllPdfsList().associateBy { it.path }
         val now = System.currentTimeMillis()
         val createdTrashIds = mutableListOf<String>()
         val deletedFromLibrary = mutableListOf<String>()
+        val failedTitles = mutableListOf<String>()
 
         recycleBinDir.mkdirs()
 
-        for (path in paths) {
+        for (path in paths.distinct()) {
             val existing = allByPath[path] ?: dao.getPdfByPath(path) ?: continue
+            val isMissingOnDisk = !path.startsWith("content://") && !File(path).exists()
+            if (isMissingOnDisk) {
+                deletedFromLibrary.add(path)
+                continue
+            }
+
             val trashId = UUID.randomUUID().toString()
             val safeName = existing.title.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "document.pdf" }
             val destFile = File(recycleBinDir, "${trashId}_$safeName")
 
-            val copied = try {
-                if (path.startsWith("content://")) {
-                    context.contentResolver.openInputStream(Uri.parse(path))?.use { input ->
-                        FileOutputStream(destFile).use { output -> input.copyTo(output) }
-                        true
-                    } ?: false
-                } else {
-                    val srcFile = File(path)
-                    if (srcFile.exists() && srcFile.canRead()) {
-                        srcFile.inputStream().use { input ->
-                            FileOutputStream(destFile).use { output -> input.copyTo(output) }
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-            } catch (_: Exception) {
-                false
-            }
+            val copied = copySourceToFile(path, existing.uriString, destFile)
 
-            if (copied && destFile.exists() && destFile.length() > 0L) {
+            if (copied && destFile.exists()) {
                 val trashed = TrashedPdfEntity(
                     trashId = trashId,
                     originalPath = existing.path,
@@ -1017,24 +1015,76 @@ class PdfRepository(private val context: Context) {
                     expiresAtTimestamp = now + TRASH_RETENTION_MS
                 )
                 dao.insertTrashedPdf(trashed)
-                createdTrashIds.add(trashId)
-                // Only remove the original once the private backup succeeded
-                deletePhysicalFiles(listOf(path))
-                deletedFromLibrary.add(path)
+                val removedOriginal = deletePhysicalFileSmart(path, existing.uriString)
+                if (removedOriginal) {
+                    createdTrashIds.add(trashId)
+                    deletedFromLibrary.add(path)
+                } else {
+                    // Roll back the private backup if the original file is strictly protected by Android
+                    try { if (destFile.exists()) destFile.delete() } catch (_: Exception) {}
+                    dao.deleteTrashedById(trashId)
+                    failedTitles.add(existing.title)
+                }
             } else {
                 try { if (destFile.exists()) destFile.delete() } catch (_: Exception) {}
-                // If original file was already missing on disk, just drop the stale DB row
-                val missingOnDisk = !path.startsWith("content://") && !File(path).exists()
-                if (missingOnDisk) {
+                // If original cannot be backed up into Trash (e.g. expired content URI), try deleting directly only if already missing
+                failedTitles.add(existing.title)
+            }
+        }
+
+        cleanupDeletedLibraryRows(deletedFromLibrary, allByPath)
+        DeleteOutcome(
+            removedCount = deletedFromLibrary.size,
+            trashedIds = createdTrashIds,
+            failedTitles = failedTitles
+        )
+    }
+
+    suspend fun permanentlyDeletePdfs(paths: List<String>): DeleteOutcome = withContext(Dispatchers.IO) {
+        if (paths.isEmpty()) return@withContext DeleteOutcome(0)
+        val allByPath = dao.getAllPdfsList().associateBy { it.path }
+        val deletedFromLibrary = mutableListOf<String>()
+        val failedTitles = mutableListOf<String>()
+
+        for (path in paths.distinct()) {
+            val existing = allByPath[path] ?: dao.getPdfByPath(path)
+            val title = existing?.title ?: File(path).name
+            val uriString = existing?.uriString
+            val removed = deletePhysicalFileSmart(path, uriString)
+            if (removed) {
+                deletedFromLibrary.add(path)
+            } else {
+                // If it's a stale content:// entry whose stream can no longer be read, remove stale index row
+                val isUnreadableContentUri = path.startsWith("content://") && !canOpenContentUri(path)
+                if (isUnreadableContentUri) {
                     deletedFromLibrary.add(path)
+                } else {
+                    failedTitles.add(title)
                 }
             }
         }
 
-        deletedFromLibrary.chunked(500).forEach { chunk ->
+        cleanupDeletedLibraryRows(deletedFromLibrary, allByPath)
+        DeleteOutcome(
+            removedCount = deletedFromLibrary.size,
+            trashedIds = emptyList(),
+            failedTitles = failedTitles
+        )
+    }
+
+    private suspend fun cleanupDeletedLibraryRows(
+        deletedPaths: List<String>,
+        allByPath: Map<String, PdfEntity>
+    ) {
+        if (deletedPaths.isEmpty()) return
+        deletedPaths.chunked(500).forEach { chunk ->
             dao.deletePdfsByPaths(chunk)
         }
-        deletedFromLibrary.forEach { p ->
+        deletedPaths.forEach { p ->
+            try {
+                dao.deleteDocumentFolderLink(p)
+                dao.deleteAllTagLinksForDocument(p)
+            } catch (_: Exception) {}
             val entity = allByPath[p]
             PdfFastCacheManager.evictByPath(
                 context = context,
@@ -1043,7 +1093,45 @@ class PdfRepository(private val context: Context) {
                 sizeBytes = entity?.sizeBytes ?: 0L
             )
         }
-        createdTrashIds
+    }
+
+    private fun copySourceToFile(path: String, uriString: String?, destFile: File): Boolean {
+        return try {
+            when {
+                path.startsWith("content://") -> {
+                    context.contentResolver.openInputStream(Uri.parse(path))?.use { input ->
+                        FileOutputStream(destFile).use { output -> input.copyTo(output) }
+                        true
+                    } ?: false
+                }
+                else -> {
+                    val srcFile = File(path)
+                    if (srcFile.exists() && srcFile.canRead()) {
+                        srcFile.inputStream().use { input ->
+                            FileOutputStream(destFile).use { output -> input.copyTo(output) }
+                        }
+                        true
+                    } else if (!uriString.isNullOrBlank() && uriString.startsWith("content://")) {
+                        context.contentResolver.openInputStream(Uri.parse(uriString))?.use { input ->
+                            FileOutputStream(destFile).use { output -> input.copyTo(output) }
+                            true
+                        } ?: false
+                    } else {
+                        false
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun canOpenContentUri(uriString: String): Boolean {
+        return try {
+            context.contentResolver.openInputStream(Uri.parse(uriString))?.use { true } ?: false
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun uniqueDestinationFile(dir: File, desiredName: String): File {
@@ -1163,18 +1251,76 @@ class PdfRepository(private val context: Context) {
         movePdfsToTrash(paths)
     }
 
-    private fun deletePhysicalFiles(paths: List<String>) {
-        for (path in paths) {
+    private fun deletePhysicalFileSmart(path: String, uriString: String?): Boolean {
+        if (path.startsWith("content://")) {
+            val uri = Uri.parse(path)
+            return try {
+                if (DocumentsContract.isDocumentUri(context, uri)) {
+                    if (DocumentsContract.deleteDocument(context.contentResolver, uri)) return true
+                }
+                context.contentResolver.delete(uri, null, null) > 0
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val file = File(path)
+        if (!file.exists()) {
+            // Also remove any lingering MediaStore index row
+            tryDeleteViaMediaStore(path)
+            return true
+        }
+
+        // Strategy 1: Direct File.delete()
+        try {
+            if (file.delete() || !file.exists()) {
+                tryDeleteViaMediaStore(path)
+                return true
+            }
+        } catch (_: Exception) {}
+
+        // Strategy 2: Delete via stored content:// URI if present
+        if (!uriString.isNullOrBlank() && uriString.startsWith("content://")) {
             try {
-                if (path.startsWith("content://")) {
-                    context.contentResolver.delete(Uri.parse(path), null, null)
-                } else {
-                    val file = File(path)
-                    if (file.exists()) {
-                        file.delete()
+                val uri = Uri.parse(uriString)
+                if (DocumentsContract.isDocumentUri(context, uri)) {
+                    if (DocumentsContract.deleteDocument(context.contentResolver, uri) || !file.exists()) {
+                        return true
                     }
                 }
+                if (context.contentResolver.delete(uri, null, null) > 0 || !file.exists()) {
+                    return true
+                }
             } catch (_: Exception) {}
+        }
+
+        // Strategy 3: Query MediaStore by exact DATA path and delete through ContentResolver
+        if (tryDeleteViaMediaStore(path) || !file.exists()) {
+            return true
+        }
+
+        return !file.exists()
+    }
+
+    private fun tryDeleteViaMediaStore(absolutePath: String): Boolean {
+        return try {
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            } else {
+                MediaStore.Files.getContentUri("external")
+            }
+            val projection = arrayOf(MediaStore.Files.FileColumns._ID)
+            val selection = "${MediaStore.Files.FileColumns.DATA} = ?"
+            context.contentResolver.query(collection, projection, selection, arrayOf(absolutePath), null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID))
+                    val itemUri = ContentUris.withAppendedId(collection, id)
+                    return context.contentResolver.delete(itemUri, null, null) > 0
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -1277,6 +1423,69 @@ class PdfRepository(private val context: Context) {
                 dao.upsertDocumentFolderLink(DocumentFolderLinkEntity(path, folderId))
             }
         }
+    }
+
+    /**
+     * Creates real duplicate copies of the selected files, indexes them in the library,
+     * and assigns each copy to [targetFolderId] while leaving the originals untouched.
+     */
+    suspend fun copyDocumentsToFolder(
+        documentPaths: Collection<String>,
+        targetFolderId: String?,
+        targetFolderName: String? = null
+    ): Int = withContext(Dispatchers.IO) {
+        if (documentPaths.isEmpty()) return@withContext 0
+        val allByPath = dao.getAllPdfsList().associateBy { it.path }
+        val safeFolderDirName = targetFolderName
+            ?.trim()
+            ?.replace(Regex("[^a-zA-Z0-9 _-]"), "_")
+            ?.ifBlank { "Copied" }
+            ?: "Copied"
+        val fallbackBaseDir = File(context.filesDir, "NarayaniDocuments/$safeFolderDirName")
+        var copiedCount = 0
+
+        for (path in documentPaths.distinct()) {
+            val existing = allByPath[path] ?: dao.getPdfByPath(path) ?: continue
+            val preferredDir = if (!path.startsWith("content://")) {
+                File(path).parentFile?.takeIf { it.exists() && it.canWrite() }
+            } else {
+                null
+            }
+            val destDir = (preferredDir ?: fallbackBaseDir).apply { mkdirs() }
+            val dotIdx = existing.title.lastIndexOf('.')
+            val base = if (dotIdx > 0) existing.title.substring(0, dotIdx) else existing.title
+            val ext = if (dotIdx > 0) existing.title.substring(dotIdx) else ""
+            val desiredName = "$base (copy)$ext"
+            val destFile = uniqueDestinationFile(destDir, desiredName)
+
+            val ok = copySourceToFile(path, existing.uriString, destFile)
+            if (ok && destFile.exists()) {
+                val canonical = canonicalPathSafe(destFile)
+                val copyEntity = PdfEntity(
+                    path = canonical,
+                    title = destFile.name,
+                    uriString = Uri.fromFile(destFile).toString(),
+                    sizeBytes = destFile.length(),
+                    lastModifiedTimestamp = System.currentTimeMillis(),
+                    lastOpenedTimestamp = 0L,
+                    isFavorite = false,
+                    pageCount = existing.pageCount,
+                    isLocked = existing.isLocked,
+                    password = existing.password,
+                    folderName = targetFolderName?.ifBlank { destDir.name } ?: destDir.name,
+                    fileType = existing.fileType
+                )
+                dao.insertPdf(copyEntity)
+                if (!targetFolderId.isNullOrBlank()) {
+                    dao.upsertDocumentFolderLink(DocumentFolderLinkEntity(canonical, targetFolderId))
+                }
+                PdfFastCacheManager.warmCacheAsync(context, copyEntity)
+                copiedCount++
+            } else {
+                try { if (destFile.exists()) destFile.delete() } catch (_: Exception) {}
+            }
+        }
+        copiedCount
     }
 
     // Custom Tags (many-to-many virtual labels)

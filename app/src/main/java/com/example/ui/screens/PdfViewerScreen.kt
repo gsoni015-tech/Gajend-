@@ -74,6 +74,7 @@ import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import com.example.ui.components.DeleteOptionsDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -1047,28 +1048,19 @@ fun PdfViewerScreen(
     }
 
     if (showDeleteConfirmDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirmDialog = false },
-            title = { Text("Move to Recycle Bin?", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
-            text = { Text("Move \"${entity.title}\" to Recycle Bin? You can restore it within 30 days.") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteConfirmDialog = false
-                        onBack()
-                        viewModel.deletePdf(entity)
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = BrandCrimson),
-                    modifier = Modifier.testTag("viewer_delete_confirm_button")
-                ) {
-                    Text("Move to Bin")
-                }
+        DeleteOptionsDialog(
+            itemNames = listOf(entity.title),
+            onMoveToRecycleBin = {
+                showDeleteConfirmDialog = false
+                onBack()
+                viewModel.deletePdf(entity)
             },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirmDialog = false }) {
-                    Text("Cancel")
-                }
-            }
+            onDeletePermanently = {
+                showDeleteConfirmDialog = false
+                onBack()
+                viewModel.permanentlyDeletePdf(entity)
+            },
+            onDismiss = { showDeleteConfirmDialog = false }
         )
     }
 

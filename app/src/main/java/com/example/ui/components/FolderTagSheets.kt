@@ -775,3 +775,205 @@ private fun LabelManageRow(
         }
     }
 }
+
+enum class FolderTransferMode {
+    MOVE,
+    COPY
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MoveOrCopyFolderSheet(
+    mode: FolderTransferMode,
+    selectedCount: Int,
+    folders: List<CustomFolderEntity>,
+    folderCounts: Map<String, Int>,
+    onCreateFolder: (String, Long) -> Unit,
+    onConfirm: (targetFolderId: String?, targetFolderName: String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedFolderId by remember { mutableStateOf<String?>(null) }
+    var showAddFolder by remember { mutableStateOf(folders.isEmpty()) }
+    var newFolderName by remember { mutableStateOf("") }
+    var pickedColor by remember { mutableLongStateOf(FOLDER_TAG_COLORS.first()) }
+    val isCopy = mode == FolderTransferMode.COPY
+    val itemLabel = if (selectedCount == 1) "1 file" else "$selectedCount files"
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 18.dp)
+        ) {
+            Text(
+                text = if (isCopy) "Copy $itemLabel to Folder" else "Move $itemLabel to Folder",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = if (isCopy) {
+                    "Creates a duplicate copy and places it in the chosen folder. Originals stay untouched."
+                } else {
+                    "Assigns selected files to the chosen folder and updates their folder filter."
+                },
+                fontSize = 12.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                lineHeight = 17.sp
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Choose Destination Folder",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                TextButton(
+                    onClick = { showAddFolder = !showAddFolder },
+                    modifier = Modifier.testTag("transfer_sheet_new_folder_button")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("New Folder", fontSize = 12.sp)
+                }
+            }
+
+            if (showAddFolder) {
+                InlineCreateRow(
+                    value = newFolderName,
+                    onValueChange = { newFolderName = it },
+                    placeholder = "Folder name (e.g. Bills, Office)",
+                    pickedColor = pickedColor,
+                    onPickColor = { pickedColor = it },
+                    onConfirm = {
+                        if (newFolderName.isNotBlank()) {
+                            onCreateFolder(newFolderName.trim(), pickedColor)
+                            newFolderName = ""
+                            showAddFolder = false
+                        }
+                    }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            // Unfiled option (only relevant for Move, or creates ungrouped copy for Copy)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { selectedFolderId = null }
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(
+                    selected = selectedFolderId == null,
+                    onClick = { selectedFolderId = null }
+                )
+                Icon(
+                    imageVector = Icons.Default.FolderOpen,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isCopy) "Unfiled (Duplicate without folder)" else "Unfiled (Remove from folder)",
+                    fontSize = 13.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            folders.forEach { folder ->
+                val accent = Color(folder.colorHex)
+                val count = folderCounts[folder.id] ?: 0
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { selectedFolderId = folder.id }
+                        .padding(horizontal = 6.dp)
+                        .testTag("transfer_folder_option_${folder.id}"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RadioButton(
+                        selected = selectedFolderId == folder.id,
+                        onClick = { selectedFolderId = folder.id }
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Folder,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = folder.name,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "$count",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(end = 8.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .weight(0.8f)
+                        .heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        val chosenName = folders.firstOrNull { it.id == selectedFolderId }?.name
+                        onConfirm(selectedFolderId, chosenName)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .heightIn(min = 48.dp)
+                        .testTag("confirm_folder_transfer_button")
+                ) {
+                    Text(
+                        text = if (isCopy) "Copy Here" else "Move Here",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+    }
+}

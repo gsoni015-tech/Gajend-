@@ -422,6 +422,10 @@ fun MainAppContent(
                             onDelete = { entityToDelete ->
                                 currentScreen = AppScreen.Main
                                 viewModel.deletePdf(entityToDelete)
+                            },
+                            onDeletePermanently = { entityToDelete ->
+                                currentScreen = AppScreen.Main
+                                viewModel.permanentlyDeletePdf(entityToDelete)
                             }
                         )
                     }
@@ -432,6 +436,10 @@ fun MainAppContent(
                             onDelete = { entityToDelete ->
                                 currentScreen = AppScreen.Main
                                 viewModel.deletePdf(entityToDelete)
+                            },
+                            onDeletePermanently = { entityToDelete ->
+                                currentScreen = AppScreen.Main
+                                viewModel.permanentlyDeletePdf(entityToDelete)
                             }
                         )
                     }
