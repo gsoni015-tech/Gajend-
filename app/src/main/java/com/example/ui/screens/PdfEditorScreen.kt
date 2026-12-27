@@ -343,16 +343,21 @@ fun PdfEditorScreen(
                                     val outDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
                                     val outFile = File(outDir, "${file.nameWithoutExtension}_edited.pdf")
                                     coroutineScope.launch {
-                                        val success = PdfEditorHelper.saveEditedPdf(
+                                        val saveResult = PdfEditorHelper.saveEditedPdfLossless(
                                             context = context,
                                             originalFile = file,
                                             pagesEditState = pageEditStates.toMap(),
                                             outputFile = outFile
                                         )
                                         isSaving = false
-                                        AppAnalytics.logToolCompleted(context, "edit_pdf", success = success)
-                                        if (success) {
-                                            Toast.makeText(context, "Saved successfully: ${outFile.name}", Toast.LENGTH_LONG).show()
+                                        AppAnalytics.logToolCompleted(context, "edit_pdf", success = saveResult.success)
+                                        if (saveResult.success) {
+                                            val msg = if (saveResult.isLosslessVector) {
+                                                "Saved losslessly (vector text preserved): ${outFile.name}"
+                                            } else {
+                                                "Saved successfully: ${outFile.name}"
+                                            }
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                             viewModel.refreshDocuments(force = true)
                                             if (activity != null) {
                                                 AdMobManager.showTaskCompletionInterstitial(activity) { onBack() }
@@ -360,7 +365,11 @@ fun PdfEditorScreen(
                                                 onBack()
                                             }
                                         } else {
-                                            Toast.makeText(context, "Error saving document", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(
+                                                context,
+                                                saveResult.errorMessage ?: "Error saving document",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
                                         }
                                     }
                                 },

@@ -123,6 +123,9 @@ import com.example.pdf.PdfDecryptHelper
 import com.example.pdf.PdfDecryptResult
 import com.example.pdf.PdfPasswordHints
 import com.example.pdf.render.PdfRenderEngine
+import com.example.pdf.render.PdfTileDescriptor
+import com.example.pdf.render.PdfTileMath
+import com.example.pdf.render.TileKey
 import com.example.pdf.text.NormalizedTextRect
 import com.example.ui.viewmodel.ReaderThemeMode
 import kotlinx.coroutines.CancellationException
@@ -1472,6 +1475,7 @@ private fun ContinuousVerticalViewer(
                         pageIndex = index,
                         colorFilter = colorFilter,
                         isDarkTheme = isDarkTheme,
+                        zoomScale = currentScale,
                         highlightRects = searchHighlightsByPage[index].orEmpty(),
                         activeHighlightRects = pageActiveRects,
                         activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0
@@ -1595,6 +1599,7 @@ private fun PagedHorizontalViewer(
                         pageIndex = pageIndex,
                         colorFilter = colorFilter,
                         isDarkTheme = isDarkTheme,
+                        zoomScale = currentScale,
                         highlightRects = searchHighlightsByPage[pageIndex].orEmpty(),
                         activeHighlightRects = pageActiveRects,
                         activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0
@@ -1707,6 +1712,7 @@ fun PdfPageItem(
     colorFilter: ColorFilter?,
     modifier: Modifier = Modifier,
     isDarkTheme: Boolean = false,
+    zoomScale: Float = 1f,
     highlightRects: List<NormalizedTextRect> = emptyList(),
     activeHighlightRects: List<NormalizedTextRect> = emptyList(),
     activePulseKey: Int = 0
@@ -1721,6 +1727,11 @@ fun PdfPageItem(
     }
     var pageRatio by remember(renderEngine, pageIndex) {
         mutableFloatStateOf(renderEngine.cache.getAspectRatio(pageIndex))
+    }
+
+    val zoomBucket = remember(zoomScale) { PdfTileMath.resolveZoomBucket(zoomScale) }
+    var renderedTiles by remember(renderEngine, pageIndex) {
+        mutableStateOf<List<Pair<PdfTileDescriptor, Bitmap>>>(emptyList())
     }
 
     LaunchedEffect(renderEngine, pageIndex) {
@@ -1738,6 +1749,28 @@ fun PdfPageItem(
                 isHighRes = true
                 pageRatio = renderEngine.cache.getAspectRatio(pageIndex)
             }
+        }
+    }
+
+    // Razor-sharp viewport tile overlay when zoomed beyond base HD resolution
+    LaunchedEffect(renderEngine, pageIndex, zoomBucket, pageRatio) {
+        if (zoomBucket <= 1) {
+            if (renderedTiles.isNotEmpty()) renderedTiles = emptyList()
+            return@LaunchedEffect
+        }
+        delay(65L)
+        val descriptors = PdfTileMath.computeVisibleTiles(
+            pageIndex = pageIndex,
+            zoomBucket = zoomBucket,
+            aspectRatio = pageRatio,
+            maxTiles = 16
+        )
+        val loaded = ArrayList<Pair<PdfTileDescriptor, Bitmap>>(descriptors.size)
+        for (descriptor in descriptors) {
+            val tileBmp = renderEngine.getOrRenderTile(descriptor) ?: continue
+            loaded.add(descriptor to tileBmp)
+            // Progressive center-outward tile sharpening
+            renderedTiles = loaded.toList()
         }
     }
 
@@ -1785,6 +1818,30 @@ fun PdfPageItem(
                     contentScale = ContentScale.Fit,
                     colorFilter = colorFilter
                 )
+
+                // Sharp zoom tile overlay aligned precisely inside page bounds
+                if (zoomBucket > 1 && renderedTiles.isNotEmpty()) {
+                    val tileMapSnapshot = renderedTiles
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val pageW = size.width
+                        val pageH = size.height
+                        for ((desc, tileBmp) in tileMapSnapshot) {
+                            if (tileBmp.isRecycled) continue
+                            val dstLeft = (desc.normLeft * pageW).roundToInt()
+                            val dstTop = (desc.normTop * pageH).roundToInt()
+                            val dstRight = (desc.normRight * pageW).roundToInt()
+                            val dstBottom = (desc.normBottom * pageH).roundToInt()
+                            val dstW = (dstRight - dstLeft).coerceAtLeast(1)
+                            val dstH = (dstBottom - dstTop).coerceAtLeast(1)
+                            drawImage(
+                                image = tileBmp.asImageBitmap(),
+                                dstOffset = androidx.compose.ui.unit.IntOffset(dstLeft, dstTop),
+                                dstSize = androidx.compose.ui.unit.IntSize(dstW, dstH),
+                                colorFilter = colorFilter
+                            )
+                        }
+                    }
+                }
 
                 if (hasHighlights) {
                     Canvas(modifier = Modifier.fillMaxSize()) {

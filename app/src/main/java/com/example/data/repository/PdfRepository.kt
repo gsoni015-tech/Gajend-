@@ -1080,10 +1080,12 @@ class PdfRepository(private val context: Context) {
         deletedPaths.chunked(500).forEach { chunk ->
             dao.deletePdfsByPaths(chunk)
         }
+        val ftsRepo = com.example.data.local.DocumentFtsSearchRepository(context)
         deletedPaths.forEach { p ->
             try {
                 dao.deleteDocumentFolderLink(p)
                 dao.deleteAllTagLinksForDocument(p)
+                ftsRepo.deleteDocumentIndex(p)
             } catch (_: Exception) {}
             val entity = allByPath[p]
             PdfFastCacheManager.evictByPath(

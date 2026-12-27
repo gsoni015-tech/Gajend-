@@ -2,13 +2,16 @@ package com.example.pdf.render
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -18,14 +21,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 120Hz Ultra-Smooth Asynchronous Background PDF Rendering Engine.
+ * 120Hz Asynchronous PDF Rendering Engine with Viewport Tile Rendering & Bitmap Pooling.
  *
- * Features:
- * - Offloads all decoding & native rasterization strictly to Dispatchers.IO
- * - Thread-safe Mutex serialization with visible-page priority over background prefetch
- * - Dimension capping to avoid massive scanned-PDF allocations & GC pauses
- * - Two-stage progressive preview -> HD rendering for rapid flings
- * - Graceful OutOfMemoryError recovery via cache trimming
+ * Priority hierarchy:
+ * 1. Visible zoom tiles & active visible page HD renders
+ * 2. Quick fling low-res previews
+ * 3. Nearby page prefetch
+ * 4. Background aspect-ratio pre-scan (up to 120 pages) to prevent mixed-orientation jumps
  */
 class PdfRenderEngine(
     private val renderer: PdfRenderer,
@@ -43,22 +45,47 @@ class PdfRenderEngine(
         get() = if (isClosed.get()) 0 else try { renderer.pageCount } catch (_: Exception) { 0 }
 
     init {
+        // Measure page aspect ratios progressively without blocking visible renders.
         scope.launch {
             try {
+                val total = pageCount
+                val immediateCount = total.coerceAtMost(8)
                 rendererMutex.withLock {
                     if (isClosed.get()) return@withLock
-                    val count = renderer.pageCount
-                    val initialScanCount = count.coerceAtMost(6)
-                    for (idx in 0 until initialScanCount) {
+                    for (idx in 0 until immediateCount) {
                         if (isClosed.get()) break
-                        val page = renderer.openPage(idx)
-                        val ratio = if (page.height > 0) page.width.toFloat() / page.height.toFloat() else 0.707f
-                        cache.setAspectRatio(idx, ratio)
-                        page.close()
+                        measurePageAspectRatioLocked(idx)
+                    }
+                }
+                // Background scan remaining pages (capped at 120 for instant open on huge books)
+                val maxScan = total.coerceAtMost(MAX_ASPECT_SCAN_PAGES)
+                for (idx in immediateCount until maxScan) {
+                    if (isClosed.get()) break
+                    while (activeDemandCount.get() > 0 && !isClosed.get()) {
+                        delay(40)
+                    }
+                    yield()
+                    if (cache.hasAspectRatio(idx)) continue
+                    rendererMutex.withLock {
+                        if (!isClosed.get() && !cache.hasAspectRatio(idx)) {
+                            measurePageAspectRatioLocked(idx)
+                        }
                     }
                 }
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun measurePageAspectRatioLocked(pageIndex: Int) {
+        var page: PdfRenderer.Page? = null
+        try {
+            page = renderer.openPage(pageIndex)
+            val ratio = if (page.height > 0) page.width.toFloat() / page.height.toFloat() else 0.707f
+            cache.setAspectRatio(pageIndex, ratio)
+        } catch (_: Exception) {
+        } finally {
+            try { page?.close() } catch (_: Exception) {}
         }
     }
 
@@ -99,8 +126,12 @@ class PdfRenderEngine(
                 maxDimensionPx = maxDimensionPx
             )
 
-            val bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            bitmap.eraseColor(Color.WHITE)
+            val bitmap = cache.bitmapPool.acquire(
+                width = targetW,
+                height = targetH,
+                config = Bitmap.Config.ARGB_8888,
+                clearColor = Color.WHITE
+            )
             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             bitmap
         } catch (_: OutOfMemoryError) {
@@ -112,9 +143,77 @@ class PdfRenderEngine(
     }
 
     /**
-     * Ultra-fast low-res preview render (~15ms) so rapidly flung pages appear immediately
-     * instead of showing blank spinners while HD rendering completes.
+     * Renders a razor-sharp viewport-clipped tile using a PdfRenderer transform matrix.
+     * Each 512x512 tile occupies ~1 MB regardless of zoom depth (2x - 6x).
      */
+    suspend fun getOrRenderTile(
+        descriptor: PdfTileDescriptor,
+        maxTileSizePx: Int = PdfTileMath.DEFAULT_TILE_SIZE_PX
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val key = descriptor.key
+        if (isClosed.get() || key.pageIndex !in 0 until pageCount) return@withContext null
+
+        cache.getTile(key)?.let { return@withContext it }
+
+        activeDemandCount.incrementAndGet()
+        try {
+            currentCoroutineContext().ensureActive()
+            rendererMutex.withLock {
+                if (isClosed.get()) return@withContext null
+                cache.getTile(key)?.let { return@withContext it }
+                currentCoroutineContext().ensureActive()
+
+                val page = renderer.openPage(key.pageIndex)
+                try {
+                    val pageW = page.width.coerceAtLeast(1)
+                    val pageH = page.height.coerceAtLeast(1)
+                    val ratio = pageW.toFloat() / pageH.toFloat()
+                    cache.setAspectRatio(key.pageIndex, ratio)
+
+                    val (tileW, tileH) = PdfTileMath.computeTileBitmapSize(
+                        pageWidth = pageW,
+                        pageHeight = pageH,
+                        descriptor = descriptor,
+                        maxTileSizePx = maxTileSizePx
+                    )
+                    val bitmap = cache.bitmapPool.acquire(
+                        width = tileW,
+                        height = tileH,
+                        config = Bitmap.Config.ARGB_8888,
+                        clearColor = Color.WHITE
+                    )
+
+                    val regionX = descriptor.normLeft * pageW
+                    val regionY = descriptor.normTop * pageH
+                    val regionW = ((descriptor.normRight - descriptor.normLeft) * pageW).coerceAtLeast(1f)
+                    val regionH = ((descriptor.normBottom - descriptor.normTop) * pageH).coerceAtLeast(1f)
+
+                    val matrix = Matrix().apply {
+                        postTranslate(-regionX, -regionY)
+                        postScale(tileW.toFloat() / regionW, tileH.toFloat() / regionH)
+                    }
+                    page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                    if (!isClosed.get()) {
+                        cache.putTile(key, bitmap)
+                    }
+                    bitmap
+                } catch (_: OutOfMemoryError) {
+                    cache.trimHalf()
+                    null
+                } finally {
+                    try { page.close() } catch (_: Exception) {}
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } finally {
+            activeDemandCount.decrementAndGet()
+        }
+    }
+
     suspend fun getOrRenderQuickPreview(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
         if (isClosed.get() || pageIndex !in 0 until pageCount) return@withContext null
 
@@ -146,10 +245,6 @@ class PdfRenderEngine(
         }
     }
 
-    /**
-     * Renders a specific page at bounded HD resolution.
-     * Visible page requests increment [activeDemandCount] so background prefetch yields immediately.
-     */
     suspend fun getOrRenderPage(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
         if (isClosed.get() || pageIndex !in 0 until pageCount) return@withContext null
 
@@ -179,9 +274,6 @@ class PdfRenderEngine(
         }
     }
 
-    /**
-     * Fast lightweight thumbnail rendering for the side drawer or bottom thumbnail strip.
-     */
     suspend fun getOrRenderThumbnail(pageIndex: Int): Bitmap? = withContext(Dispatchers.IO) {
         if (isClosed.get() || pageIndex !in 0 until pageCount) return@withContext null
 
@@ -210,10 +302,6 @@ class PdfRenderEngine(
         }
     }
 
-    /**
-     * Proactively prefetches pages around the visible range with a small settle debounce
-     * and yields automatically whenever visible pages are waiting for the renderer.
-     */
     fun prefetchSurroundingPages(visibleCenterIndex: Int) {
         if (isClosed.get()) return
         prefetchJob?.cancel()
@@ -271,5 +359,9 @@ class PdfRenderEngine(
             } catch (_: Exception) {
             }
         }
+    }
+
+    companion object {
+        private const val MAX_ASPECT_SCAN_PAGES = 120
     }
 }

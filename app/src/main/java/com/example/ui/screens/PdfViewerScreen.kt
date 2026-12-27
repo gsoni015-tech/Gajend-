@@ -36,6 +36,10 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.TextFields
+import com.example.data.local.DocumentFtsSearchRepository
+import com.example.pdf.ocr.OcrLanguageMode
+import com.example.pdf.ocr.OcrProgress
+import com.example.pdf.ocr.PdfOcrEngine
 import com.example.pdf.text.NormalizedTextRect
 import com.example.pdf.text.PageTextContent
 import com.example.pdf.text.PageTextLayout
@@ -73,6 +77,8 @@ import androidx.compose.material.icons.filled.ViewSidebar
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ButtonDefaults
 import com.example.ui.components.DeleteOptionsDialog
 import androidx.compose.material3.DropdownMenu
@@ -200,6 +206,63 @@ fun PdfViewerScreen(
 
     var showBookmarksSheet by remember { mutableStateOf(false) }
 
+    val ftsRepository = remember(context) { DocumentFtsSearchRepository(context) }
+    var isRunningOcr by remember(entity.path) { mutableStateOf(false) }
+    var ocrProgress by remember(entity.path) { mutableStateOf<OcrProgress?>(null) }
+
+    val runDocumentOcr: (Boolean) -> Unit = { scanAll ->
+        if (!isRunningOcr) {
+            coroutineScope.launch {
+                isRunningOcr = true
+                ocrProgress = OcrProgress(0, 1, "Preparing OCR (Hindi + English)…")
+                try {
+                    val activeTextFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
+                    val pageLimit = if (scanAll) totalPages else totalPages.coerceAtMost(20)
+                    val targetIndices = (0 until pageLimit.coerceAtLeast(1)).toList()
+                    val ocrMap = PdfOcrEngine.recognizePdfPages(
+                        file = activeTextFile,
+                        pageIndices = targetIndices,
+                        languageMode = OcrLanguageMode.HINDI_AND_ENGLISH,
+                        onProgress = { prog -> ocrProgress = prog }
+                    )
+                    if (ocrMap.isNotEmpty()) {
+                        val merged = LinkedHashMap<Int, String>(allPdfTextMap).apply {
+                            putAll(ocrMap)
+                        }
+                        allPdfTextMap = merged
+                        ftsRepository.indexDocumentPages(
+                            documentPath = entity.path,
+                            title = entity.title,
+                            lastModifiedAt = entity.lastModifiedTimestamp,
+                            pages = ocrMap,
+                            source = DocumentFtsSearchRepository.SOURCE_OCR
+                        )
+                        Toast.makeText(
+                            context,
+                            "OCR complete: ${ocrMap.size} pages indexed & searchable",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "No readable text found. Ensure internet once for ML Kit model download.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        context,
+                        "OCR failed: ${e.localizedMessage ?: "Unknown error"}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } finally {
+                    isRunningOcr = false
+                    ocrProgress = null
+                }
+            }
+        }
+    }
+
     val jumpToMatch: (TextSearchMatch) -> Unit = { match ->
         targetPageToJump = match.pageNumber
         targetPageScrollFractionY = match.highlightRects.firstOrNull()?.centerY
@@ -227,11 +290,34 @@ fun PdfViewerScreen(
         if ((isSearchActive || showExtractDialog) && allPdfTextMap.isEmpty()) {
             isIndexingPdfText = true
             try {
+                // 1. Instant warm read from persistent SQLite FTS5 store (includes prior OCR pages!)
+                val cachedFts = ftsRepository.getIndexedTextMap(entity.path)
+                val cachedCount = ftsRepository.getIndexedPageCount(entity.path, entity.lastModifiedTimestamp)
+                if (cachedFts.isNotEmpty() && cachedCount > 0) {
+                    allPdfTextMap = cachedFts
+                }
+
+                // 2. Extract embedded text + bounding-box layout map for precise highlight rectangles
                 val activeTextFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
                 val activeUriString = if (activeTextFile == unlockedFileForText) null else entity.uriString
                 val (textMap, layoutMap) = PdfTextExtractor.extractAllTextWithLayouts(activeTextFile, context, activeUriString)
-                allPdfTextMap = textMap
+                val mergedText = if (textMap.isNotEmpty()) {
+                    LinkedHashMap<Int, String>(cachedFts).apply { putAll(textMap) }
+                } else {
+                    cachedFts
+                }
+                allPdfTextMap = mergedText
                 allPdfTextLayoutMap = layoutMap
+
+                if (textMap.isNotEmpty()) {
+                    ftsRepository.indexDocumentPages(
+                        documentPath = entity.path,
+                        title = entity.title,
+                        lastModifiedAt = entity.lastModifiedTimestamp,
+                        pages = textMap,
+                        source = DocumentFtsSearchRepository.SOURCE_EMBEDDED
+                    )
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
@@ -704,6 +790,16 @@ fun PdfViewerScreen(
                                     leadingIcon = { Icon(Icons.Default.ViewAgenda, null, modifier = Modifier.size(18.dp)) }
                                 )
                                 DropdownMenuItem(
+                                    text = { Text("Run OCR (Hindi + English)") },
+                                    onClick = {
+                                        showMenu = false
+                                        isSearchActive = true
+                                        runDocumentOcr(true)
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.TextFields, null, modifier = Modifier.size(18.dp)) },
+                                    modifier = Modifier.testTag("viewer_run_ocr_option")
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Compress PDF") },
                                     onClick = {
                                         showMenu = false
@@ -836,19 +932,83 @@ fun PdfViewerScreen(
 
             // Multilingual Search Results List & Snippet Overlay
             if (isSearchActive) {
-                PdfSearchResultsListOverlay(
-                    query = searchQuery,
-                    matches = searchMatches,
-                    currentMatchIndex = currentMatchIndex,
-                    isExtractingText = isIndexingPdfText,
-                    hasAnyExtractedText = allPdfTextMap.values.any { it.isNotBlank() },
-                    onSelectMatch = { idx ->
-                        val match = searchMatches.getOrNull(idx) ?: return@PdfSearchResultsListOverlay
-                        currentMatchIndex = idx
-                        jumpToMatch(match)
-                    },
-                    modifier = Modifier.align(Alignment.TopCenter)
-                )
+                Column(
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    PdfSearchResultsListOverlay(
+                        query = searchQuery,
+                        matches = searchMatches,
+                        currentMatchIndex = currentMatchIndex,
+                        isExtractingText = isIndexingPdfText,
+                        hasAnyExtractedText = allPdfTextMap.values.any { it.isNotBlank() },
+                        onSelectMatch = { idx ->
+                            val match = searchMatches.getOrNull(idx) ?: return@PdfSearchResultsListOverlay
+                            currentMatchIndex = idx
+                            jumpToMatch(match)
+                        }
+                    )
+
+                    if (isRunningOcr) {
+                        Surface(
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                                .fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shadowElevation = 3.dp
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = ocrProgress?.let {
+                                        "${it.currentPhase} (${it.currentPage}/${it.totalPages})"
+                                    } ?: "Running OCR…",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    } else if (!isIndexingPdfText && allPdfTextMap.values.none { it.isNotBlank() }) {
+                        Surface(
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                                .fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shadowElevation = 3.dp
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Scanned PDF detected — enable search?",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Button(
+                                    onClick = { runDocumentOcr(false) },
+                                    modifier = Modifier.testTag("viewer_enable_ocr_button")
+                                ) {
+                                    Text("Run OCR", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

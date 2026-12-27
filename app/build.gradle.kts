@@ -147,6 +147,8 @@ dependencies {
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   implementation(libs.pdfbox.android)
+  implementation(libs.play.services.mlkit.text.recognition)
+  implementation(libs.play.services.mlkit.text.recognition.devanagari)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

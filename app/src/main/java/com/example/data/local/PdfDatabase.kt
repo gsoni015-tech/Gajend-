@@ -15,9 +15,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CustomFolderEntity::class,
         CustomTagEntity::class,
         DocumentFolderLinkEntity::class,
-        DocumentTagLinkEntity::class
+        DocumentTagLinkEntity::class,
+        DocumentSearchPageEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class PdfDatabase : RoomDatabase() {
@@ -128,6 +129,52 @@ abstract class PdfDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS document_search_pages (
+                        documentPath TEXT NOT NULL,
+                        pageIndex INTEGER NOT NULL,
+                        lastModifiedAt INTEGER NOT NULL,
+                        source TEXT NOT NULL,
+                        isKrutiDev INTEGER NOT NULL,
+                        charCount INTEGER NOT NULL,
+                        PRIMARY KEY(documentPath, pageIndex)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_document_search_pages_documentPath ON document_search_pages(documentPath)")
+
+                try {
+                    db.execSQL(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS document_search_fts USING fts5(
+                            documentPath UNINDEXED,
+                            pageIndex UNINDEXED,
+                            title,
+                            bodyText,
+                            tokenize = 'unicode61 remove_diacritics 2'
+                        )
+                        """.trimIndent()
+                    )
+                } catch (_: Exception) {
+                    // Graceful fallback for rare older Android builds without FTS5 compiled in SQLite
+                    db.execSQL(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS document_search_fts USING fts4(
+                            documentPath,
+                            pageIndex,
+                            title,
+                            bodyText,
+                            tokenize = unicode61
+                        )
+                        """.trimIndent()
+                    )
+                }
+            }
+        }
+
         fun getInstance(context: Context): PdfDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -135,7 +182,7 @@ abstract class PdfDatabase : RoomDatabase() {
                     PdfDatabase::class.java,
                     "narayani_pdf.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

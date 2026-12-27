@@ -205,6 +205,10 @@
         <meta-data
             android:name="android.webkit.WebView.MetricsOptOut"
             android:value="true" />
+        <!-- Auto-download unbundled Play Services ML Kit OCR models (English + Hindi Devanagari) -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="ocr,ocr_devanagari" />
     </application>
 
 </manifest>

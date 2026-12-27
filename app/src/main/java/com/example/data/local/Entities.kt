@@ -141,3 +141,17 @@ data class DocumentTagLinkEntity(
     val tagId: String
 )
 
+@Immutable
+@Entity(
+    tableName = "document_search_pages",
+    primaryKeys = ["documentPath", "pageIndex"],
+    indices = [Index(value = ["documentPath"])]
+)
+data class DocumentSearchPageEntity(
+    val documentPath: String,
+    val pageIndex: Int,
+    val lastModifiedAt: Long,
+    val source: String, // "EMBEDDED" or "OCR"
+    val isKrutiDev: Boolean = false,
+    val charCount: Int = 0
+)

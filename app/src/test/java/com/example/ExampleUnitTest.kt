@@ -1191,4 +1191,74 @@ class ExampleUnitTest {
       com.example.data.local.SortPreferences.parseAppearanceMode("UNKNOWN_MODE")
     )
   }
+
+  @Test
+  fun pdfTileMath_bucketsZoomAndOrdersVisibleTilesCenterOutward() {
+    assertEquals(1, com.example.pdf.render.PdfTileMath.resolveZoomBucket(1.0f))
+    assertEquals(1, com.example.pdf.render.PdfTileMath.resolveZoomBucket(1.4f))
+    assertEquals(2, com.example.pdf.render.PdfTileMath.resolveZoomBucket(1.8f))
+    assertEquals(3, com.example.pdf.render.PdfTileMath.resolveZoomBucket(2.8f))
+    assertEquals(4, com.example.pdf.render.PdfTileMath.resolveZoomBucket(4.0f))
+    assertEquals(6, com.example.pdf.render.PdfTileMath.resolveZoomBucket(5.5f))
+
+    assertTrue(com.example.pdf.render.PdfTileMath.computeVisibleTiles(0, 1, 0.707f).isEmpty())
+
+    val tiles = com.example.pdf.render.PdfTileMath.computeVisibleTiles(
+      pageIndex = 2,
+      zoomBucket = 4,
+      aspectRatio = 1.0f,
+      visibleLeft = 0.25f,
+      visibleTop = 0.25f,
+      visibleRight = 0.75f,
+      visibleBottom = 0.75f
+    )
+    assertEquals(4, tiles.size)
+    assertTrue(tiles.all { it.key.pageIndex == 2 && it.key.zoomBucket == 4 })
+    val (bmpW, bmpH) = com.example.pdf.render.PdfTileMath.computeTileBitmapSize(595, 842, tiles.first(), 512)
+    assertTrue(bmpW in 64..512 && bmpH in 64..512)
+  }
+
+  @Test
+  fun pdfCoordinateMapper_transformsRotationsAndDetectsDevanagari() {
+    val box = com.example.pdf.PdfCoordinateMapper.PdfBoxBounds(0f, 0f, 600f, 800f)
+
+    // 0° top-left maps to (0, 800) in PDF bottom-left space
+    val p0 = com.example.pdf.PdfCoordinateMapper.normalizedToPdfPoint(0f, 0f, box, 0)
+    assertEquals(0f, p0.x, 0.01f)
+    assertEquals(800f, p0.y, 0.01f)
+
+    // 180° flips both axes
+    val p180 = com.example.pdf.PdfCoordinateMapper.normalizedToPdfPoint(0.25f, 0.25f, box, 180)
+    assertEquals(450f, p180.x, 0.01f)
+    assertEquals(200f, p180.y, 0.01f)
+
+    // Display size swaps width & height on 90° / 270°
+    assertEquals(800f to 600f, com.example.pdf.PdfCoordinateMapper.displaySize(box, 90))
+    assertEquals(600f to 800f, com.example.pdf.PdfCoordinateMapper.displaySize(box, 180))
+
+    // Unicode / Devanagari detection
+    assertFalse(com.example.pdf.PdfCoordinateMapper.requiresUnicodeFont("APPROVED 2026"))
+    assertTrue(com.example.pdf.PdfCoordinateMapper.requiresUnicodeFont("स्वीकृत रिपोर्ट"))
+
+    // ARGB to PDF RGB
+    val rgb = com.example.pdf.PdfCoordinateMapper.argbToPdfRgb(0xFFFF0000L)
+    assertEquals(1f, rgb[0], 0.01f)
+    assertEquals(0f, rgb[1], 0.01f)
+    assertEquals(0f, rgb[2], 0.01f)
+  }
+
+  @Test
+  fun ftsSearchQueryBuilder_preservesDevanagariAndStripsOperators() {
+    assertNull(com.example.data.local.DocumentFtsSearchRepository.buildFtsMatchQuery("   "))
+    assertNull(com.example.data.local.DocumentFtsSearchRepository.buildFtsMatchQuery("\" * ( )"))
+    assertEquals(
+      "\"railway\"* \"ticket\"*",
+      com.example.data.local.DocumentFtsSearchRepository.buildFtsMatchQuery("railway ticket")
+    )
+    assertEquals(
+      "\"रिमांड\"* \"ड्यूटी\"*",
+      com.example.data.local.DocumentFtsSearchRepository.buildFtsMatchQuery("रिमांड ड्यूटी!")
+    )
+  }
 }
+
