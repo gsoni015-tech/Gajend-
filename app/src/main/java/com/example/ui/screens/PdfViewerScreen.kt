@@ -40,6 +40,7 @@ import com.example.data.local.DocumentFtsSearchRepository
 import com.example.pdf.ocr.OcrLanguageMode
 import com.example.pdf.ocr.OcrProgress
 import com.example.pdf.ocr.PdfOcrEngine
+import com.example.pdf.text.HindiTransliterator
 import com.example.pdf.text.NormalizedTextRect
 import com.example.pdf.text.PageTextContent
 import com.example.pdf.text.PageTextLayout
@@ -217,43 +218,52 @@ fun PdfViewerScreen(
                 ocrProgress = OcrProgress(0, 1, "Preparing OCR (Hindi + English)…")
                 try {
                     val activeTextFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
+                    val activeUriString = if (activeTextFile == unlockedFileForText) null else entity.uriString
                     val pageLimit = if (scanAll) totalPages else totalPages.coerceAtMost(20)
                     val targetIndices = (0 until pageLimit.coerceAtLeast(1)).toList()
-                    val ocrMap = PdfOcrEngine.recognizePdfPages(
+                    val ocrResult = PdfOcrEngine.recognizePdfPagesWithLayouts(
+                        context = context,
                         file = activeTextFile,
+                        uriString = activeUriString,
                         pageIndices = targetIndices,
                         languageMode = OcrLanguageMode.HINDI_AND_ENGLISH,
                         onProgress = { prog -> ocrProgress = prog }
                     )
-                    if (ocrMap.isNotEmpty()) {
-                        val merged = LinkedHashMap<Int, String>(allPdfTextMap).apply {
-                            putAll(ocrMap)
+                    if (ocrResult.pages.isNotEmpty()) {
+                        val mergedText = LinkedHashMap<Int, String>(allPdfTextMap).apply {
+                            putAll(ocrResult.pages)
                         }
-                        allPdfTextMap = merged
+                        val mergedLayouts = LinkedHashMap<Int, PageTextLayout>(allPdfTextLayoutMap).apply {
+                            putAll(ocrResult.layouts)
+                        }
+                        allPdfTextMap = mergedText
+                        allPdfTextLayoutMap = mergedLayouts
                         ftsRepository.indexDocumentPages(
                             documentPath = entity.path,
                             title = entity.title,
                             lastModifiedAt = entity.lastModifiedTimestamp,
-                            pages = ocrMap,
+                            pages = ocrResult.pages,
                             source = DocumentFtsSearchRepository.SOURCE_OCR
                         )
-                        Toast.makeText(
-                            context,
-                            "OCR complete: ${ocrMap.size} pages indexed & searchable",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        val note = if (ocrResult.usedLatinFallback) {
+                            "OCR complete (${ocrResult.pages.size} pages, English fallback — Hindi model downloading)"
+                        } else {
+                            "OCR complete: ${ocrResult.pages.size} pages indexed with highlights"
+                        }
+                        Toast.makeText(context, note, Toast.LENGTH_LONG).show()
                     } else {
                         Toast.makeText(
                             context,
-                            "No readable text found. Ensure internet once for ML Kit model download.",
+                            ocrResult.errorMessage
+                                ?: "No readable text found. Ensure internet briefly once for Hindi OCR model download.",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 } catch (e: Exception) {
                     Toast.makeText(
                         context,
-                        "OCR failed: ${e.localizedMessage ?: "Unknown error"}",
-                        Toast.LENGTH_SHORT
+                        "OCR error: ${e.localizedMessage ?: "Please try again"}",
+                        Toast.LENGTH_LONG
                     ).show()
                 } finally {
                     isRunningOcr = false
@@ -932,10 +942,42 @@ fun PdfViewerScreen(
 
             // Multilingual Search Results List & Snippet Overlay
             if (isSearchActive) {
+                val hindiHint = remember(searchQuery) {
+                    HindiTransliterator.suggestDevanagariDisplay(searchQuery)
+                }
                 Column(
                     modifier = Modifier.align(Alignment.TopCenter),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                    if (hindiHint != null && searchQuery.trim().length >= 2) {
+                        Surface(
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
+                            shadowElevation = 2.dp
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Hindi + Kruti Dev match:",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                )
+                                Text(
+                                    text = hindiHint,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
+
                     PdfSearchResultsListOverlay(
                         query = searchQuery,
                         matches = searchMatches,

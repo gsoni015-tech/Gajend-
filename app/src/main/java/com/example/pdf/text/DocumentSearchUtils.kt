@@ -150,6 +150,37 @@ object DocumentSearchUtils {
             }
         }
 
+        // 7. Roman-Hindi (Hinglish) phonetic match -> Unicode Hindi / OCR Hindi / Kruti Dev
+        //    e.g., typing "parivad", "pariwad", "parivaad", or "pari" matches "परिवाद" (and Kruti Dev "ifjokn")
+        if (!needleHasDevanagari && cleanNeedle.all { it in 'a'..'z' || it in 'A'..'Z' || it.isWhitespace() }) {
+            if (haystackHasDevanagari) {
+                val phoneticHit = HindiTransliterator.findRomanInDevanagari(
+                    devanagariText = normalizedHaystack,
+                    romanQuery = cleanNeedle,
+                    startIndex = safeStart
+                )
+                if (phoneticHit != null) {
+                    return phoneticHit.startIndex to phoneticHit.length
+                }
+            } else if (assumeKrutiDev || KrutiDevConverter.isLikelyKrutiDev(normalizedHaystack)) {
+                val tail = if (safeStart > 0) normalizedHaystack.substring(safeStart) else normalizedHaystack
+                val unicodeTail = KrutiDevConverter.krutiDevToUnicode(tail)
+                val phoneticHit = HindiTransliterator.findRomanInDevanagari(
+                    devanagariText = unicodeTail,
+                    romanQuery = cleanNeedle,
+                    startIndex = 0
+                )
+                if (phoneticHit != null && unicodeTail.isNotEmpty()) {
+                    val ratio = tail.length.toFloat() / unicodeTail.length.toFloat()
+                    val approxStart = (safeStart + (phoneticHit.startIndex * ratio).toInt())
+                        .coerceIn(safeStart, (normalizedHaystack.length - 1).coerceAtLeast(safeStart))
+                    val approxLen = ((phoneticHit.length * ratio).toInt())
+                        .coerceIn(1, (normalizedHaystack.length - approxStart).coerceAtLeast(1))
+                    return approxStart to approxLen
+                }
+            }
+        }
+
         return -1 to 0
     }
 

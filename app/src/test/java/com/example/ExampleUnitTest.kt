@@ -1260,5 +1260,47 @@ class ExampleUnitTest {
       com.example.data.local.DocumentFtsSearchRepository.buildFtsMatchQuery("रिमांड ड्यूटी!")
     )
   }
+
+  @Test
+  fun hindiTransliterator_matchesHinglishAgainstUnicodeHindiAndKrutiDev() {
+    // 100% algorithmic matching — zero hardcoded dictionary, works for ANY Hindi word
+    val cases = listOf(
+      "हमारा परिवार बहुत बड़ा है" to listOf("parivar", "pariwar", "parivaar", "pari"),
+      "इस विषय के संबंध में रिपोर्ट प्रस्तुत है" to listOf("sambandh", "sanbandh"),
+      "अचल संपत्ति का विवरण संलग्न है" to listOf("sampatti", "sampati", "vivaran", "vivran"),
+      "यह एक गंभीर समस्या है" to listOf("gambhir", "gambheer"),
+      "उत्तराखंड राज्य का आदेश" to listOf("uttarakhand", "utarakhand", "aadesh", "adesh"),
+      "न्यायालय में प्रार्थना पत्र प्रस्तुत किया" to listOf("prarthna", "prarthana", "nyayalay", "patra"),
+      "भुगतान स्वीकृत किया गया" to listOf("bhugtan", "bhugtaan", "swikrit", "svikrit"),
+      "विज्ञान की परीक्षा का परिणाम" to listOf("vigyan", "pariksha"),
+      "दस्तावेज़ की जांच अच्छा कार्य है" to listOf("dastavej", "dastavez", "achha", "acha", "achcha"),
+      "न्यायालय में प्रस्तुत परिवाद दिनांक 12/12/2026" to listOf("parivad", "pariwad", "dinank")
+    )
+
+    for ((sentence, queries) in cases) {
+      for (q in queries) {
+        val hit = com.example.pdf.text.HindiTransliterator.findRomanInDevanagari(sentence, q)
+        assertNotNull("Expected '$q' to match inside '$sentence'", hit)
+        val (idx, len) = com.example.pdf.text.DocumentSearchUtils.indexOfMultilingual(sentence, q)
+        assertTrue("DocumentSearchUtils should match '$q' inside '$sentence'", idx >= 0 && len > 0)
+      }
+    }
+
+    // Cross-font Kruti Dev matching via Roman-Hindi query
+    val krutiLine = "Hkkjr ljdkj fnukad dk;kZy; vkns'k"
+    for (q in listOf("bharat", "dinank", "karyalay", "aadesh")) {
+      assertTrue(
+        "Expected Kruti Dev match for '$q'",
+        com.example.pdf.text.DocumentSearchUtils.containsMultilingual(krutiLine, q, assumeKrutiDev = true)
+      )
+    }
+
+    // Algorithmic Devanagari hint badge works for arbitrary words (no fixed map)
+    assertEquals("परिवार", com.example.pdf.text.HindiTransliterator.suggestDevanagariDisplay("parivar"))
+    assertEquals("सरकार", com.example.pdf.text.HindiTransliterator.suggestDevanagariDisplay("sarkar"))
+    assertEquals("भारत", com.example.pdf.text.HindiTransliterator.suggestDevanagariDisplay("bhaarat"))
+    assertEquals("संबंध", com.example.pdf.text.HindiTransliterator.suggestDevanagariDisplay("sambandh"))
+    assertNull(com.example.pdf.text.HindiTransliterator.suggestDevanagariDisplay("परिवार"))
+  }
 }
 
