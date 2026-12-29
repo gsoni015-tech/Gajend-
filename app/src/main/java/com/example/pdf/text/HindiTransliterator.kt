@@ -88,6 +88,143 @@ object HindiTransliterator {
             }
         }
 
+        // 3. Algorithmic English-loanword phonetic fallback (zero word list):
+        //    Matches English words written in Mangal / Unicode Hindi (e.g., report <-> रिपोर्ट,
+        //    office <-> ऑफिस, police <-> पुलिस, notice <-> नोटिस, number <-> नंबर, order <-> ऑर्डर,
+        //    section <-> सेक्शन, case <-> केस, date <-> डेट, name <-> नेम, page <-> पेज, file <-> फाइल).
+        val loanwordRewritten = rewriteEnglishLoanwordPhonetics(queryTrim)
+        if (loanwordRewritten.isNotEmpty() && !loanwordRewritten.equals(queryTrim, ignoreCase = true)) {
+            val loanSkel = romanToPhoneticSkeleton(loanwordRewritten)
+            if (loanSkel.length >= 2) {
+                val loanDirect = haySkel.skeleton.indexOf(loanSkel)
+                if (loanDirect >= 0) {
+                    return sliceOriginalMatch(devanagariText, safeStart, haySkel, loanDirect, loanSkel.length)
+                }
+                val loanLoose = stripNonInitialA(loanSkel)
+                if (loanLoose.length >= 3) {
+                    val looseHay = buildDevanagariSkeleton(tail, omitNonInitialA = true)
+                    val loanLooseIdx = looseHay.skeleton.indexOf(loanLoose)
+                    if (loanLooseIdx >= 0) {
+                        return sliceOriginalMatch(devanagariText, safeStart, looseHay, loanLooseIdx, loanLoose.length)
+                    }
+                }
+            }
+        }
+
+        // 3b. Whole-word consonant-skeleton fallback for single English loanwords with shifted vowels
+        //     (e.g., police <-> पुलिस, number <-> नंबर, letter <-> लेटर, officer <-> ऑफिसर).
+        //     Guarded by >= 3 consonants and exact word boundaries to avoid false positives.
+        val singleWord = loanwordRewritten.trim()
+        if (!singleWord.contains(' ') && singleWord.length >= 4) {
+            val queryCons = extractConsonantSkeleton(romanToPhoneticSkeleton(singleWord))
+            if (queryCons.length >= 3) {
+                val wordMatch = findWholeDevanagariWordByConsonants(tail, queryCons, safeStart, devanagariText)
+                if (wordMatch != null) return wordMatch
+            }
+        }
+
+        return null
+    }
+
+    private fun rewriteEnglishLoanwordPhonetics(raw: String): String {
+        val words = raw.lowercase(Locale.ROOT).split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return ""
+        return words.joinToString(" ") { w -> rewriteSingleEnglishWord(w) }
+    }
+
+    private fun rewriteSingleEnglishWord(word: String): String {
+        var s = word
+        // Silent leading clusters & digraphs
+        if (s.startsWith("wr") && s.length > 3) s = s.substring(1)
+        if (s.startsWith("kn") && s.length > 3) s = s.substring(1)
+        if (s.startsWith("re") && s.length >= 5 && s[2] !in "aeiou") {
+            s = "ri" + s.substring(2)
+        }
+        s = s.replace("ssion", "san")
+            .replace("tion", "san")
+            .replace("sion", "san")
+            .replace("dge", "j")
+            .replace("ck", "k")
+            .replace("qu", "kw")
+            .replace("ea", "ee")
+            .replace("oa", "o")
+            .replace("au", "o")
+            .replace("aw", "o")
+        // Soft 'c' before e / i / y sounds like 's' (police, office, notice, service, city, section)
+        val softC = StringBuilder(s.length)
+        for (i in s.indices) {
+            val ch = s[i]
+            val next = s.getOrNull(i + 1)
+            if (ch == 'c' && next != null && next in "eiy") {
+                softC.append('s')
+            } else {
+                softC.append(ch)
+            }
+        }
+        s = softC.toString()
+        // Final '-er' / '-or' sounds like 'ar' (number, order, letter, officer, doctor, member, sector)
+        if ((s.endsWith("er") || s.endsWith("or")) && s.length >= 4) {
+            s = s.dropLast(2) + "ar"
+        }
+        // Long 'a' in CaCe -> CeC (case->kes, date->det, name->nem, page->pej, rate->ret, state->stet)
+        if (s.length >= 4 && s.endsWith("e") && s[s.length - 2] !in "aeiou" && s[s.length - 3] == 'a') {
+            s = s.substring(0, s.length - 3) + "e" + s[s.length - 2]
+        } else if (s.length >= 5 && s.endsWith("ise")) {
+            // Unstressed English '-ice'/'-ise' suffix (office->offis, police->polis, notice->notis, service->servis)
+            s = s.dropLast(1)
+        } else if (s.length >= 4 && s.endsWith("e") && s[s.length - 2] !in "aeiou" && s[s.length - 3] == 'i') {
+            // Long 'i' in CiCe -> CaiC (file->fail, time->taim, line->lain, online->onlain, site->sait)
+            s = s.substring(0, s.length - 3) + "ai" + s[s.length - 2]
+        } else if (s.length >= 4 && s.endsWith("e") && s[s.length - 2] !in "aeiou" && s[s.length - 3] == 'y') {
+            s = s.substring(0, s.length - 3) + "ai" + s[s.length - 2]
+        } else if (s.length >= 4 && s.endsWith("e") && s[s.length - 2] != 'e') {
+            // Silent trailing 'e' (rule->rul, code->kod, note->not)
+            s = s.dropLast(1)
+        }
+        // Final soft 'g' (page->pej, stage->stej, charge->charj, image->imej, college->kollej)
+        if (s.endsWith("g") && word.endsWith("ge") && s.length >= 3) {
+            s = s.dropLast(1) + "j"
+        }
+        return s
+    }
+
+    private fun extractConsonantSkeleton(phoneticSkeleton: String): String {
+        val sb = StringBuilder(phoneticSkeleton.length)
+        for (ch in phoneticSkeleton) {
+            if (ch == ' ' || ch in "aeiou") continue
+            if (sb.isNotEmpty() && sb.last() == ch) continue
+            sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun findWholeDevanagariWordByConsonants(
+        tail: String,
+        targetConsonants: String,
+        safeStart: Int,
+        fullText: String
+    ): PhoneticMatch? {
+        var i = 0
+        val len = tail.length
+        while (i < len) {
+            while (i < len && !isDevanagariChar(tail[i])) i++
+            val wordStart = i
+            while (i < len && isDevanagariChar(tail[i])) i++
+            val wordEnd = i
+            if (wordEnd > wordStart) {
+                val word = tail.substring(wordStart, wordEnd)
+                val wordSkel = buildDevanagariSkeleton(word, omitNonInitialA = false).skeleton
+                if (wordSkel.isNotEmpty() && extractConsonantSkeleton(wordSkel) == targetConsonants) {
+                    val absStart = safeStart + wordStart
+                    val absEnd = (safeStart + wordEnd).coerceAtMost(fullText.length)
+                    return PhoneticMatch(
+                        startIndex = absStart,
+                        length = (absEnd - absStart).coerceAtLeast(1),
+                        matchedDevanagari = fullText.substring(absStart, absEnd)
+                    )
+                }
+            }
+        }
         return null
     }
 
@@ -240,6 +377,12 @@ object HindiTransliterator {
                     continue
                 }
                 if (omitNonInitialA && c == 'a' && !atWordStart) continue
+                // Fold Devanagari diphthongs identically to Roman (e.g., फाइल / टाइम / भाई / अकाउंट)
+                if (!omitNonInitialA && outLen > 0 && sb[outLen - 1] == 'a' && (c == 'i' || c == 'u')) {
+                    sb.setCharAt(outLen - 1, if (c == 'i') 'e' else 'o')
+                    if (origEnd > ends[outLen - 1]) ends[outLen - 1] = origEnd
+                    continue
+                }
                 if (outLen > 0 && sb[outLen - 1] == c) {
                     // Extend the original end span so geminate clusters (च्च, त्त, ल्ल) highlight completely
                     if (origEnd > ends[outLen - 1]) ends[outLen - 1] = origEnd
@@ -346,11 +489,11 @@ object HindiTransliterator {
             }
 
             when (ch) {
-                'अ', 'आ', 'ऑ' -> emit("a", i, i + 1)
+                'अ', 'आ' -> emit("a", i, i + 1)
                 'इ', 'ई' -> emit("i", i, i + 1)
                 'उ', 'ऊ' -> emit("u", i, i + 1)
-                'ए', 'ऐ' -> emit("e", i, i + 1)
-                'ओ', 'औ' -> emit("o", i, i + 1)
+                'ए', 'ऐ', 'ऍ', 'ॲ' -> emit("e", i, i + 1)
+                'ओ', 'औ', 'ऑ' -> emit("o", i, i + 1)
                 'ऋ' -> emit("ri", i, i + 1)
                 '\u0902', '\u0901' -> emit("n", i, i + 1) // anusvara / chandrabindu
                 '\u0903' -> emit("h", i, i + 1) // visarga
@@ -424,8 +567,8 @@ object HindiTransliterator {
         '\u093F', '\u0940' -> "i" // ि ी
         '\u0941', '\u0942' -> "u" // ु ू
         '\u0943' -> "ri" // ृ
-        '\u0947', '\u0948' -> "e" // े ै
-        '\u094B', '\u094C' -> "o" // ो ौ
+        '\u0945', '\u0946', '\u0947', '\u0948' -> "e" // ॅ े ै
+        '\u0949', '\u094A', '\u094B', '\u094C' -> "o" // ॉ ो ौ
         else -> ""
     }
 

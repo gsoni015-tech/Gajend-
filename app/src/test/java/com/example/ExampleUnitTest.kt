@@ -1302,5 +1302,76 @@ class ExampleUnitTest {
     assertEquals("संबंध", com.example.pdf.text.HindiTransliterator.suggestDevanagariDisplay("sambandh"))
     assertNull(com.example.pdf.text.HindiTransliterator.suggestDevanagariDisplay("परिवार"))
   }
+
+  @Test
+  fun englishFirstSearch_andMangalLoanwords_workWithoutFalseKrutiDev() {
+    // 1. Normal English PDFs with URLs, slashes, math symbols, or accents must NOT be treated as Kruti Dev
+    val englishDoc = "Invoice for café & résumé: https://example.com/a/b and/or 50 m² ± 2% (a=b); total due."
+    assertFalse(KrutiDevConverter.isLikelyKrutiDev(englishDoc))
+    val engMatches = com.example.pdf.text.PdfTextExtractor.search(
+      pageTextMap = mapOf(0 to englishDoc),
+      query = "invoice",
+      totalPages = 1
+    )
+    assertEquals(1, engMatches.size)
+    assertEquals(com.example.pdf.text.SearchMatchKind.EXACT, engMatches.first().matchKind)
+    assertTrue(engMatches.first().matchSnippet.contains("Invoice", ignoreCase = true))
+
+    // 2. Reverse Kruti Dev must NOT fire on plain English letters against Mangal Unicode Hindi text
+    val mangalText = "हमारा कार्यालय खुला है"
+    assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual(mangalText, "k"))
+    assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual(mangalText, "s"))
+    assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual(mangalText, "a"))
+    assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual(mangalText, "in"))
+
+    // 3. Exact English matches must rank BEFORE cross-script Unicode Hindi (Mangal) matches
+    val rankedMatches = com.example.pdf.text.PdfTextExtractor.search(
+      pageTextMap = mapOf(
+        0 to "यह रिपोर्ट प्रस्तुत की गई है",
+        1 to "Monthly report summary attached"
+      ),
+      query = "report",
+      totalPages = 2
+    )
+    assertEquals(2, rankedMatches.size)
+    assertEquals(2, rankedMatches[0].pageNumber)
+    assertEquals(com.example.pdf.text.SearchMatchKind.EXACT, rankedMatches[0].matchKind)
+    assertEquals(1, rankedMatches[1].pageNumber)
+    assertEquals(com.example.pdf.text.SearchMatchKind.HINDI_UNICODE, rankedMatches[1].matchKind)
+    assertEquals("रिपोर्ट", rankedMatches[1].matchedText)
+
+    // 4. English words written in Mangal / Unicode Hindi match cleanly when searched in English
+    val loanwordCases = listOf(
+      "वार्षिक रिपोर्ट संलग्न है" to "report",
+      "पुलिस स्टेशन में सूचना" to "police",
+      "मुख्य ऑफिस खुला है" to "office",
+      "अंतिम नोटिस जारी किया" to "notice",
+      "मोबाइल नंबर लिखें" to "number",
+      "नया ऑर्डर पारित हुआ" to "order",
+      "यह लेटर देखें" to "letter",
+      "सेक्शन 420 के अंतर्गत" to "section",
+      "इस केस की सुनवाई" to "case",
+      "अंतिम डेट तय हुई" to "date",
+      "आवेदक का नेम दर्ज है" to "name",
+      "पेज संख्या 3" to "page",
+      "यह फाइल बंद है" to "file",
+      "बिजली बिल जमा करें" to "bill",
+      "हाई कोर्ट का निर्णय" to "court",
+      "बैंक खाता संख्या" to "bank",
+      "ऑनलाइन आवेदन करें" to "online",
+      "इस फॉर्म को भरें" to "form",
+      "डॉक्टर की रिपोर्ट" to "doctor"
+    )
+    for ((hindiLine, engQuery) in loanwordCases) {
+      val hit = com.example.pdf.text.DocumentSearchUtils.findMultilingual(hindiLine, engQuery)
+      assertNotNull("Expected '$engQuery' to match Mangal Hindi '$hindiLine'", hit)
+      assertEquals(com.example.pdf.text.SearchMatchKind.HINDI_UNICODE, hit!!.kind)
+    }
+
+    // 5. Negative checks: unrelated words must NOT falsely match
+    assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual("हमारा परिवार बड़ा है", "parivad"))
+    assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual("राशि कोट में है", "cat"))
+    assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual("इस विषय में एक नया नियम", "an"))
+  }
 }
 

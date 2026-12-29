@@ -466,7 +466,7 @@ fun PdfViewerScreen(
                             OutlinedTextField(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
-                                placeholder = { Text("Search any language...", fontSize = 12.sp) },
+                                placeholder = { Text("Search English or Hindi...", fontSize = 12.sp) },
                                 singleLine = true,
                                 modifier = Modifier
                                     .weight(1f)
@@ -942,14 +942,32 @@ fun PdfViewerScreen(
 
             // Multilingual Search Results List & Snippet Overlay
             if (isSearchActive) {
-                val hindiHint = remember(searchQuery) {
-                    HindiTransliterator.suggestDevanagariDisplay(searchQuery)
+                val crossScriptSummary = remember(searchMatches) {
+                    val hindiHits = searchMatches
+                        .filter { it.matchKind == com.example.pdf.text.SearchMatchKind.HINDI_UNICODE && it.matchedText.isNotBlank() }
+                    val krutiHits = searchMatches
+                        .filter { it.matchKind == com.example.pdf.text.SearchMatchKind.KRUTI_DEV && it.matchedText.isNotBlank() }
+                    if (hindiHits.isEmpty() && krutiHits.isEmpty()) {
+                        null
+                    } else {
+                        val label = when {
+                            hindiHits.isNotEmpty() && krutiHits.isNotEmpty() -> "Matched in Hindi & Kruti Dev:"
+                            hindiHits.isNotEmpty() -> "Matched in Hindi:"
+                            else -> "Matched in Kruti Dev:"
+                        }
+                        val terms = (hindiHits + krutiHits)
+                            .map { it.matchedText }
+                            .distinct()
+                            .take(3)
+                            .joinToString(", ")
+                        label to terms
+                    }
                 }
                 Column(
                     modifier = Modifier.align(Alignment.TopCenter),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    if (hindiHint != null && searchQuery.trim().length >= 2) {
+                    if (crossScriptSummary != null) {
                         Surface(
                             modifier = Modifier
                                 .padding(horizontal = 16.dp, vertical = 4.dp)
@@ -964,15 +982,17 @@ fun PdfViewerScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "Hindi + Kruti Dev match:",
+                                    text = crossScriptSummary.first,
                                     fontSize = 11.sp,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                                 )
                                 Text(
-                                    text = hindiHint,
+                                    text = crossScriptSummary.second,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }

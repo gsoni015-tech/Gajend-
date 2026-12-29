@@ -209,6 +209,29 @@ fun PdfSearchResultsListOverlay(
                                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                         )
                                     }
+                                    if (match.matchKind != com.example.pdf.text.SearchMatchKind.EXACT) {
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(5.dp),
+                                            color = if (match.matchKind == com.example.pdf.text.SearchMatchKind.HINDI_UNICODE) {
+                                                Color(0xFF065F46)
+                                            } else {
+                                                Color(0xFF7C2D12)
+                                            }
+                                        ) {
+                                            Text(
+                                                text = if (match.matchKind == com.example.pdf.text.SearchMatchKind.HINDI_UNICODE) {
+                                                    "Hindi"
+                                                } else {
+                                                    "Kruti"
+                                                },
+                                                color = Color.White,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         text = highlightSearchSnippet(match.matchSnippet, query, isActive = isActive),

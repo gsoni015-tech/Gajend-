@@ -4,10 +4,24 @@ import com.example.util.KrutiDevConverter
 import java.text.Normalizer
 import java.util.Locale
 
+enum class SearchMatchKind {
+    EXACT,
+    HINDI_UNICODE,
+    KRUTI_DEV
+}
+
+data class MultilingualMatch(
+    val startIndex: Int,
+    val length: Int,
+    val kind: SearchMatchKind
+)
+
 /**
- * Language-agnostic and cross-font text normalization and matching helpers supporting
- * Hindi (Devanagari Unicode & Kruti Dev / DevLys legacy fonts), English, Indic scripts,
- * Arabic, CJK, ligatures, kerning-spaced PDF glyphs, and Latin diacritics.
+ * English-first, script-agnostic text normalization and matching helpers supporting:
+ * 1. Exact English, Unicode Hindi (Mangal / Noto / Nirmala / OCR), digits, and any Unicode script
+ * 2. Diacritics, ligatures, kerning-spaced PDF glyphs, and Devanagari <-> ASCII numerals
+ * 3. English/Hinglish -> Unicode Hindi (Mangal / OCR) phonetic matching
+ * 4. Optional legacy Kruti Dev / DevLys cross-font matching (ONLY when text is actually Kruti Dev)
  */
 object DocumentSearchUtils {
 
@@ -37,20 +51,17 @@ object DocumentSearchUtils {
         needle: String,
         assumeKrutiDev: Boolean = false
     ): Boolean {
-        return indexOfMultilingual(
+        return findMultilingual(
             haystack = haystack,
             needle = needle,
             startIndex = 0,
             assumeKrutiDev = assumeKrutiDev
-        ).first >= 0
+        ) != null
     }
 
     /**
-     * Finds [needle] inside [haystack] using NFKC normalization, whitespace collapsing,
-     * kerning-space tolerance, Latin diacritic folding, digit-script equivalence, and
-     * automatic Kruti Dev <-> Unicode Hindi cross-font matching.
-     *
-     * @return Pair(startIndexInNormalizedHaystack, matchedLength), or (-1, 0) if not found.
+     * Backward-compatible wrapper returning Pair(startIndexInNormalizedHaystack, matchedLength),
+     * or (-1, 0) if not found.
      */
     fun indexOfMultilingual(
         haystack: String,
@@ -58,20 +69,35 @@ object DocumentSearchUtils {
         startIndex: Int = 0,
         assumeKrutiDev: Boolean = false
     ): Pair<Int, Int> {
+        val hit = findMultilingual(haystack, needle, startIndex, assumeKrutiDev)
+        return if (hit != null) hit.startIndex to hit.length else -1 to 0
+    }
+
+    /**
+     * Finds [needle] inside [haystack] with strict English/direct-first priority:
+     * exact/NFKC -> multi-word whitespace -> diacritics -> digit scripts -> kerning (>=3 chars)
+     * -> Unicode Hindi (Mangal/OCR) phonetic -> legacy Kruti Dev (only when genuinely Kruti Dev).
+     */
+    fun findMultilingual(
+        haystack: String,
+        needle: String,
+        startIndex: Int = 0,
+        assumeKrutiDev: Boolean = false
+    ): MultilingualMatch? {
         val cleanNeedle = normalizeForMatching(needle)
-        if (cleanNeedle.isEmpty() || haystack.isEmpty()) return -1 to 0
+        if (cleanNeedle.isEmpty() || haystack.isEmpty()) return null
 
         val normalizedHaystack = normalizeUnicode(haystack)
-        if (normalizedHaystack.isEmpty()) return -1 to 0
+        if (normalizedHaystack.isEmpty()) return null
         val safeStart = startIndex.coerceIn(0, normalizedHaystack.length)
 
-        // 1. Direct NFKC case-insensitive match
+        // 1. Direct NFKC case-insensitive match (English, Mangal Unicode Hindi, digits, any script)
         val directIdx = normalizedHaystack.indexOf(cleanNeedle, safeStart, ignoreCase = true)
         if (directIdx >= 0) {
-            return directIdx to cleanNeedle.length
+            return MultilingualMatch(directIdx, cleanNeedle.length, SearchMatchKind.EXACT)
         }
 
-        // 2. Whitespace-tolerant regex match (handles line wraps or double kerning spaces in PDFs)
+        // 2. Whitespace-tolerant regex match (handles line wraps or double spaces in PDFs)
         val tokens = cleanNeedle.split(' ').filter { it.isNotEmpty() }
         if (tokens.size in 2..12) {
             val match = runCatching {
@@ -79,37 +105,27 @@ object DocumentSearchUtils {
                 Regex(pattern, setOf(RegexOption.IGNORE_CASE)).find(normalizedHaystack, safeStart)
             }.getOrNull()
             if (match != null) {
-                return match.range.first to (match.range.last - match.range.first + 1)
+                return MultilingualMatch(
+                    match.range.first,
+                    match.range.last - match.range.first + 1,
+                    SearchMatchKind.EXACT
+                )
             }
         }
 
-        // 3. Kerning / spaced-character PDF match (e.g. "I n v o i c e" or "भ ा र त" -> "भारत")
-        val compactNeedle = cleanNeedle.filter { !it.isWhitespace() }
-        if (compactNeedle.length in 2..16 && normalizedHaystack.length <= 60_000 && normalizedHaystack.contains(' ')) {
-            val kernMatch = runCatching {
-                val charPattern = compactNeedle
-                    .map { Regex.escape(it.toString()) }
-                    .joinToString("\\s{0,3}")
-                Regex(charPattern, setOf(RegexOption.IGNORE_CASE)).find(normalizedHaystack, safeStart)
-            }.getOrNull()
-            if (kernMatch != null) {
-                return kernMatch.range.first to (kernMatch.range.last - kernMatch.range.first + 1)
-            }
-        }
-
-        // 4. Latin-only diacritic-folded fallback (e.g., "cafe" matching "café") — preserves Devanagari matras strictly
+        // 3. Latin-only diacritic-folded fallback (e.g., "cafe" matching "café") — preserves Devanagari matras strictly
         if (cleanNeedle.all { it.code < 0x0250 }) {
             val foldedNeedle = foldLatinDiacritics(cleanNeedle)
             val foldedHaystack = foldLatinDiacritics(normalizedHaystack)
             if (foldedHaystack.length == normalizedHaystack.length) {
                 val foldedIdx = foldedHaystack.indexOf(foldedNeedle, safeStart, ignoreCase = true)
                 if (foldedIdx >= 0) {
-                    return foldedIdx to foldedNeedle.length
+                    return MultilingualMatch(foldedIdx, foldedNeedle.length, SearchMatchKind.EXACT)
                 }
             }
         }
 
-        // 5. Devanagari <-> ASCII digit normalization (e.g. "2025" <-> "२०२५")
+        // 4. Devanagari <-> ASCII digit normalization (e.g. "2025" <-> "२०२५")
         if (cleanNeedle.any { it in '0'..'9' || it in '\u0966'..'\u096F' } &&
             normalizedHaystack.any { it in '\u0966'..'\u096F' || it in '0'..'9' }
         ) {
@@ -117,41 +133,54 @@ object DocumentSearchUtils {
             val asciiHaystack = foldDevanagariDigits(normalizedHaystack)
             val digitIdx = asciiHaystack.indexOf(asciiNeedle, safeStart, ignoreCase = true)
             if (digitIdx >= 0) {
-                return digitIdx to asciiNeedle.length
+                return MultilingualMatch(digitIdx, asciiNeedle.length, SearchMatchKind.EXACT)
             }
         }
 
-        // 6. Cross-font Kruti Dev <-> Unicode Devanagari matching
-        val needleHasDevanagari = cleanNeedle.any { it in '\u0900'..'\u097F' }
-        val haystackHasDevanagari = normalizedHaystack.any { it in '\u0900'..'\u097F' }
-
-        if (assumeKrutiDev || (!haystackHasDevanagari && (needleHasDevanagari || KrutiDevConverter.isLikelyKrutiDev(normalizedHaystack)))) {
-            val tail = if (safeStart > 0) normalizedHaystack.substring(safeStart) else normalizedHaystack
-            val unicodeTail = KrutiDevConverter.krutiDevToUnicode(tail)
-            val uniMatchIdx = findInConvertedText(unicodeTail, cleanNeedle)
-            if (uniMatchIdx >= 0) {
-                val ratio = if (unicodeTail.isNotEmpty()) tail.length.toFloat() / unicodeTail.length.toFloat() else 1f
-                val approxStart = (safeStart + (uniMatchIdx * ratio).toInt())
-                    .coerceIn(safeStart, (normalizedHaystack.length - 1).coerceAtLeast(safeStart))
-                val approxLen = ((cleanNeedle.length * ratio).toInt())
-                    .coerceIn(1, (normalizedHaystack.length - approxStart).coerceAtLeast(1))
-                return approxStart to approxLen
-            }
-        }
-
-        // Reverse: user pasted Kruti Dev text into Search box while document is Unicode Devanagari
-        if (haystackHasDevanagari && !needleHasDevanagari) {
-            val convertedNeedle = KrutiDevConverter.krutiDevToUnicode(cleanNeedle)
-            if (convertedNeedle != cleanNeedle && convertedNeedle.any { it in '\u0900'..'\u097F' }) {
-                val revIdx = findInConvertedText(normalizedHaystack, convertedNeedle, safeStart)
-                if (revIdx >= 0) {
-                    return revIdx to convertedNeedle.length.coerceAtMost(normalizedHaystack.length - revIdx)
+        // 5. Kerning / spaced-character PDF match (e.g. "I n v o i c e" or "भ ा र त" -> "भारत")
+        //    Requires >= 3 chars so short 2-letter English queries ("an", "in") don't match across spaces.
+        val compactNeedle = cleanNeedle.filter { !it.isWhitespace() }
+        if (compactNeedle.length in 3..16 && normalizedHaystack.length <= 60_000 && normalizedHaystack.contains(' ')) {
+            val kernMatch = runCatching {
+                val charPattern = compactNeedle
+                    .map { Regex.escape(it.toString()) }
+                    .joinToString("\\s{0,3}")
+                Regex(charPattern, setOf(RegexOption.IGNORE_CASE)).find(normalizedHaystack, safeStart)
+            }.getOrNull()
+            if (kernMatch != null) {
+                val matchedText = kernMatch.value
+                // Avoid matching across normal punctuation or accidental mid-sentence runs
+                if (!matchedText.contains('\n') || tokens.size > 1) {
+                    return MultilingualMatch(
+                        kernMatch.range.first,
+                        kernMatch.range.last - kernMatch.range.first + 1,
+                        SearchMatchKind.EXACT
+                    )
                 }
             }
         }
 
-        // 7. Roman-Hindi (Hinglish) phonetic match -> Unicode Hindi / OCR Hindi / Kruti Dev
-        //    e.g., typing "parivad", "pariwad", "parivaad", or "pari" matches "परिवाद" (and Kruti Dev "ifjokn")
+        val needleHasDevanagari = cleanNeedle.any { it in '\u0900'..'\u097F' }
+        val haystackHasDevanagari = normalizedHaystack.any { it in '\u0900'..'\u097F' }
+        val isHaystackKruti = !haystackHasDevanagari &&
+            (assumeKrutiDev || KrutiDevConverter.isLikelyKrutiDev(normalizedHaystack))
+
+        // 6. Reverse Kruti Dev: ONLY when the user genuinely pasted Kruti Dev text (never on English/Hinglish!)
+        if (haystackHasDevanagari && !needleHasDevanagari && KrutiDevConverter.isLikelyKrutiDev(cleanNeedle)) {
+            val convertedNeedle = KrutiDevConverter.krutiDevToUnicode(cleanNeedle)
+            if (convertedNeedle != cleanNeedle && convertedNeedle.any { it in '\u0900'..'\u097F' }) {
+                val revIdx = findInConvertedText(normalizedHaystack, convertedNeedle, safeStart)
+                if (revIdx >= 0) {
+                    return MultilingualMatch(
+                        revIdx,
+                        convertedNeedle.length.coerceAtMost(normalizedHaystack.length - revIdx),
+                        SearchMatchKind.HINDI_UNICODE
+                    )
+                }
+            }
+        }
+
+        // 7. English / Hinglish phonetic match -> Unicode Hindi (Mangal / Noto / OCR) FIRST!
         if (!needleHasDevanagari && cleanNeedle.all { it in 'a'..'z' || it in 'A'..'Z' || it.isWhitespace() }) {
             if (haystackHasDevanagari) {
                 val phoneticHit = HindiTransliterator.findRomanInDevanagari(
@@ -160,28 +189,56 @@ object DocumentSearchUtils {
                     startIndex = safeStart
                 )
                 if (phoneticHit != null) {
-                    return phoneticHit.startIndex to phoneticHit.length
-                }
-            } else if (assumeKrutiDev || KrutiDevConverter.isLikelyKrutiDev(normalizedHaystack)) {
-                val tail = if (safeStart > 0) normalizedHaystack.substring(safeStart) else normalizedHaystack
-                val unicodeTail = KrutiDevConverter.krutiDevToUnicode(tail)
-                val phoneticHit = HindiTransliterator.findRomanInDevanagari(
-                    devanagariText = unicodeTail,
-                    romanQuery = cleanNeedle,
-                    startIndex = 0
-                )
-                if (phoneticHit != null && unicodeTail.isNotEmpty()) {
-                    val ratio = tail.length.toFloat() / unicodeTail.length.toFloat()
-                    val approxStart = (safeStart + (phoneticHit.startIndex * ratio).toInt())
-                        .coerceIn(safeStart, (normalizedHaystack.length - 1).coerceAtLeast(safeStart))
-                    val approxLen = ((phoneticHit.length * ratio).toInt())
-                        .coerceIn(1, (normalizedHaystack.length - approxStart).coerceAtLeast(1))
-                    return approxStart to approxLen
+                    return MultilingualMatch(
+                        phoneticHit.startIndex,
+                        phoneticHit.length,
+                        SearchMatchKind.HINDI_UNICODE
+                    )
                 }
             }
         }
 
-        return -1 to 0
+        // 8. Legacy Kruti Dev page matching (only when the document page is genuinely Kruti Dev,
+        //    OR the user explicitly typed Unicode Devanagari to search a non-Unicode page)
+        if (isHaystackKruti || (!haystackHasDevanagari && needleHasDevanagari)) {
+            val tail = if (safeStart > 0) normalizedHaystack.substring(safeStart) else normalizedHaystack
+            val unicodeTail = KrutiDevConverter.krutiDevToUnicode(tail)
+            if (unicodeTail.any { it in '\u0900'..'\u097F' }) {
+                val uniMatchIdx = if (needleHasDevanagari) {
+                    findInConvertedText(unicodeTail, cleanNeedle)
+                } else {
+                    -1
+                }
+                if (uniMatchIdx >= 0) {
+                    val ratio = if (unicodeTail.isNotEmpty()) tail.length.toFloat() / unicodeTail.length.toFloat() else 1f
+                    val approxStart = (safeStart + (uniMatchIdx * ratio).toInt())
+                        .coerceIn(safeStart, (normalizedHaystack.length - 1).coerceAtLeast(safeStart))
+                    val approxLen = ((cleanNeedle.length * ratio).toInt())
+                        .coerceIn(1, (normalizedHaystack.length - approxStart).coerceAtLeast(1))
+                    return MultilingualMatch(approxStart, approxLen, SearchMatchKind.KRUTI_DEV)
+                }
+
+                if (!needleHasDevanagari && isHaystackKruti &&
+                    cleanNeedle.all { it in 'a'..'z' || it in 'A'..'Z' || it.isWhitespace() }
+                ) {
+                    val phoneticHit = HindiTransliterator.findRomanInDevanagari(
+                        devanagariText = unicodeTail,
+                        romanQuery = cleanNeedle,
+                        startIndex = 0
+                    )
+                    if (phoneticHit != null) {
+                        val ratio = tail.length.toFloat() / unicodeTail.length.toFloat()
+                        val approxStart = (safeStart + (phoneticHit.startIndex * ratio).toInt())
+                            .coerceIn(safeStart, (normalizedHaystack.length - 1).coerceAtLeast(safeStart))
+                        val approxLen = ((phoneticHit.length * ratio).toInt())
+                            .coerceIn(1, (normalizedHaystack.length - approxStart).coerceAtLeast(1))
+                        return MultilingualMatch(approxStart, approxLen, SearchMatchKind.KRUTI_DEV)
+                    }
+                }
+            }
+        }
+
+        return null
     }
 
     private fun findInConvertedText(

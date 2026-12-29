@@ -297,37 +297,63 @@ object KrutiDevConverter {
             c == '\u0901' || c == '\u0902' || c == '\u0903' // chandrabindu, anusvara, visarga
     }
 
+    private val ENGLISH_STOPWORDS = setOf(
+        "the", "and", "for", "with", "from", "this", "that", "are", "was", "were",
+        "have", "has", "not", "but", "you", "your", "our", "all", "can", "will",
+        "page", "date", "name", "total", "amount", "invoice", "report", "please",
+        "document", "office", "number", "address", "email", "http", "https"
+    )
+
+    private val UNAMBIGUOUS_KRUTI_CHARS = setOf(
+        '˜', 'ø', 'ý', 'þ', 'ð', 'ñ', '¶', 'Ø', 'Ç', 'È', 'É', 'Ê',
+        'À', 'Á', 'Â', 'Ã', 'Ä', 'Å', 'Æ', 'µ', '´', '¿'
+    )
+
+    private val KRUTI_CEDILLA_PREFIX_REGEX = Regex("\\bç[a-zA-Z]{2,}|çfr|çi|çk|çca|ç[a-z]{1,2}=")
+
+    private val KRUTI_EXACT_TOKENS = listOf(
+        "vks", "vkS", "bZ", "lsok esa", "egksn;", "dk;kZy;", "ljdkj",
+        "izfrfyfi", "çfrfyfi", "fnukad", "i=kad", "foHkkx", "vf/kdkjh",
+        "jktLFkku", "dk;Z", "vkns'k", "fu;e", "gLrk{kj", "mijksDr",
+        "d`i;k", "blfy,", "gSa", "tkrk gS", "fd;k", "fy,", "esa ", "Hkkjr"
+    )
+
+    private val KRUTI_DIGRAPH_REGEX = Regex(
+        "\\b(?:[A-Za-z]*k;k[A-Za-z]*|[A-Za-z]+y;|i=[A-Za-z]*|\\[[kKgGcCjJtTdDpPbB]|/[kKgGcCjJtTdDpPbB])"
+    )
+
     fun isLikelyKrutiDev(text: String): Boolean {
         if (text.isBlank()) return false
-        val sample = text.take(600)
-        // If text already contains Unicode Devanagari, it is not legacy Kruti Dev encoding
+        val sample = text.take(800)
+        // If text already contains Unicode Devanagari (Mangal/Noto/OCR), it is NOT legacy Kruti Dev encoding
         if (sample.any { it in '\u0900'..'\u097F' }) return false
 
-        // 1. High-confidence special characters used in Kruti Dev 010
-        val specialKrutiChars = listOf(
-            "ç", "˜", "ø", "ù", "ú", "û", "ü", "ý", "þ", "å", "æ", "è",
-            "é", "ê", "ë", "ì", "í", "î", "ï", "ð", "ñ", "ò", "ó", "ô",
-            "õ", "ö", "÷", "»", "±", "²", "³", "´", "µ", "¶", "·", "¸",
-            "¹", "º", "½", "¾", "¿", "À", "Á", "Â", "Ã", "Ä", "Å", "Æ",
-            "Ç", "È", "É", "Ê", "Ø"
-        )
-        if (specialKrutiChars.any { sample.contains(it) }) return true
-
-        // 2. Common ASCII-only Kruti Dev 010 letter sequences & punctuation inside words
-        val asciiKrutiTokens = listOf(
-            "vks", "vkS", "bZ", "lsok esa", "egksn;", "dk;kZy;", "ljdkj",
-            "izfrfyfi", "fnukad", "i=kad", "foHkkx", "vf/kdkjh", "jktLFkku",
-            "dk;Z", "vkns'k", "fu;e", "gLrk{kj", "mijksDr", "d`i;k", "blfy,",
-            "gSa", "tkrk gS", "fd;k", "fy,", "esa ", "Hkkjr"
-        )
         var score = 0
-        for (token in asciiKrutiTokens) {
+        for (token in KRUTI_EXACT_TOKENS) {
             if (sample.contains(token)) score += 2
         }
-        // Semicolon, '[' or '/' directly attached to letters is a classic Kruti Dev marker (e.g., ';', '[k', '/k')
-        val midWordPunctuationRegex = Regex("[A-Za-z][;/\\[\\\\=][A-Za-z]|[;/\\[\\\\=][A-Za-z]{2,}")
-        score += midWordPunctuationRegex.findAll(sample).count()
+        for (ch in sample) {
+            if (ch in UNAMBIGUOUS_KRUTI_CHARS) {
+                score += 2
+                if (score >= 8) break
+            }
+        }
+        if (KRUTI_CEDILLA_PREFIX_REGEX.containsMatchIn(sample)) {
+            score += 2
+        }
+        score += KRUTI_DIGRAPH_REGEX.findAll(sample).count().coerceAtMost(4)
 
-        return score >= 2
+        val lowerWords = sample.lowercase().split(Regex("[^a-z]+"))
+        var englishHits = 0
+        val seenEnglish = HashSet<String>()
+        for (w in lowerWords) {
+            if (w in ENGLISH_STOPWORDS && seenEnglish.add(w)) {
+                englishHits++
+                if (englishHits >= 3) break
+            }
+        }
+
+        // Require strong Kruti evidence when a page is visibly written in English
+        return if (englishHits >= 3) score >= 6 else score >= 2
     }
 }

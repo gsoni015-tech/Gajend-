@@ -19,7 +19,9 @@ data class TextSearchMatch(
     val matchSnippet: String,
     val occurrenceIndex: Int,
     val totalMatchesOnPage: Int,
-    val highlightRects: List<NormalizedTextRect> = emptyList()
+    val highlightRects: List<NormalizedTextRect> = emptyList(),
+    val matchKind: SearchMatchKind = SearchMatchKind.EXACT,
+    val matchedText: String = ""
 )
 
 data class PageTextContent(
@@ -398,11 +400,13 @@ object PdfTextExtractor {
         totalPages: Int = 1
     ): List<TextSearchMatch> {
         if (!DocumentSearchUtils.isSearchableQuery(query)) return emptyList()
-        val results = mutableListOf<TextSearchMatch>()
+        val exactResults = mutableListOf<TextSearchMatch>()
+        val hindiResults = mutableListOf<TextSearchMatch>()
+        val krutiResults = mutableListOf<TextSearchMatch>()
 
         try {
             for ((pageIdx, rawText) in pageTextMap.entries.sortedBy { it.key }) {
-                if (results.size >= MAX_SEARCH_MATCHES_TOTAL) break
+                if (exactResults.size + hindiResults.size + krutiResults.size >= MAX_SEARCH_MATCHES_TOTAL) break
                 val layout = pageLayoutMap[pageIdx]
                 val useLayoutText = layout != null && layout.indexedText.isNotBlank() && layout.spans.isNotEmpty()
                 // layout.indexedText is already Unicode-normalized during assemblePageLayout; keep exact indices for span bounds
@@ -415,15 +419,17 @@ object PdfTextExtractor {
                 val isPageKruti = KrutiDevConverter.isLikelyKrutiDev(text)
                 val pageNum = (pageIdx + 1).coerceAtLeast(1)
                 var startIndex = 0
-                val tempMatches = mutableListOf<Pair<String, List<NormalizedTextRect>>>()
+                val tempMatches = mutableListOf<TextSearchMatch>()
 
                 while (startIndex < text.length && tempMatches.size < MAX_SEARCH_MATCHES_PER_PAGE) {
-                    val (matchIdx, matchLen) = DocumentSearchUtils.indexOfMultilingual(
+                    val hit = DocumentSearchUtils.findMultilingual(
                         haystack = text,
                         needle = query,
                         startIndex = startIndex,
                         assumeKrutiDev = isPageKruti
-                    )
+                    ) ?: break
+                    val matchIdx = hit.startIndex
+                    val matchLen = hit.length
                     if (matchIdx < 0 || matchLen <= 0 || matchIdx >= text.length) break
                     val safeLen = matchLen.coerceAtMost(text.length - matchIdx)
 
@@ -431,6 +437,13 @@ object PdfTextExtractor {
                         runCatching { layout.findRectsForRange(matchIdx, safeLen) }.getOrDefault(emptyList())
                     } else {
                         emptyList()
+                    }
+
+                    val rawMatched = text.substring(matchIdx, matchIdx + safeLen).trim()
+                    val readableMatched = if (isPageKruti && hit.kind == SearchMatchKind.KRUTI_DEV) {
+                        KrutiDevConverter.krutiDevToUnicode(rawMatched)
+                    } else {
+                        rawMatched
                     }
 
                     val snippetStart = (matchIdx - 32).coerceAtLeast(0)
@@ -445,22 +458,28 @@ object PdfTextExtractor {
                         readableSnippet +
                         (if (snippetEnd < text.length) "..." else "")
 
-                    tempMatches.add(snippet to rects)
+                    tempMatches.add(
+                        TextSearchMatch(
+                            pageIndex = pageIdx,
+                            pageNumber = pageNum,
+                            matchSnippet = snippet,
+                            occurrenceIndex = tempMatches.size + 1,
+                            totalMatchesOnPage = 0,
+                            highlightRects = rects,
+                            matchKind = hit.kind,
+                            matchedText = readableMatched
+                        )
+                    )
                     startIndex = (matchIdx + safeLen).coerceAtLeast(startIndex + 1)
                 }
 
-                tempMatches.forEachIndexed { occIdx, (snippet, rects) ->
-                    if (results.size < MAX_SEARCH_MATCHES_TOTAL) {
-                        results.add(
-                            TextSearchMatch(
-                                pageIndex = pageIdx,
-                                pageNumber = pageNum,
-                                matchSnippet = snippet,
-                                occurrenceIndex = occIdx + 1,
-                                totalMatchesOnPage = tempMatches.size,
-                                highlightRects = rects
-                            )
-                        )
+                val pageTotal = tempMatches.size
+                for (item in tempMatches) {
+                    val finalized = item.copy(totalMatchesOnPage = pageTotal)
+                    when (finalized.matchKind) {
+                        SearchMatchKind.EXACT -> exactResults.add(finalized)
+                        SearchMatchKind.HINDI_UNICODE -> hindiResults.add(finalized)
+                        SearchMatchKind.KRUTI_DEV -> krutiResults.add(finalized)
                     }
                 }
             }
@@ -470,7 +489,23 @@ object PdfTextExtractor {
             // Return whatever valid matches were found so far
         }
 
-        return results
+        val combined = ArrayList<TextSearchMatch>(
+            (exactResults.size + hindiResults.size + krutiResults.size).coerceAtMost(MAX_SEARCH_MATCHES_TOTAL)
+        )
+        // Always prioritize exact/direct matches first, then Mangal/Unicode Hindi, then legacy Kruti Dev
+        for (m in exactResults) {
+            if (combined.size >= MAX_SEARCH_MATCHES_TOTAL) break
+            combined.add(m)
+        }
+        for (m in hindiResults) {
+            if (combined.size >= MAX_SEARCH_MATCHES_TOTAL) break
+            combined.add(m)
+        }
+        for (m in krutiResults) {
+            if (combined.size >= MAX_SEARCH_MATCHES_TOTAL) break
+            combined.add(m)
+        }
+        return combined
     }
 
     private fun readBytesBounded(input: java.io.InputStream, maxBytes: Long): ByteArray? {
