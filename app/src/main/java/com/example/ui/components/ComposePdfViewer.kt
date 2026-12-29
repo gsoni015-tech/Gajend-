@@ -122,10 +122,13 @@ import androidx.compose.ui.unit.sp
 import com.example.pdf.PdfDecryptHelper
 import com.example.pdf.PdfDecryptResult
 import com.example.pdf.PdfPasswordHints
+import com.example.pdf.render.PdfAnnotShape
+import com.example.pdf.render.PdfAnnotationOverlay
 import com.example.pdf.render.PdfRenderEngine
 import com.example.pdf.render.PdfTileDescriptor
 import com.example.pdf.render.PdfTileMath
 import com.example.pdf.render.TileKey
+import com.example.pdf.render.drawPdfAnnotationShapes
 import com.example.pdf.text.NormalizedTextRect
 import com.example.ui.viewmodel.ReaderThemeMode
 import kotlinx.coroutines.CancellationException
@@ -201,6 +204,9 @@ fun ComposePdfViewer(
     var submittedPassword by remember(file, uriString) { mutableStateOf<String?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
     var activePageNumber by remember(file, uriString) { mutableIntStateOf((targetPage ?: 1).coerceAtLeast(1)) }
+    var pageAnnotationsMap by remember(file, uriString, submittedPassword, reloadTrigger) {
+        mutableStateOf<Map<Int, List<PdfAnnotShape>>>(emptyMap())
+    }
 
     val latestOnDecryptedFileReady by rememberUpdatedState(onDecryptedFileReady)
 
@@ -410,6 +416,21 @@ fun ComposePdfViewer(
         }
     }
 
+    LaunchedEffect(renderEngine, activeTempFile, file, uriString, submittedPassword) {
+        if (renderEngine == null) {
+            pageAnnotationsMap = emptyMap()
+            return@LaunchedEffect
+        }
+        val sourceFile = activeTempFile ?: file
+        val passwordToUse = if (activeTempFile != null) null else submittedPassword
+        pageAnnotationsMap = PdfAnnotationOverlay.loadDocumentAnnotations(
+            file = sourceFile,
+            context = context,
+            uriString = uriString,
+            password = passwordToUse
+        )
+    }
+
     if (isLoading) {
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -492,6 +513,7 @@ fun ComposePdfViewer(
                 searchHighlightsByPage = searchHighlightsByPage,
                 activeSearchHighlightPageIndex = activeSearchHighlightPageIndex,
                 activeSearchHighlightRects = activeSearchHighlightRects,
+                pageAnnotationsMap = pageAnnotationsMap,
                 isPageLocked = isPageLocked,
                 onPageLongPress = onPageLongPress,
                 onPagePillClick = onPagePillClick,
@@ -509,6 +531,7 @@ fun ComposePdfViewer(
                 searchHighlightsByPage = searchHighlightsByPage,
                 activeSearchHighlightPageIndex = activeSearchHighlightPageIndex,
                 activeSearchHighlightRects = activeSearchHighlightRects,
+                pageAnnotationsMap = pageAnnotationsMap,
                 isPageLocked = isPageLocked,
                 onPageLongPress = onPageLongPress,
                 onPagePillClick = onPagePillClick,
@@ -1382,6 +1405,7 @@ private fun ContinuousVerticalViewer(
     searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = emptyMap(),
     activeSearchHighlightPageIndex: Int? = null,
     activeSearchHighlightRects: List<NormalizedTextRect> = emptyList(),
+    pageAnnotationsMap: Map<Int, List<PdfAnnotShape>> = emptyMap(),
     isPageLocked: Boolean = false,
     onPageLongPress: (Int) -> Unit = {},
     onPagePillClick: () -> Unit = {},
@@ -1478,7 +1502,8 @@ private fun ContinuousVerticalViewer(
                         zoomScale = currentScale,
                         highlightRects = searchHighlightsByPage[index].orEmpty(),
                         activeHighlightRects = pageActiveRects,
-                        activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0
+                        activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0,
+                        annotations = pageAnnotationsMap[index].orEmpty()
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                 }
@@ -1534,6 +1559,7 @@ private fun PagedHorizontalViewer(
     searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = emptyMap(),
     activeSearchHighlightPageIndex: Int? = null,
     activeSearchHighlightRects: List<NormalizedTextRect> = emptyList(),
+    pageAnnotationsMap: Map<Int, List<PdfAnnotShape>> = emptyMap(),
     isPageLocked: Boolean = false,
     onPageLongPress: (Int) -> Unit = {},
     onPagePillClick: () -> Unit = {},
@@ -1602,7 +1628,8 @@ private fun PagedHorizontalViewer(
                         zoomScale = currentScale,
                         highlightRects = searchHighlightsByPage[pageIndex].orEmpty(),
                         activeHighlightRects = pageActiveRects,
-                        activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0
+                        activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0,
+                        annotations = pageAnnotationsMap[pageIndex].orEmpty()
                     )
                 }
             }
@@ -1715,7 +1742,8 @@ fun PdfPageItem(
     zoomScale: Float = 1f,
     highlightRects: List<NormalizedTextRect> = emptyList(),
     activeHighlightRects: List<NormalizedTextRect> = emptyList(),
-    activePulseKey: Int = 0
+    activePulseKey: Int = 0,
+    annotations: List<PdfAnnotShape> = emptyList()
 ) {
     var bitmap by remember(renderEngine, pageIndex) {
         mutableStateOf(
@@ -1840,6 +1868,18 @@ fun PdfPageItem(
                                 colorFilter = colorFilter
                             )
                         }
+                    }
+                }
+
+                // Crisp ISO 32000 vector annotation overlay (Ink, Shapes, Lines, Stamps, FreeText, etc.)
+                if (annotations.isNotEmpty()) {
+                    val skipNativeTypes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawPdfAnnotationShapes(
+                            shapes = annotations,
+                            skipNativeRenderedTypes = skipNativeTypes,
+                            isDarkTheme = isDarkTheme
+                        )
                     }
                 }
 

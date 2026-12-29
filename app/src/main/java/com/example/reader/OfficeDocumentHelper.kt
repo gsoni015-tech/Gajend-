@@ -24,7 +24,12 @@ data class WordRun(
     val isBold: Boolean = false,
     val isItalic: Boolean = false,
     val fontName: String? = null,
-    val detectedFont: AppFonts.SupportedFont = AppFonts.SupportedFont.SYSTEM_DEFAULT
+    val detectedFont: AppFonts.SupportedFont = AppFonts.SupportedFont.SYSTEM_DEFAULT,
+    val isUnderline: Boolean = false,
+    val isStrike: Boolean = false,
+    val textColorArgb: Long? = null,
+    val highlightArgb: Long? = null,
+    val fontSizePt: Float? = null
 )
 
 data class WordParagraph(
@@ -33,7 +38,13 @@ data class WordParagraph(
     val isBold: Boolean = false,
     val fontName: String? = null,
     val detectedFont: AppFonts.SupportedFont = AppFonts.SupportedFont.SYSTEM_DEFAULT,
-    val runs: List<WordRun> = emptyList()
+    val runs: List<WordRun> = emptyList(),
+    val align: WordAlign = WordAlign.LEFT,
+    val bgArgb: Long? = null,
+    val borderBottomArgb: Long? = null,
+    val mediaElements: List<WordMediaElement> = emptyList(),
+    val isPageBreak: Boolean = false,
+    val isHeaderOrFooter: Boolean = false
 )
 
 data class WordDocument(
@@ -47,7 +58,8 @@ data class ExcelTableData(
     val headers: List<String>,
     val rows: List<List<String>>,
     val headerFonts: List<AppFonts.SupportedFont> = emptyList(),
-    val rowFonts: List<List<AppFonts.SupportedFont>> = emptyList()
+    val rowFonts: List<List<AppFonts.SupportedFont>> = emptyList(),
+    val visuals: ExcelSheetVisuals = ExcelSheetVisuals()
 )
 
 data class ExcelDocument(
@@ -146,41 +158,146 @@ object OfficeDocumentHelper {
         if (isDocx && resolvedFile != null) {
             try {
                 ZipFile(resolvedFile).use { zip ->
-                    val stylesEntry = zip.getEntry("word/styles.xml")
-                    if (stylesEntry != null) {
-                        zip.getInputStream(stylesEntry).use { input ->
-                            styleInfo = parseDocxStylesXml(input)
+                    val themeColors = zip.getEntry("word/theme/theme1.xml")?.let { entry ->
+                        zip.getInputStream(entry).use { ExcelVisualParser.parseThemeColors(it) }
+                    } ?: ExcelVisualParser.DEFAULT_THEME_COLORS
+
+                    val richStyleInfo = zip.getEntry("word/styles.xml")?.let { entry ->
+                        zip.getInputStream(entry).use { WordVisualParser.parseDocxRichStyles(it, themeColors) }
+                    } ?: DocxRichStyleInfo()
+                    styleInfo = DocxStyleInfo(richStyleInfo.defaultFont, richStyleInfo.styleFonts)
+
+                    // Bounded media/chart byte cache (prevents OOM on large media-heavy DOCX)
+                    var loadedMediaBytes = 0L
+                    val maxMediaBytes = 24L * 1024L * 1024L
+                    val entryBytesCache = HashMap<String, ByteArray>()
+                    val loadZipBytes: (String) -> ByteArray? = { path ->
+                        entryBytesCache[path] ?: run {
+                            val e = zip.getEntry(path)
+                            if (e != null && loadedMediaBytes < maxMediaBytes && (e.size <= 0 || e.size < 10L * 1024L * 1024L)) {
+                                try {
+                                    val b = zip.getInputStream(e).use { it.readBytes() }
+                                    if (loadedMediaBytes + b.size <= maxMediaBytes) {
+                                        loadedMediaBytes += b.size
+                                        entryBytesCache[path] = b
+                                        b
+                                    } else null
+                                } catch (_: Exception) { null }
+                            } else null
                         }
                     }
+
+                    val docRels = zip.getEntry("word/_rels/document.xml.rels")?.let { entry ->
+                        zip.getInputStream(entry).use { ExcelVisualParser.parseRelsMap(it, "word/document.xml") }
+                    } ?: emptyMap()
+
+                    // Parse primary header (letterheads / logos / stamps) if present
+                    val headerEntryName = zip.entries().asSequence()
+                        .map { it.name }
+                        .filter { it.matches(Regex("^word/header\\d+\\.xml$", RegexOption.IGNORE_CASE)) }
+                        .sorted()
+                        .firstOrNull()
+                    if (headerEntryName != null) {
+                        val hdrFile = headerEntryName.substringAfterLast('/')
+                        val hdrRels = zip.getEntry("word/_rels/$hdrFile.rels")?.let { e ->
+                            zip.getInputStream(e).use { ExcelVisualParser.parseRelsMap(it, headerEntryName) }
+                        } ?: emptyMap()
+                        zip.getEntry(headerEntryName)?.let { e ->
+                            val hdrParas = zip.getInputStream(e).use {
+                                WordVisualParser.parseWordPart(it, hdrRels, richStyleInfo, themeColors, loadZipBytes, isHeaderOrFooter = true)
+                            }
+                            paragraphs.addAll(hdrParas)
+                        }
+                    }
+
                     val docEntry = zip.getEntry("word/document.xml")
                     if (docEntry != null) {
-                        zip.getInputStream(docEntry).use { input ->
-                            paragraphs.addAll(parseDocxDocumentXml(input, styleInfo))
+                        val parsedBody = zip.getInputStream(docEntry).use { input ->
+                            WordVisualParser.parseWordPart(input, docRels, richStyleInfo, themeColors, loadZipBytes)
+                        }
+                        if (parsedBody.isNotEmpty()) {
+                            paragraphs.addAll(parsedBody)
+                        } else {
+                            zip.getInputStream(docEntry).use { input ->
+                                paragraphs.addAll(parseDocxDocumentXml(input, styleInfo))
+                            }
+                        }
+                    }
+
+                    // Parse primary footer if present
+                    val footerEntryName = zip.entries().asSequence()
+                        .map { it.name }
+                        .filter { it.matches(Regex("^word/footer\\d+\\.xml$", RegexOption.IGNORE_CASE)) }
+                        .sorted()
+                        .firstOrNull()
+                    if (footerEntryName != null) {
+                        val ftrFile = footerEntryName.substringAfterLast('/')
+                        val ftrRels = zip.getEntry("word/_rels/$ftrFile.rels")?.let { e ->
+                            zip.getInputStream(e).use { ExcelVisualParser.parseRelsMap(it, footerEntryName) }
+                        } ?: emptyMap()
+                        zip.getEntry(footerEntryName)?.let { e ->
+                            val ftrParas = zip.getInputStream(e).use {
+                                WordVisualParser.parseWordPart(it, ftrRels, richStyleInfo, themeColors, loadZipBytes, isHeaderOrFooter = true)
+                            }
+                            paragraphs.addAll(ftrParas)
                         }
                     }
                 }
             } catch (e: Exception) {
                 // If ZipFile fails (e.g. streaming or format variant), try ZipInputStream fallback
                 try {
+                    var themeBytes: ByteArray? = null
                     var docXmlBytes: ByteArray? = null
                     var stylesXmlBytes: ByteArray? = null
+                    val zipPartsMap = HashMap<String, ByteArray>()
+                    var loadedBytesTotal = 0L
+                    val maxTotalBytes = 24L * 1024L * 1024L
                     getInputStream(context, file, uriString)?.use { stream ->
                         ZipInputStream(stream).use { zis ->
                             var entry = zis.nextEntry
                             while (entry != null) {
-                                when (entry.name) {
-                                    "word/styles.xml" -> stylesXmlBytes = zis.readBytes()
-                                    "word/document.xml" -> docXmlBytes = zis.readBytes()
+                                val name = entry.name
+                                when {
+                                    name == "word/theme/theme1.xml" -> themeBytes = zis.readBytes()
+                                    name == "word/styles.xml" -> stylesXmlBytes = zis.readBytes()
+                                    name == "word/document.xml" -> docXmlBytes = zis.readBytes()
+                                    (name.startsWith("word/_rels/") ||
+                                        name.startsWith("word/media/") ||
+                                        name.startsWith("word/charts/") ||
+                                        name.matches(Regex("^word/(header|footer)\\d+\\.xml$", RegexOption.IGNORE_CASE))) &&
+                                        loadedBytesTotal < maxTotalBytes -> {
+                                        val b = zis.readBytes()
+                                        if (loadedBytesTotal + b.size <= maxTotalBytes) {
+                                            loadedBytesTotal += b.size
+                                            zipPartsMap[name] = b
+                                        }
+                                    }
                                 }
                                 entry = zis.nextEntry
                             }
                         }
                     }
-                    if (stylesXmlBytes != null) {
-                        styleInfo = parseDocxStylesXml(ByteArrayInputStream(stylesXmlBytes))
-                    }
+                    val themeColors = themeBytes?.let { ExcelVisualParser.parseThemeColors(ByteArrayInputStream(it)) }
+                        ?: ExcelVisualParser.DEFAULT_THEME_COLORS
+                    val richStyleInfo = stylesXmlBytes?.let { WordVisualParser.parseDocxRichStyles(ByteArrayInputStream(it), themeColors) }
+                        ?: DocxRichStyleInfo()
+                    styleInfo = DocxStyleInfo(richStyleInfo.defaultFont, richStyleInfo.styleFonts)
+                    val docRels = zipPartsMap["word/_rels/document.xml.rels"]?.let {
+                        ExcelVisualParser.parseRelsMap(ByteArrayInputStream(it), "word/document.xml")
+                    } ?: emptyMap()
                     if (docXmlBytes != null) {
-                        paragraphs.addAll(parseDocxDocumentXml(ByteArrayInputStream(docXmlBytes), styleInfo))
+                        val parsedBody = WordVisualParser.parseWordPart(
+                            ByteArrayInputStream(docXmlBytes),
+                            docRels,
+                            richStyleInfo,
+                            themeColors,
+                            { path -> zipPartsMap[path] }
+                        )
+                        if (parsedBody.isNotEmpty()) {
+                            paragraphs.addAll(parsedBody)
+                        } else {
+                            paragraphs.addAll(parseDocxDocumentXml(ByteArrayInputStream(docXmlBytes), styleInfo))
+                        }
                     }
                 } catch (ex: Exception) {
                     // Fall through to plain text extraction
@@ -1016,17 +1133,25 @@ object OfficeDocumentHelper {
                 sheets["Error"] = ExcelTableData(listOf("Message"), listOf(listOf(e.message ?: "Failed to read CSV")))
             }
         } else if (resolvedFile != null) {
-            // Try XLSX parsing with ZipFile (random-access for styles + shared strings + worksheets)
+            // Try XLSX parsing with ZipFile (random-access for styles + shared strings + worksheets + drawings)
             try {
                 ZipFile(resolvedFile).use { zip ->
-                    var styleInfo = XlsxStyleInfo()
+                    val themeColors = zip.getEntry("xl/theme/theme1.xml")?.let { entry ->
+                        zip.getInputStream(entry).use { ExcelVisualParser.parseThemeColors(it) }
+                    } ?: ExcelVisualParser.DEFAULT_THEME_COLORS
+
+                    var extStyles = ExtendedXlsxStyles()
                     val stylesEntry = zip.getEntry("xl/styles.xml")
                     if (stylesEntry != null) {
                         zip.getInputStream(stylesEntry).use { input ->
-                            styleInfo = parseXlsxStylesXml(input)
+                            extStyles = ExcelVisualParser.parseExtendedStyles(input, themeColors)
                         }
-                        styleInfo.fontNamesById.filterNotNull().forEach { rawFontNames.add(it) }
+                        extStyles.fontNamesById.filterNotNull().forEach { rawFontNames.add(it) }
                     }
+                    val styleInfo = XlsxStyleInfo(
+                        fontNamesById = extStyles.fontNamesById,
+                        xfToFontName = extStyles.xfToFontName
+                    )
 
                     val workbookSheetNames = mutableListOf<String>()
                     val workbookEntry = zip.getEntry("xl/workbook.xml")
@@ -1046,6 +1171,26 @@ object OfficeDocumentHelper {
                         sharedStrings.mapNotNull { it.second }.forEach { rawFontNames.add(it) }
                     }
 
+                    // Bounded media/entry byte loader (prevents OOM on huge workbooks)
+                    var loadedMediaBytes = 0L
+                    val maxMediaBytes = 24L * 1024L * 1024L
+                    val entryBytesCache = HashMap<String, ByteArray>()
+                    val loadZipBytes: (String) -> ByteArray? = { path ->
+                        entryBytesCache[path] ?: run {
+                            val e = zip.getEntry(path)
+                            if (e != null && loadedMediaBytes < maxMediaBytes && (e.size <= 0 || e.size < 10L * 1024L * 1024L)) {
+                                try {
+                                    val b = zip.getInputStream(e).use { it.readBytes() }
+                                    if (loadedMediaBytes + b.size <= maxMediaBytes) {
+                                        loadedMediaBytes += b.size
+                                        entryBytesCache[path] = b
+                                        b
+                                    } else null
+                                } catch (_: Exception) { null }
+                            } else null
+                        }
+                    }
+
                     // Discover worksheets sorted numerically (sheet1, sheet2, ..., sheet10)
                     val sheetEntries = zip.entries().asSequence()
                         .filter { it.name.startsWith("xl/worksheets/sheet") && it.name.endsWith(".xml") }
@@ -1059,9 +1204,41 @@ object OfficeDocumentHelper {
                         sheetEntries.forEachIndexed { index, entry ->
                             val sheetName = workbookSheetNames.getOrNull(index)?.takeIf { it.isNotBlank() }
                                 ?: "Sheet ${index + 1}"
+                            val sheetFile = entry.name.substringAfterLast('/')
+                            val sheetRelsPath = "xl/worksheets/_rels/$sheetFile.rels"
+                            val sheetDrawings = mutableListOf<ExcelDrawingItem>()
+                            zip.getEntry(sheetRelsPath)?.let { relsEntry ->
+                                val rels = zip.getInputStream(relsEntry).use {
+                                    ExcelVisualParser.parseRelsMap(it, entry.name)
+                                }
+                                rels.values
+                                    .filter { it.contains("/drawings/", ignoreCase = true) && it.endsWith(".xml", ignoreCase = true) }
+                                    .distinct()
+                                    .forEach { drawingPath ->
+                                        val drawEntry = zip.getEntry(drawingPath) ?: return@forEach
+                                        val drawFile = drawingPath.substringAfterLast('/')
+                                        val drawRelsPath = "xl/drawings/_rels/$drawFile.rels"
+                                        val drawRels = zip.getEntry(drawRelsPath)?.let { dr ->
+                                            zip.getInputStream(dr).use {
+                                                ExcelVisualParser.parseRelsMap(it, drawingPath)
+                                            }
+                                        } ?: emptyMap()
+                                        zip.getInputStream(drawEntry).use { ds ->
+                                            sheetDrawings.addAll(
+                                                ExcelVisualParser.parseDrawingXml(ds, drawRels, themeColors, loadZipBytes)
+                                            )
+                                        }
+                                    }
+                            }
                             zip.getInputStream(entry).use { stream ->
-                                val tableData = parseXlsxWorksheet(stream, sharedStrings, styleInfo)
-                                if (tableData.headers.isNotEmpty() || tableData.rows.isNotEmpty()) {
+                                val tableData = parseXlsxWorksheet(
+                                    inputStream = stream,
+                                    sharedStrings = sharedStrings,
+                                    styleInfo = styleInfo,
+                                    extStyles = extStyles,
+                                    sheetDrawings = sheetDrawings
+                                )
+                                if (tableData.headers.isNotEmpty() || tableData.rows.isNotEmpty() || tableData.visuals.hasDrawings) {
                                     sheets[sheetName] = tableData
                                 }
                             }
@@ -1071,21 +1248,37 @@ object OfficeDocumentHelper {
             } catch (e: Exception) {
                 // ZipInputStream fallback for non-random-access streams, then binary .xls fallback
                 try {
+                    var themeBytes: ByteArray? = null
                     var stylesBytes: ByteArray? = null
                     var workbookBytes: ByteArray? = null
                     var sstBytes: ByteArray? = null
                     val sheetBytesMap = linkedMapOf<String, ByteArray>()
+                    val zipPartsMap = HashMap<String, ByteArray>()
+                    var loadedBytesTotal = 0L
+                    val maxTotalBytes = 24L * 1024L * 1024L
 
                     getInputStream(context, file, uriString)?.use { stream ->
                         ZipInputStream(stream).use { zis ->
                             var entry = zis.nextEntry
                             while (entry != null) {
+                                val name = entry.name
                                 when {
-                                    entry.name == "xl/styles.xml" -> stylesBytes = zis.readBytes()
-                                    entry.name == "xl/workbook.xml" -> workbookBytes = zis.readBytes()
-                                    entry.name == "xl/sharedStrings.xml" -> sstBytes = zis.readBytes()
-                                    entry.name.startsWith("xl/worksheets/sheet") && entry.name.endsWith(".xml") -> {
-                                        sheetBytesMap[entry.name] = zis.readBytes()
+                                    name == "xl/theme/theme1.xml" -> themeBytes = zis.readBytes()
+                                    name == "xl/styles.xml" -> stylesBytes = zis.readBytes()
+                                    name == "xl/workbook.xml" -> workbookBytes = zis.readBytes()
+                                    name == "xl/sharedStrings.xml" -> sstBytes = zis.readBytes()
+                                    name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml") -> {
+                                        sheetBytesMap[name] = zis.readBytes()
+                                    }
+                                    (name.startsWith("xl/worksheets/_rels/") ||
+                                        name.startsWith("xl/drawings/") ||
+                                        name.startsWith("xl/media/") ||
+                                        name.startsWith("xl/charts/")) && loadedBytesTotal < maxTotalBytes -> {
+                                        val b = zis.readBytes()
+                                        if (loadedBytesTotal + b.size <= maxTotalBytes) {
+                                            loadedBytesTotal += b.size
+                                            zipPartsMap[name] = b
+                                        }
                                     }
                                 }
                                 entry = zis.nextEntry
@@ -1094,8 +1287,14 @@ object OfficeDocumentHelper {
                     }
 
                     if (sheetBytesMap.isNotEmpty()) {
-                        val styleInfo = stylesBytes?.let { parseXlsxStylesXml(ByteArrayInputStream(it)) }
-                            ?: XlsxStyleInfo()
+                        val themeColors = themeBytes?.let { ExcelVisualParser.parseThemeColors(ByteArrayInputStream(it)) }
+                            ?: ExcelVisualParser.DEFAULT_THEME_COLORS
+                        val extStyles = stylesBytes?.let { ExcelVisualParser.parseExtendedStyles(ByteArrayInputStream(it), themeColors) }
+                            ?: ExtendedXlsxStyles()
+                        val styleInfo = XlsxStyleInfo(
+                            fontNamesById = extStyles.fontNamesById,
+                            xfToFontName = extStyles.xfToFontName
+                        )
                         styleInfo.fontNamesById.filterNotNull().forEach { rawFontNames.add(it) }
 
                         val workbookSheetNames = workbookBytes?.let {
@@ -1111,11 +1310,41 @@ object OfficeDocumentHelper {
                             Regex("\\d+").find(name.substringAfterLast('/'))?.value?.toIntOrNull()
                                 ?: Int.MAX_VALUE
                         }
-                        sortedEntries.forEachIndexed { index, (_, bytes) ->
+                        sortedEntries.forEachIndexed { index, (sheetPath, bytes) ->
                             val sheetName = workbookSheetNames.getOrNull(index)?.takeIf { it.isNotBlank() }
                                 ?: "Sheet ${index + 1}"
-                            val tableData = parseXlsxWorksheet(ByteArrayInputStream(bytes), sharedStrings, styleInfo)
-                            if (tableData.headers.isNotEmpty() || tableData.rows.isNotEmpty()) {
+                            val sheetFile = sheetPath.substringAfterLast('/')
+                            val sheetRelsBytes = zipPartsMap["xl/worksheets/_rels/$sheetFile.rels"]
+                            val sheetDrawings = mutableListOf<ExcelDrawingItem>()
+                            if (sheetRelsBytes != null) {
+                                val rels = ExcelVisualParser.parseRelsMap(ByteArrayInputStream(sheetRelsBytes), sheetPath)
+                                rels.values
+                                    .filter { it.contains("/drawings/", ignoreCase = true) && it.endsWith(".xml", ignoreCase = true) }
+                                    .distinct()
+                                    .forEach { drawingPath ->
+                                        val drawBytes = zipPartsMap[drawingPath] ?: return@forEach
+                                        val drawFile = drawingPath.substringAfterLast('/')
+                                        val drawRelsBytes = zipPartsMap["xl/drawings/_rels/$drawFile.rels"]
+                                        val drawRels = drawRelsBytes?.let {
+                                            ExcelVisualParser.parseRelsMap(ByteArrayInputStream(it), drawingPath)
+                                        } ?: emptyMap()
+                                        sheetDrawings.addAll(
+                                            ExcelVisualParser.parseDrawingXml(
+                                                ByteArrayInputStream(drawBytes),
+                                                drawRels,
+                                                themeColors
+                                            ) { path -> zipPartsMap[path] }
+                                        )
+                                    }
+                            }
+                            val tableData = parseXlsxWorksheet(
+                                inputStream = ByteArrayInputStream(bytes),
+                                sharedStrings = sharedStrings,
+                                styleInfo = styleInfo,
+                                extStyles = extStyles,
+                                sheetDrawings = sheetDrawings
+                            )
+                            if (tableData.headers.isNotEmpty() || tableData.rows.isNotEmpty() || tableData.visuals.hasDrawings) {
                                 sheets[sheetName] = tableData
                             }
                         }
@@ -1372,24 +1601,69 @@ object OfficeDocumentHelper {
     private fun parseXlsxWorksheet(
         inputStream: InputStream,
         sharedStrings: List<Pair<String, String?>>,
-        styleInfo: XlsxStyleInfo = XlsxStyleInfo()
+        styleInfo: XlsxStyleInfo = XlsxStyleInfo(),
+        extStyles: ExtendedXlsxStyles = ExtendedXlsxStyles(),
+        sheetDrawings: List<ExcelDrawingItem> = emptyList()
     ): ExcelTableData {
-        val allRows = mutableListOf<List<Pair<String, AppFonts.SupportedFont>>>()
+        val rowDataByIndex = java.util.TreeMap<Int, Map<Int, Pair<String, AppFonts.SupportedFont>>>()
+        val columnWidthsDp = mutableMapOf<Int, Float>()
+        val rowHeightsDp = mutableMapOf<Int, Float>()
+        val mergedCells = mutableListOf<ExcelMergedCell>()
+        val cellStyles = mutableMapOf<Long, ExcelCellStyle>()
+        var defaultRowHeightDp = 26f
+        var defaultColWidthDp = 96f
+
         val parser = Xml.newPullParser()
         parser.setInput(inputStream, "UTF-8")
 
         var eventType = parser.eventType
+        var currentRowIdx = -1
         var currentRowMap = mutableMapOf<Int, Pair<String, AppFonts.SupportedFont>>()
         var currentCellCol = 0
         var currentCellType = ""
+        var currentStyleIdx: Int? = null
         var currentStyleFont: String? = null
         var maxColIndex = 0
+        var maxRowIndex = -1
 
         while (eventType != XmlPullParser.END_DOCUMENT) {
             when (eventType) {
                 XmlPullParser.START_TAG -> {
                     when (parser.name) {
+                        "sheetFormatPr" -> {
+                            getXmlAttr(parser, "defaultRowHeight")?.toDoubleOrNull()?.let {
+                                defaultRowHeightDp = ExcelVisualParser.excelRowHeightPtToDp(it)
+                            }
+                            getXmlAttr(parser, "defaultColWidth")?.toDoubleOrNull()?.let {
+                                defaultColWidthDp = ExcelVisualParser.excelColWidthCharsToDp(it)
+                            }
+                        }
+                        "col" -> {
+                            val minC = (getXmlAttr(parser, "min")?.toIntOrNull() ?: 1) - 1
+                            val maxC = (getXmlAttr(parser, "max")?.toIntOrNull() ?: (minC + 1)) - 1
+                            val widthChars = getXmlAttr(parser, "width")?.toDoubleOrNull()
+                            if (widthChars != null && widthChars > 0.0) {
+                                val dp = ExcelVisualParser.excelColWidthCharsToDp(widthChars)
+                                val cappedMax = minOf(maxC, minC + 64).coerceAtMost(200)
+                                for (c in minC.coerceAtLeast(0)..cappedMax) {
+                                    columnWidthsDp[c] = dp
+                                }
+                            }
+                        }
+                        "mergeCell" -> {
+                            getXmlAttr(parser, "ref")?.let { ref ->
+                                ExcelVisualParser.parseCellRangeRef(ref)?.let { mergedCells.add(it) }
+                            }
+                        }
                         "row" -> {
+                            val rNum = getXmlAttr(parser, "r")?.toIntOrNull()
+                            currentRowIdx = if (rNum != null && rNum > 0) rNum - 1 else (maxRowIndex + 1)
+                            if (currentRowIdx > maxRowIndex) maxRowIndex = currentRowIdx
+                            getXmlAttr(parser, "ht")?.toDoubleOrNull()?.let { ht ->
+                                if (ht > 0.0) {
+                                    rowHeightsDp[currentRowIdx] = ExcelVisualParser.excelRowHeightPtToDp(ht)
+                                }
+                            }
                             currentRowMap = mutableMapOf()
                         }
                         "c" -> {
@@ -1397,10 +1671,13 @@ object OfficeDocumentHelper {
                             currentCellCol = extractColumnIndex(rAttr)
                             if (currentCellCol > maxColIndex) maxColIndex = currentCellCol
                             currentCellType = getXmlAttr(parser, "t") ?: ""
-                            val styleIdx = getXmlAttr(parser, "s")?.toIntOrNull()
-                            currentStyleFont = if (styleIdx != null) {
-                                styleInfo.xfToFontName.getOrNull(styleIdx)
-                            } else null
+                            currentStyleIdx = getXmlAttr(parser, "s")?.toIntOrNull()
+                            currentStyleFont = currentStyleIdx?.let {
+                                extStyles.xfToFontName.getOrNull(it) ?: styleInfo.xfToFontName.getOrNull(it)
+                            }
+                            currentStyleIdx?.let { extStyles.xfToCellStyle.getOrNull(it) }?.let { st ->
+                                cellStyles[ExcelSheetVisuals.cellKey(currentRowIdx, currentCellCol)] = st
+                            }
                         }
                         "v" -> {
                             val vText = parser.nextText()
@@ -1442,17 +1719,9 @@ object OfficeDocumentHelper {
                     }
                 }
                 XmlPullParser.END_TAG -> {
-                    if (parser.name == "row") {
+                    if (parser.name == "row" && currentRowIdx >= 0) {
                         if (currentRowMap.isNotEmpty()) {
-                            val rowList = mutableListOf<Pair<String, AppFonts.SupportedFont>>()
-                            for (c in 0..maxColIndex) {
-                                rowList.add(
-                                    currentRowMap[c] ?: Pair("", AppFonts.SupportedFont.ENGLISH_OPEN_SANS)
-                                )
-                            }
-                            if (rowList.any { it.first.isNotBlank() }) {
-                                allRows.add(rowList)
-                            }
+                            rowDataByIndex[currentRowIdx] = currentRowMap
                         }
                     }
                 }
@@ -1460,21 +1729,79 @@ object OfficeDocumentHelper {
             eventType = parser.next()
         }
 
-        if (allRows.isEmpty()) {
+        val hasRichStyle = cellStyles.values.any { it.bgArgb != null || it.borderTop || it.borderBottom || it.borderLeft || it.borderRight }
+        val preservePositions = sheetDrawings.isNotEmpty() || mergedCells.isNotEmpty() || hasRichStyle
+
+        // Ensure image-only / chart-only sheets are NEVER dropped
+        if (rowDataByIndex.isEmpty() && sheetDrawings.isEmpty()) {
             return ExcelTableData(listOf("Column A", "Column B"), emptyList())
         }
 
-        val normalizedColCount = maxOf(maxColIndex + 1, allRows.maxOfOrNull { it.size } ?: 0)
-        val firstRow = allRows.first()
+        if (rowDataByIndex.isEmpty() && sheetDrawings.isNotEmpty()) {
+            val maxDrawCol = sheetDrawings.maxOfOrNull { maxOf(it.anchor.fromCol, it.anchor.toCol ?: it.anchor.fromCol) } ?: 3
+            val maxDrawRow = sheetDrawings.maxOfOrNull { maxOf(it.anchor.fromRow, it.anchor.toRow ?: it.anchor.fromRow) } ?: 12
+            val colCnt = (maxDrawCol + 1).coerceIn(1, 20)
+            val rowCnt = maxDrawRow.coerceIn(1, 200)
+            val emptyRow = List(colCnt) { "" }
+            val visuals = ExcelSheetVisuals(
+                drawings = sheetDrawings,
+                columnWidthsDp = columnWidthsDp,
+                rowHeightsDp = rowHeightsDp,
+                mergedCells = mergedCells,
+                cellStyles = cellStyles,
+                preserveGridPositions = true,
+                defaultColWidthDp = defaultColWidthDp,
+                defaultRowHeightDp = defaultRowHeightDp
+            )
+            return ExcelTableData(
+                headers = List(colCnt) { "" },
+                rows = List(rowCnt) { emptyRow },
+                visuals = visuals
+            )
+        }
+
+        val maxDrawCol = sheetDrawings.maxOfOrNull { maxOf(it.anchor.fromCol, it.anchor.toCol ?: it.anchor.fromCol) } ?: 0
+        val maxMergeCol = mergedCells.maxOfOrNull { it.endCol } ?: 0
+        val normalizedColCount = maxOf(maxColIndex + 1, maxDrawCol + 1, maxMergeCol + 1)
+
+        val orderedRows: List<List<Pair<String, AppFonts.SupportedFont>>> = if (preservePositions) {
+            val maxDrawRow = sheetDrawings.maxOfOrNull { maxOf(it.anchor.fromRow, it.anchor.toRow ?: it.anchor.fromRow) } ?: 0
+            val maxMergeRow = mergedCells.maxOfOrNull { it.endRow } ?: 0
+            val effectiveMaxRow = maxOf(maxRowIndex, maxDrawRow, maxMergeRow).coerceAtMost(2000)
+            (0..effectiveMaxRow).map { rIdx ->
+                val map = rowDataByIndex[rIdx]
+                (0 until normalizedColCount).map { cIdx ->
+                    map?.get(cIdx) ?: Pair("", AppFonts.SupportedFont.ENGLISH_OPEN_SANS)
+                }
+            }
+        } else {
+            rowDataByIndex.values
+                .map { map ->
+                    (0 until normalizedColCount).map { cIdx ->
+                        map[cIdx] ?: Pair("", AppFonts.SupportedFont.ENGLISH_OPEN_SANS)
+                    }
+                }
+                .filter { row -> row.any { it.first.isNotBlank() } }
+        }
+
+        if (orderedRows.isEmpty()) {
+            return ExcelTableData(listOf("Column A", "Column B"), emptyList())
+        }
+
+        val firstRow = orderedRows.first()
         val headers = (0 until normalizedColCount).map { idx ->
             val value = firstRow.getOrNull(idx)?.first ?: ""
-            if (value.isNotBlank()) value else getColumnName(idx)
+            when {
+                value.isNotBlank() -> value
+                preservePositions -> ""
+                else -> getColumnName(idx)
+            }
         }
         val headerFonts = (0 until normalizedColCount).map { idx ->
             firstRow.getOrNull(idx)?.second ?: AppFonts.SupportedFont.ENGLISH_OPEN_SANS
         }
 
-        val dataEntries = allRows.drop(1)
+        val dataEntries = orderedRows.drop(1)
         val dataRows = dataEntries.map { row ->
             (0 until normalizedColCount).map { idx -> row.getOrNull(idx)?.first ?: "" }
         }
@@ -1484,11 +1811,23 @@ object OfficeDocumentHelper {
             }
         }
 
+        val visuals = ExcelSheetVisuals(
+            drawings = sheetDrawings,
+            columnWidthsDp = columnWidthsDp,
+            rowHeightsDp = rowHeightsDp,
+            mergedCells = mergedCells,
+            cellStyles = cellStyles,
+            preserveGridPositions = preservePositions,
+            defaultColWidthDp = defaultColWidthDp,
+            defaultRowHeightDp = defaultRowHeightDp
+        )
+
         return ExcelTableData(
             headers = headers,
             rows = dataRows,
             headerFonts = headerFonts,
-            rowFonts = rowFonts
+            rowFonts = rowFonts,
+            visuals = visuals
         )
     }
 

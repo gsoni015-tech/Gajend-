@@ -1373,5 +1373,311 @@ class ExampleUnitTest {
     assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual("राशि कोट में है", "cat"))
     assertNull(com.example.pdf.text.DocumentSearchUtils.findMultilingual("इस विषय में एक नया नियम", "an"))
   }
+
+  @Test
+  fun pdfAnnotationOverlay_invertsCoordinatesAcrossAllRotations() {
+    val box = com.example.pdf.PdfCoordinateMapper.PdfBoxBounds(
+      lowerLeftX = 20f,
+      lowerLeftY = 40f,
+      width = 600f,
+      height = 800f
+    )
+    for (rot in listOf(0, 90, 180, 270)) {
+      val srcX = 0.25f
+      val srcY = 0.72f
+      val pdfPt = com.example.pdf.PdfCoordinateMapper.normalizedToPdfPoint(srcX, srcY, box, rot)
+      val normBack = com.example.pdf.render.PdfAnnotationOverlay.pdfPointToNormalized(pdfPt.x, pdfPt.y, box, rot)
+      assertEquals("rot=$rot normX", srcX, normBack.x, 0.001f)
+      assertEquals("rot=$rot normY", srcY, normBack.y, 0.001f)
+    }
+
+    // Color conversions: Gray, RGB, CMYK
+    assertEquals(0xFF000000L, com.example.pdf.render.PdfAnnotationOverlay.pdfColorArrayToArgb(floatArrayOf(0f)))
+    assertEquals(0xFFFFFFFFL, com.example.pdf.render.PdfAnnotationOverlay.pdfColorArrayToArgb(floatArrayOf(1f)))
+    assertEquals(0xFFFF0000L, com.example.pdf.render.PdfAnnotationOverlay.pdfColorArrayToArgb(floatArrayOf(1f, 0f, 0f)))
+    assertEquals(0xFF00FFFFL, com.example.pdf.render.PdfAnnotationOverlay.pdfColorArrayToArgb(floatArrayOf(1f, 0f, 0f, 0f)))
+  }
+
+  @Test
+  fun excelVisualParser_resolvesAnchorsColorsShapesAndCharts() {
+    // 1. Relative zip target resolution & cell range parsing
+    assertEquals(
+      "xl/media/image1.png",
+      com.example.reader.ExcelVisualParser.resolveZipTarget("xl/drawings/drawing1.xml", "../media/image1.png")
+    )
+    assertEquals(
+      "xl/charts/chart2.xml",
+      com.example.reader.ExcelVisualParser.resolveZipTarget("xl/drawings/drawing1.xml", "/xl/charts/chart2.xml")
+    )
+    val merged = com.example.reader.ExcelVisualParser.parseCellRangeRef("B2:D5")!!
+    assertEquals(1, merged.startRow)
+    assertEquals(1, merged.startCol)
+    assertEquals(4, merged.endRow)
+    assertEquals(3, merged.endCol)
+
+    // 2. Color tinting
+    val lightened = com.example.reader.ExcelVisualParser.applyColorTint(0xFF000000L, 0.5)
+    assertEquals(0xFF808080L, lightened)
+    val darkened = com.example.reader.ExcelVisualParser.applyColorTint(0xFFFFFFFFL, -0.5)
+    assertEquals(0xFF808080L, darkened)
+
+    // 3. Anchor bounds resolution using real column widths & row heights
+    val visuals = com.example.reader.ExcelSheetVisuals(
+      columnWidthsDp = mapOf(0 to 50f, 1 to 100f, 2 to 80f),
+      rowHeightsDp = mapOf(0 to 20f, 1 to 40f, 2 to 30f),
+      defaultColWidthDp = 90f,
+      defaultRowHeightDp = 25f
+    )
+    val bounds = com.example.reader.ExcelVisualParser.resolveAnchorBoundsDp(
+      anchor = com.example.reader.ExcelDrawingAnchor(
+        fromCol = 1,
+        fromColOffEmu = 95250L, // +10dp
+        fromRow = 1,
+        fromRowOffEmu = 0L,
+        toCol = 3,
+        toColOffEmu = 0L,
+        toRow = 3,
+        toRowOffEmu = 0L
+      ),
+      visuals = visuals
+    )
+    assertEquals(60f, bounds.leftDp, 0.1f)
+    assertEquals(20f, bounds.topDp, 0.1f)
+    assertEquals(170f, bounds.widthDp, 0.1f)
+    assertEquals(70f, bounds.heightDp, 0.1f)
+
+    // 4. Synthetic drawing XML (image + grouped AutoShape textbox + chart reference)
+    val drawingXml = """
+      <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <xdr:twoCellAnchor>
+          <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+          <xdr:to><xdr:col>2</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+          <xdr:pic>
+            <xdr:nvPicPr><xdr:cNvPr id="1" name="Logo"/></xdr:nvPicPr>
+            <xdr:blipFill><a:blip r:embed="rId1"/></xdr:blipFill>
+            <xdr:spPr/>
+          </xdr:pic>
+        </xdr:twoCellAnchor>
+        <xdr:oneCellAnchor>
+          <xdr:from><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+          <xdr:ext cx="952500" cy="476250"/>
+          <xdr:grpSp>
+            <xdr:sp>
+              <xdr:spPr>
+                <a:prstGeom prst="roundRect"/>
+                <a:solidFill><a:srgbClr val="FF5500"/></a:solidFill>
+              </xdr:spPr>
+              <xdr:txBody>
+                <a:p><a:r><a:rPr b="1"/><a:t>Approved</a:t></a:r></a:p>
+              </xdr:txBody>
+            </xdr:sp>
+          </xdr:grpSp>
+        </xdr:oneCellAnchor>
+        <xdr:twoCellAnchor>
+          <xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+          <xdr:to><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>16</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+          <xdr:graphicFrame>
+            <a:graphic><a:graphicData><c:chart r:id="rId2"/></a:graphicData></a:graphic>
+          </xdr:graphicFrame>
+        </xdr:twoCellAnchor>
+      </xdr:wsDr>
+    """.trimIndent()
+
+    val chartXml = """
+      <c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <c:chart>
+          <c:title><c:tx><c:rich><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title>
+          <c:plotArea>
+            <c:barChart>
+              <c:barDir val="col"/>
+              <c:ser>
+                <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>2026</c:v></c:pt></c:strCache></c:strRef></c:tx>
+                <c:cat><c:strRef><c:strCache><c:pt idx="0"><c:v>Jan</c:v></c:pt><c:pt idx="1"><c:v>Feb</c:v></c:pt></c:strCache></c:strRef></c:cat>
+                <c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>25</c:v></c:pt></c:numCache></c:numRef></c:val>
+              </c:ser>
+            </c:barChart>
+          </c:plotArea>
+        </c:chart>
+      </c:chartSpace>
+    """.trimIndent()
+
+    val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+    val parsedItems = com.example.reader.ExcelVisualParser.parseDrawingXml(
+      inputStream = drawingXml.byteInputStream(),
+      drawingRels = mapOf("rId1" to "xl/media/image1.png", "rId2" to "xl/charts/chart1.xml"),
+      themeColors = com.example.reader.ExcelVisualParser.DEFAULT_THEME_COLORS,
+      loadZipBytes = { path ->
+        when (path) {
+          "xl/media/image1.png" -> fakePng
+          "xl/charts/chart1.xml" -> chartXml.toByteArray()
+          else -> null
+        }
+      }
+    )
+
+    assertEquals(3, parsedItems.size)
+    val img = parsedItems[0] as com.example.reader.ExcelDrawingItem.ImageDrawing
+    assertEquals("Logo", img.name)
+    assertEquals(4, img.imageBytes.size)
+
+    val shape = parsedItems[1] as com.example.reader.ExcelDrawingItem.ShapeDrawing
+    assertEquals("roundRect", shape.presetGeom)
+    assertEquals("Approved", shape.text)
+    assertTrue(shape.isBold)
+    assertEquals(0xFFFF5500L, shape.fillArgb)
+
+    val chart = parsedItems[2] as com.example.reader.ExcelDrawingItem.ChartDrawing
+    assertEquals(com.example.reader.ExcelChartType.COLUMN, chart.chartType)
+    assertEquals("Sales", chart.title)
+    assertEquals(listOf("Jan", "Feb"), chart.series.first().categories)
+    assertEquals(listOf(10.0, 25.0), chart.series.first().values)
+  }
+
+  @Test
+  fun wordVisualParser_parsesImagesShapesTablesAndRichRuns() {
+    val docXml = """
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                  xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                  xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+                  xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+                  xmlns:v="urn:schemas-microsoft-com:vml"
+                  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <w:body>
+          <w:p>
+            <w:pPr><w:jc w:val="center"/><w:pBdr><w:bottom w:val="single" w:color="334155"/></w:pBdr></w:pPr>
+            <w:r>
+              <w:rPr><w:b/><w:u w:val="single"/><w:strike/><w:color w:val="DC2626"/><w:highlight w:val="yellow"/><w:sz w:val="32"/></w:rPr>
+              <w:t>Notice</w:t>
+            </w:r>
+          </w:p>
+          <w:p>
+            <w:r>
+              <w:drawing>
+                <wp:inline>
+                  <wp:extent cx="1905000" cy="952500"/>
+                  <a:graphic><a:graphicData>
+                    <pic:pic>
+                      <pic:nvPicPr><pic:cNvPr id="1" name="Signature"/></pic:nvPicPr>
+                      <pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill>
+                    </pic:pic>
+                  </a:graphicData></a:graphic>
+                </wp:inline>
+              </w:drawing>
+            </w:r>
+          </w:p>
+          <w:p>
+            <w:r>
+              <w:drawing>
+                <wp:anchor>
+                  <wp:extent cx="1428750" cy="476250"/>
+                  <a:graphic><a:graphicData>
+                    <wps:wsp>
+                      <wps:spPr>
+                        <a:prstGeom prst="roundRect"/>
+                        <a:solidFill><a:srgbClr val="DBEAFE"/></a:solidFill>
+                      </wps:spPr>
+                      <wps:txbx>
+                        <w:txbxContent><w:p><w:r><w:t>Official Seal</w:t></w:r></w:p></w:txbxContent>
+                      </wps:txbx>
+                    </wps:wsp>
+                  </a:graphicData></a:graphic>
+                </wp:anchor>
+              </w:drawing>
+            </w:r>
+          </w:p>
+          <w:p>
+            <w:r>
+              <w:pict>
+                <v:shape style="width:120pt;height:60pt">
+                  <v:imagedata r:id="rId2"/>
+                </v:shape>
+              </w:pict>
+            </w:r>
+          </w:p>
+          <w:tbl>
+            <w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>
+            <w:tr>
+              <w:trPr><w:tblHeader/></w:trPr>
+              <w:tc>
+                <w:tcPr><w:gridSpan w:val="2"/><w:shd w:fill="E2E8F0"/></w:tcPr>
+                <w:p><w:r><w:t>Merged Header</w:t></w:r></w:p>
+              </w:tc>
+            </w:tr>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+          <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+        </w:body>
+      </w:document>
+    """.trimIndent()
+
+    val fakeImg1 = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+    val fakeImg2 = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())
+    val paras = com.example.reader.WordVisualParser.parseWordPart(
+      inputStream = docXml.byteInputStream(),
+      partRels = mapOf("rId1" to "word/media/sig.png", "rId2" to "word/media/vml.jpg"),
+      styleInfo = com.example.reader.DocxRichStyleInfo(),
+      themeColors = com.example.reader.ExcelVisualParser.DEFAULT_THEME_COLORS,
+      loadZipBytes = { path ->
+        when (path) {
+          "word/media/sig.png" -> fakeImg1
+          "word/media/vml.jpg" -> fakeImg2
+          else -> null
+        }
+      }
+    )
+
+    assertEquals(6, paras.size)
+
+    // 1. Formatted paragraph
+    val p0 = paras[0]
+    assertEquals("Notice", p0.text)
+    assertEquals(com.example.reader.WordAlign.CENTER, p0.align)
+    assertEquals(0xFF334155L, p0.borderBottomArgb)
+    val r0 = p0.runs.single()
+    assertTrue(r0.isBold)
+    assertTrue(r0.isUnderline)
+    assertTrue(r0.isStrike)
+    assertEquals(0xFFDC2626L, r0.textColorArgb)
+    assertEquals(0xFFFEF08AL, r0.highlightArgb)
+    assertEquals(16f, r0.fontSizePt)
+
+    // 2. DrawingML image
+    val imgBlock = paras[1].mediaElements.single() as com.example.reader.WordMediaElement.ImageBlock
+    assertEquals("Signature", imgBlock.name)
+    assertEquals(200f, imgBlock.widthDp!!, 0.5f)
+    assertEquals(100f, imgBlock.heightDp!!, 0.5f)
+    assertEquals(4, imgBlock.imageBytes.size)
+
+    // 3. AutoShape textbox
+    val shapeBlock = paras[2].mediaElements.single() as com.example.reader.WordMediaElement.ShapeBlock
+    assertEquals("roundRect", shapeBlock.shape.presetGeom)
+    assertEquals("Official Seal", shapeBlock.shape.text)
+    assertEquals(0xFFDBEAFEL, shapeBlock.shape.fillArgb)
+
+    // 4. Legacy VML image
+    val vmlImg = paras[3].mediaElements.single() as com.example.reader.WordMediaElement.ImageBlock
+    assertEquals("word/media/vml.jpg", vmlImg.mediaPath)
+    assertEquals(160f, vmlImg.widthDp!!, 1f)
+    assertEquals(80f, vmlImg.heightDp!!, 1f)
+
+    // 5. Table with merged header & shading
+    val tbl = paras[4].mediaElements.single() as com.example.reader.WordMediaElement.TableBlock
+    assertEquals(2, tbl.rows.size)
+    assertTrue(tbl.rows[0].isHeader)
+    assertEquals(2, tbl.rows[0].cells.single().gridSpan)
+    assertEquals(0xFFE2E8F0L, tbl.rows[0].cells.single().bgArgb)
+    assertTrue(paras[4].text.contains("Merged Header"))
+
+    // 6. Page break
+    assertTrue(paras[5].isPageBreak)
+    assertEquals(com.example.reader.WordMediaElement.PageBreakBlock, paras[5].mediaElements.single())
+  }
 }
 

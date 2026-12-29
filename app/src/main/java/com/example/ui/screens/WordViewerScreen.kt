@@ -136,9 +136,12 @@ import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.DocumentLongPressSheet
 import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.components.LongPressActionItem
+import com.example.ui.components.WordMediaElementView
 import com.example.ui.components.copyToClipboard
 import com.example.ui.components.readFromClipboard
 import com.example.ui.components.sharePlainText
+import com.example.ui.components.toTextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import com.example.ui.theme.AppFonts
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -1306,23 +1309,33 @@ fun WordViewerScreen(
                             itemsIndexed(
                                 items = wordDoc.paragraphs,
                                 key = { index, _ -> index },
-                                contentType = { _, para -> if (para.isHeading) "heading" else "para" }
+                                contentType = { _, para ->
+                                    when {
+                                        para.isPageBreak -> "page_break"
+                                        para.mediaElements.isNotEmpty() -> "media"
+                                        para.isHeading -> "heading"
+                                        else -> "para"
+                                    }
+                                }
                             ) { index, para ->
                                 val paraPaddingVertical = if (para.isHeading) {
                                     (8.dp * committedScale).coerceIn(3.dp, 16.dp)
                                 } else {
                                     (4.dp * committedScale).coerceIn(2.dp, 10.dp)
                                 }
+                                val hasTableOnly = para.mediaElements.any { it is com.example.reader.WordMediaElement.TableBlock }
                                 val effectiveFontSize = if (para.isHeading) currentHeadingFontSize else currentFontSize
                                 val effectiveLineHeight = if (para.isHeading) currentHeadingLineHeight else currentLineHeight
                                 val effectiveColor = if (para.isHeading) BrandPrimary else TextPrimary
                                 val isMatchPara = isSearchActive &&
+                                    para.text.isNotEmpty() &&
                                     DocumentSearchUtils.isSearchableQuery(searchQuery) &&
                                     DocumentSearchUtils.containsMultilingual(para.text, searchQuery, assumeKrutiDev = isKrutiActive)
                                 val highlightColor = when {
                                     longPressedParagraphIndex == index -> BrandPrimary.copy(alpha = 0.12f)
                                     isSearchActive && searchMatchIndices.getOrNull(currentMatchPos) == index -> Color(0xFFFEF08A)
                                     isMatchPara -> Color(0xFFFEF9C3)
+                                    para.bgArgb != null -> Color(para.bgArgb.toInt())
                                     else -> Color.Transparent
                                 }
                                 val paraModifier = if (highlightColor != Color.Transparent) {
@@ -1336,95 +1349,141 @@ fun WordViewerScreen(
                                         .padding(horizontal = 4.dp, vertical = paraPaddingVertical)
                                 }
 
-                                if (para.runs.isNotEmpty()) {
-                                    val annotated = remember(para, selectedFontOverride, isSearchActive, searchQuery, isMatchPara, isKrutiActive) {
-                                        buildAnnotatedString {
-                                            for (run in para.runs) {
-                                                val runFont = selectedFontOverride ?: run.detectedFont
-                                                val runWeight = if (para.isHeading || run.isBold) FontWeight.Bold else FontWeight.Normal
-                                                val runStyle = if (run.isItalic) FontStyle.Italic else FontStyle.Normal
-                                                withStyle(
-                                                    SpanStyle(
-                                                        fontFamily = runFont.fontFamily,
-                                                        fontWeight = runWeight,
-                                                        fontStyle = runStyle
-                                                    )
-                                                ) {
-                                                    append(run.text)
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    // Render inline/anchored images, AutoShapes, charts, tables & page breaks as-is
+                                    para.mediaElements.forEach { media ->
+                                        WordMediaElementView(
+                                            element = media,
+                                            scale = committedScale,
+                                            selectedFontOverride = selectedFontOverride,
+                                            modifier = if (media is com.example.reader.WordMediaElement.TableBlock && isMatchPara) {
+                                                Modifier.background(highlightColor, RoundedCornerShape(4.dp))
+                                            } else Modifier
+                                        )
+                                    }
+
+                                    // Render text paragraph (skip flattened duplicate text when already shown inside TableBlock)
+                                    if (!hasTableOnly && para.text.isNotEmpty()) {
+                                        val textAlign = para.align.toTextAlign()
+                                        if (para.runs.isNotEmpty()) {
+                                            val annotated = remember(para, selectedFontOverride, isSearchActive, searchQuery, isMatchPara, isKrutiActive, committedScale) {
+                                                buildAnnotatedString {
+                                                    for (run in para.runs) {
+                                                        val runFont = selectedFontOverride ?: run.detectedFont
+                                                        val runWeight = if (para.isHeading || run.isBold) FontWeight.Bold else FontWeight.Normal
+                                                        val runStyle = if (run.isItalic) FontStyle.Italic else FontStyle.Normal
+                                                        val runColor = run.textColorArgb?.let { Color(it.toInt()) } ?: Color.Unspecified
+                                                        val runBg = run.highlightArgb?.let { Color(it.toInt()) } ?: Color.Unspecified
+                                                        val runDec = when {
+                                                            run.isUnderline && run.isStrike -> TextDecoration.combine(
+                                                                listOf(TextDecoration.Underline, TextDecoration.LineThrough)
+                                                            )
+                                                            run.isUnderline -> TextDecoration.Underline
+                                                            run.isStrike -> TextDecoration.LineThrough
+                                                            else -> TextDecoration.None
+                                                        }
+                                                        val runSize = run.fontSizePt?.let { (it * committedScale).coerceIn(7f, 44f).sp }
+                                                            ?: androidx.compose.ui.unit.TextUnit.Unspecified
+                                                        withStyle(
+                                                            SpanStyle(
+                                                                fontFamily = runFont.fontFamily,
+                                                                fontWeight = runWeight,
+                                                                fontStyle = runStyle,
+                                                                color = runColor,
+                                                                background = runBg,
+                                                                textDecoration = runDec,
+                                                                fontSize = runSize
+                                                            )
+                                                        ) {
+                                                            append(run.text)
+                                                        }
+                                                    }
+                                                    if (isMatchPara && isSearchActive) {
+                                                        val fullText = toAnnotatedString().text
+                                                        var pos = 0
+                                                        while (pos < fullText.length) {
+                                                            val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
+                                                                haystack = fullText,
+                                                                needle = searchQuery,
+                                                                startIndex = pos,
+                                                                assumeKrutiDev = isKrutiActive
+                                                            )
+                                                            if (mStart < 0 || mLen <= 0) break
+                                                            val mEnd = (mStart + mLen).coerceAtMost(fullText.length)
+                                                            addStyle(
+                                                                SpanStyle(background = Color(0xFFFDE047)),
+                                                                start = mStart,
+                                                                end = mEnd
+                                                            )
+                                                            pos = mEnd.coerceAtLeast(pos + 1)
+                                                        }
+                                                    }
                                                 }
                                             }
+                                            Text(
+                                                text = annotated,
+                                                fontSize = effectiveFontSize,
+                                                color = if (para.isHeaderOrFooter) TextSecondary else effectiveColor,
+                                                lineHeight = effectiveLineHeight,
+                                                textAlign = textAlign,
+                                                modifier = paraModifier
+                                            )
+                                        } else {
+                                            val paraFont = selectedFontOverride ?: para.detectedFont
                                             if (isMatchPara && isSearchActive) {
-                                                val fullText = toAnnotatedString().text
-                                                var pos = 0
-                                                while (pos < fullText.length) {
-                                                    val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
-                                                        haystack = fullText,
-                                                        needle = searchQuery,
-                                                        startIndex = pos,
-                                                        assumeKrutiDev = isKrutiActive
-                                                    )
-                                                    if (mStart < 0 || mLen <= 0) break
-                                                    val mEnd = (mStart + mLen).coerceAtMost(fullText.length)
-                                                    addStyle(
-                                                        SpanStyle(background = Color(0xFFFDE047)),
-                                                        start = mStart,
-                                                        end = mEnd
-                                                    )
-                                                    pos = mEnd.coerceAtLeast(pos + 1)
+                                                val highlighted = remember(para.text, searchQuery, isKrutiActive) {
+                                                    buildAnnotatedString {
+                                                        append(para.text)
+                                                        var pos = 0
+                                                        while (pos < para.text.length) {
+                                                            val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
+                                                                haystack = para.text,
+                                                                needle = searchQuery,
+                                                                startIndex = pos,
+                                                                assumeKrutiDev = isKrutiActive
+                                                            )
+                                                            if (mStart < 0 || mLen <= 0) break
+                                                            val mEnd = (mStart + mLen).coerceAtMost(para.text.length)
+                                                            addStyle(
+                                                                SpanStyle(background = Color(0xFFFDE047)),
+                                                                start = mStart,
+                                                                end = mEnd
+                                                            )
+                                                            pos = mEnd.coerceAtLeast(pos + 1)
+                                                        }
+                                                    }
                                                 }
+                                                Text(
+                                                    text = highlighted,
+                                                    fontFamily = paraFont.fontFamily,
+                                                    fontSize = effectiveFontSize,
+                                                    fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (para.isHeaderOrFooter) TextSecondary else effectiveColor,
+                                                    lineHeight = effectiveLineHeight,
+                                                    textAlign = textAlign,
+                                                    modifier = paraModifier
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = para.text,
+                                                    fontFamily = paraFont.fontFamily,
+                                                    fontSize = effectiveFontSize,
+                                                    fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (para.isHeaderOrFooter) TextSecondary else effectiveColor,
+                                                    lineHeight = effectiveLineHeight,
+                                                    textAlign = textAlign,
+                                                    modifier = paraModifier
+                                                )
                                             }
                                         }
                                     }
-                                    Text(
-                                        text = annotated,
-                                        fontSize = effectiveFontSize,
-                                        color = effectiveColor,
-                                        lineHeight = effectiveLineHeight,
-                                        modifier = paraModifier
-                                    )
-                                } else {
-                                    val paraFont = selectedFontOverride ?: para.detectedFont
-                                    if (isMatchPara && isSearchActive) {
-                                        val highlighted = remember(para.text, searchQuery, isKrutiActive) {
-                                            buildAnnotatedString {
-                                                append(para.text)
-                                                var pos = 0
-                                                while (pos < para.text.length) {
-                                                    val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
-                                                        haystack = para.text,
-                                                        needle = searchQuery,
-                                                        startIndex = pos,
-                                                        assumeKrutiDev = isKrutiActive
-                                                    )
-                                                    if (mStart < 0 || mLen <= 0) break
-                                                    val mEnd = (mStart + mLen).coerceAtMost(para.text.length)
-                                                    addStyle(
-                                                        SpanStyle(background = Color(0xFFFDE047)),
-                                                        start = mStart,
-                                                        end = mEnd
-                                                    )
-                                                    pos = mEnd.coerceAtLeast(pos + 1)
-                                                }
-                                            }
-                                        }
-                                        Text(
-                                            text = highlighted,
-                                            fontFamily = paraFont.fontFamily,
-                                            fontSize = effectiveFontSize,
-                                            fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
-                                            color = effectiveColor,
-                                            lineHeight = effectiveLineHeight,
-                                            modifier = paraModifier
-                                        )
-                                    } else {
-                                        Text(
-                                            text = para.text,
-                                            fontFamily = paraFont.fontFamily,
-                                            fontSize = effectiveFontSize,
-                                            fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
-                                            color = effectiveColor,
-                                            lineHeight = effectiveLineHeight,
-                                            modifier = paraModifier
+
+                                    // Explicit horizontal bottom paragraph border rule
+                                    if (para.borderBottomArgb != null) {
+                                        HorizontalDivider(
+                                            color = Color(para.borderBottomArgb.toInt()),
+                                            thickness = 1.dp,
+                                            modifier = Modifier.padding(vertical = 4.dp)
                                         )
                                     }
                                 }

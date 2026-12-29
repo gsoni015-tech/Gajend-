@@ -134,10 +134,14 @@ import com.example.data.local.PdfEntity
 import com.example.pdf.OfficePrintHelper
 import com.example.pdf.text.DocumentSearchUtils
 import com.example.reader.ExcelDocument
+import com.example.reader.ExcelMergedCell
+import com.example.reader.ExcelSheetVisuals
 import com.example.reader.ExcelTableData
 import com.example.reader.OfficeDocumentHelper
 import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.DocumentLongPressSheet
+import com.example.ui.components.ExcelDrawingsOverlay
+import com.example.ui.components.ExcelRichGridRow
 import com.example.ui.components.HorizontalFastScrollbar
 import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.components.LongPressActionItem
@@ -1113,12 +1117,21 @@ fun ExcelViewerScreen(
                             ) {
                                 val viewportWidthDp = maxWidth.value.coerceAtLeast(240f)
                                 val viewportHeightDp = maxHeight.value.coerceAtLeast(300f)
+                                val visuals = sheet.visuals
+                                val useRichGrid = visuals.hasRichFormatting || visuals.hasDrawings
                                 val colCount = maxOf(
                                     sheet.headers.size,
                                     sheet.rows.maxOfOrNull { it.size } ?: 0
                                 ).coerceAtLeast(1)
 
-                                val fitWidthScale = ((viewportWidthDp - 12f) / (colCount * 130f))
+                                val totalContentWidthDp = if (useRichGrid) {
+                                    (0 until colCount).fold(0f) { acc, c ->
+                                        acc + (visuals.columnWidthsDp[c] ?: visuals.defaultColWidthDp)
+                                    }.coerceAtLeast(130f)
+                                } else {
+                                    colCount * 130f
+                                }
+                                val fitWidthScale = ((viewportWidthDp - 12f) / totalContentWidthDp)
                                     .coerceIn(0.10f, 1.0f)
                                 val totalRows = (sheet.rows.size + 1).coerceAtLeast(1)
                                 val fitHeightScale = ((viewportHeightDp - 24f) / (totalRows * 34f))
@@ -1796,6 +1809,38 @@ fun ExcelViewerScreen(
                                         )
                                     }
 
+                                    // Precompute merged cell lookups once per sheet
+                                    val mergedLookup = remember(visuals) {
+                                        buildMap<Long, ExcelMergedCell> {
+                                            for (m in visuals.mergedCells) {
+                                                put(ExcelSheetVisuals.cellKey(m.startRow, m.startCol), m)
+                                            }
+                                        }
+                                    }
+                                    val coveredCells = remember(visuals) {
+                                        buildSet<Long> {
+                                            for (m in visuals.mergedCells) {
+                                                for (r in m.startRow..m.endRow) {
+                                                    for (c in m.startCol..m.endCol) {
+                                                        if (r != m.startRow || c != m.startCol) {
+                                                            add(ExcelSheetVisuals.cellKey(r, c))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Compute cumulative scroll Y offset locked to exact deterministic row heights for drawings overlay
+                                    val drawingScrollYPx = if (visuals.hasDrawings) {
+                                        val firstIdx = gridListState.firstVisibleItemIndex
+                                        var yDp = 0f
+                                        for (r in 0 until firstIdx) {
+                                            yDp += (visuals.rowHeightsDp[r] ?: visuals.defaultRowHeightDp) * committedScale
+                                        }
+                                        with(density) { yDp.dp.toPx() } + gridListState.firstVisibleItemScrollOffset.toFloat()
+                                    } else 0f
+
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -1811,123 +1856,203 @@ fun ExcelViewerScreen(
                                                     translationY = livePanY
                                                     transformOrigin = TransformOrigin(0f, 0f)
                                                 }
-                                                .horizontalScroll(horizontalScrollState, enabled = false)
                                         ) {
-                                            LazyColumn(
-                                                state = gridListState,
-                                                userScrollEnabled = false,
+                                            Box(
                                                 modifier = Modifier
                                                     .fillMaxSize()
-                                                    .padding(
-                                                        horizontal = if (committedScale < 0.7f) 4.dp else 0.dp,
-                                                        vertical = if (committedScale < 0.7f) 4.dp else 0.dp
-                                                    )
+                                                    .horizontalScroll(horizontalScrollState, enabled = false)
                                             ) {
-                                                // Header Row
-                                                item(key = -1, contentType = "excel_header") {
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .background(Color(0xFFF3F4F6))
-                                                            .then(gridModifier)
-                                                    ) {
-                                                        for (colIdx in 0 until colCount) {
-                                                            val header = sheet.headers.getOrNull(colIdx) ?: ""
-                                                            val headerFont = selectedFontOverride
-                                                                ?: sheet.headerFonts.getOrNull(colIdx)
-                                                                ?: detectedPrimaryFont
-                                                            val headerKruti = isKrutiActive || headerFont == AppFonts.SupportedFont.KRUTI_DEV
-                                                            val isSelectedCell = activeSelection?.rowIndex == -1 && activeSelection.colIndex == colIdx
-                                                            val isActiveHitCell = activeHit != null &&
-                                                                activeHit.sheetIndex == selectedSheetIndex &&
-                                                                activeHit.rowIndex == -1 &&
-                                                                activeHit.colIndex == colIdx
-                                                            val isMatchCell = DocumentSearchUtils.isSearchableQuery(trimmedQuery) &&
-                                                                DocumentSearchUtils.containsMultilingual(header, trimmedQuery, assumeKrutiDev = headerKruti)
-                                                            val cellBg = when {
-                                                                isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
-                                                                isActiveHitCell -> Color(0xFFFEF08A)
-                                                                isMatchCell -> Color(0xFFFEF9C3)
-                                                                else -> Color.Transparent
-                                                            }
-                                                            Box(
-                                                                modifier = Modifier
-                                                                    .width(cellWidth)
-                                                                    .let { if (cellBg != Color.Transparent) it.background(cellBg) else it }
-                                                                    .padding(
-                                                                        horizontal = cellPaddingH,
-                                                                        vertical = cellPaddingV + (1.dp * committedScale).coerceAtLeast(0.5.dp)
-                                                                    )
-                                                            ) {
-                                                                Text(
-                                                                    text = header,
-                                                                    fontFamily = headerFont.fontFamily,
-                                                                    fontSize = headerFontSize,
-                                                                    lineHeight = cellLineHeight,
-                                                                    fontWeight = FontWeight.Bold,
-                                                                    color = TextPrimary,
-                                                                    maxLines = cellMaxLines,
-                                                                    overflow = TextOverflow.Ellipsis
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                // Data Rows
-                                                itemsIndexed(
-                                                    items = sheet.rows,
-                                                    key = { index, _ -> index },
-                                                    contentType = { _, _ -> "excel_grid_row" }
-                                                ) { rowIndex, row ->
-                                                    val rowFonts = sheet.rowFonts.getOrNull(rowIndex)
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .background(
-                                                                if (rowIndex % 2 == 0) WhiteMixSurface else Color(0xFFFAFAFA)
+                                                LazyColumn(
+                                                    state = gridListState,
+                                                    userScrollEnabled = false,
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .padding(
+                                                            horizontal = if (committedScale < 0.7f) 4.dp else 0.dp,
+                                                            vertical = if (committedScale < 0.7f) 4.dp else 0.dp
+                                                        )
+                                                ) {
+                                                    // Header Row (worksheet row 0)
+                                                    item(key = -1, contentType = "excel_header") {
+                                                        if (useRichGrid) {
+                                                            ExcelRichGridRow(
+                                                                wsRowIndex = 0,
+                                                                cells = sheet.headers,
+                                                                cellFonts = sheet.headerFonts,
+                                                                colCount = colCount,
+                                                                visuals = visuals,
+                                                                mergedLookup = mergedLookup,
+                                                                coveredCells = coveredCells,
+                                                                scale = committedScale,
+                                                                defaultColWidthDp = visuals.defaultColWidthDp,
+                                                                defaultRowHeightDp = visuals.defaultRowHeightDp,
+                                                                selectedFontOverride = selectedFontOverride,
+                                                                detectedPrimaryFont = detectedPrimaryFont,
+                                                                isKrutiActive = isKrutiActive,
+                                                                trimmedQuery = trimmedQuery,
+                                                                activeSelectedCol = if (activeSelection?.rowIndex == -1) activeSelection.colIndex else null,
+                                                                activeHitCol = if (activeHit != null && activeHit.sheetIndex == selectedSheetIndex && activeHit.rowIndex == -1) activeHit.colIndex else null
                                                             )
-                                                            .then(gridModifier)
-                                                    ) {
-                                                        for (colIdx in 0 until colCount) {
-                                                            val cell = row.getOrNull(colIdx) ?: ""
-                                                            val cellFont = selectedFontOverride
-                                                                ?: rowFonts?.getOrNull(colIdx)
-                                                                ?: detectedPrimaryFont
-                                                            val cellKruti = isKrutiActive || cellFont == AppFonts.SupportedFont.KRUTI_DEV
-                                                            val isSelectedCell = activeSelection?.rowIndex == rowIndex && activeSelection.colIndex == colIdx
-                                                            val isActiveHitCell = activeHit != null &&
-                                                                activeHit.sheetIndex == selectedSheetIndex &&
-                                                                activeHit.rowIndex == rowIndex &&
-                                                                activeHit.colIndex == colIdx
-                                                            val isMatchCell = DocumentSearchUtils.isSearchableQuery(trimmedQuery) &&
-                                                                DocumentSearchUtils.containsMultilingual(cell, trimmedQuery, assumeKrutiDev = cellKruti)
-                                                            val cellBg = when {
-                                                                isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
-                                                                isActiveHitCell -> Color(0xFFFEF08A)
-                                                                isMatchCell -> Color(0xFFFEF9C3)
-                                                                else -> Color.Transparent
-                                                            }
-                                                            Box(
+                                                        } else {
+                                                            Row(
                                                                 modifier = Modifier
-                                                                    .width(cellWidth)
-                                                                    .let { if (cellBg != Color.Transparent) it.background(cellBg) else it }
-                                                                    .padding(
-                                                                        horizontal = cellPaddingH,
-                                                                        vertical = cellPaddingV
-                                                                    )
+                                                                    .background(Color(0xFFF3F4F6))
+                                                                    .then(gridModifier)
                                                             ) {
-                                                                Text(
-                                                                    text = cell,
-                                                                    fontFamily = cellFont.fontFamily,
-                                                                    fontSize = dataFontSize,
-                                                                    lineHeight = cellLineHeight,
-                                                                    color = TextPrimary,
-                                                                    maxLines = cellMaxLines,
-                                                                    overflow = TextOverflow.Ellipsis
-                                                                )
+                                                                for (colIdx in 0 until colCount) {
+                                                                    val header = sheet.headers.getOrNull(colIdx) ?: ""
+                                                                    val headerFont = selectedFontOverride
+                                                                        ?: sheet.headerFonts.getOrNull(colIdx)
+                                                                        ?: detectedPrimaryFont
+                                                                    val headerKruti = isKrutiActive || headerFont == AppFonts.SupportedFont.KRUTI_DEV
+                                                                    val isSelectedCell = activeSelection?.rowIndex == -1 && activeSelection.colIndex == colIdx
+                                                                    val isActiveHitCell = activeHit != null &&
+                                                                        activeHit.sheetIndex == selectedSheetIndex &&
+                                                                        activeHit.rowIndex == -1 &&
+                                                                        activeHit.colIndex == colIdx
+                                                                    val isMatchCell = DocumentSearchUtils.isSearchableQuery(trimmedQuery) &&
+                                                                        DocumentSearchUtils.containsMultilingual(header, trimmedQuery, assumeKrutiDev = headerKruti)
+                                                                    val cellBg = when {
+                                                                        isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
+                                                                        isActiveHitCell -> Color(0xFFFEF08A)
+                                                                        isMatchCell -> Color(0xFFFEF9C3)
+                                                                        else -> Color.Transparent
+                                                                    }
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .width(cellWidth)
+                                                                            .let { if (cellBg != Color.Transparent) it.background(cellBg) else it }
+                                                                            .padding(
+                                                                                horizontal = cellPaddingH,
+                                                                                vertical = cellPaddingV + (1.dp * committedScale).coerceAtLeast(0.5.dp)
+                                                                            )
+                                                                    ) {
+                                                                        Text(
+                                                                            text = header,
+                                                                            fontFamily = headerFont.fontFamily,
+                                                                            fontSize = headerFontSize,
+                                                                            lineHeight = cellLineHeight,
+                                                                            fontWeight = FontWeight.Bold,
+                                                                            color = TextPrimary,
+                                                                            maxLines = cellMaxLines,
+                                                                            overflow = TextOverflow.Ellipsis
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    // Data Rows (worksheet rows 1..N)
+                                                    itemsIndexed(
+                                                        items = sheet.rows,
+                                                        key = { index, _ -> index },
+                                                        contentType = { _, _ -> "excel_grid_row" }
+                                                    ) { rowIndex, row ->
+                                                        val rowFonts = sheet.rowFonts.getOrNull(rowIndex)
+                                                        if (useRichGrid) {
+                                                            ExcelRichGridRow(
+                                                                wsRowIndex = rowIndex + 1,
+                                                                cells = row,
+                                                                cellFonts = rowFonts,
+                                                                colCount = colCount,
+                                                                visuals = visuals,
+                                                                mergedLookup = mergedLookup,
+                                                                coveredCells = coveredCells,
+                                                                scale = committedScale,
+                                                                defaultColWidthDp = visuals.defaultColWidthDp,
+                                                                defaultRowHeightDp = visuals.defaultRowHeightDp,
+                                                                selectedFontOverride = selectedFontOverride,
+                                                                detectedPrimaryFont = detectedPrimaryFont,
+                                                                isKrutiActive = isKrutiActive,
+                                                                trimmedQuery = trimmedQuery,
+                                                                activeSelectedCol = if (activeSelection?.rowIndex == rowIndex) activeSelection.colIndex else null,
+                                                                activeHitCol = if (activeHit != null && activeHit.sheetIndex == selectedSheetIndex && activeHit.rowIndex == rowIndex) activeHit.colIndex else null
+                                                            )
+                                                        } else {
+                                                            Row(
+                                                                modifier = Modifier
+                                                                    .background(
+                                                                        if (rowIndex % 2 == 0) WhiteMixSurface else Color(0xFFFAFAFA)
+                                                                    )
+                                                                    .then(gridModifier)
+                                                            ) {
+                                                                for (colIdx in 0 until colCount) {
+                                                                    val cell = row.getOrNull(colIdx) ?: ""
+                                                                    val cellFont = selectedFontOverride
+                                                                        ?: rowFonts?.getOrNull(colIdx)
+                                                                        ?: detectedPrimaryFont
+                                                                    val cellKruti = isKrutiActive || cellFont == AppFonts.SupportedFont.KRUTI_DEV
+                                                                    val isSelectedCell = activeSelection?.rowIndex == rowIndex && activeSelection.colIndex == colIdx
+                                                                    val isActiveHitCell = activeHit != null &&
+                                                                        activeHit.sheetIndex == selectedSheetIndex &&
+                                                                        activeHit.rowIndex == rowIndex &&
+                                                                        activeHit.colIndex == colIdx
+                                                                    val isMatchCell = DocumentSearchUtils.isSearchableQuery(trimmedQuery) &&
+                                                                        DocumentSearchUtils.containsMultilingual(cell, trimmedQuery, assumeKrutiDev = cellKruti)
+                                                                    val cellBg = when {
+                                                                        isSelectedCell -> BrandPrimary.copy(alpha = 0.16f)
+                                                                        isActiveHitCell -> Color(0xFFFEF08A)
+                                                                        isMatchCell -> Color(0xFFFEF9C3)
+                                                                        else -> Color.Transparent
+                                                                    }
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .width(cellWidth)
+                                                                            .let { if (cellBg != Color.Transparent) it.background(cellBg) else it }
+                                                                            .padding(
+                                                                                horizontal = cellPaddingH,
+                                                                                vertical = cellPaddingV
+                                                                            )
+                                                                    ) {
+                                                                        Text(
+                                                                            text = cell,
+                                                                            fontFamily = cellFont.fontFamily,
+                                                                            fontSize = dataFontSize,
+                                                                            lineHeight = cellLineHeight,
+                                                                            color = TextPrimary,
+                                                                            maxLines = cellMaxLines,
+                                                                            overflow = TextOverflow.Ellipsis
+                                                                        )
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
+                                            }
+
+                                            // Cell-locked overlay for embedded Excel images, AutoShapes, textboxes & charts
+                                            if (visuals.hasDrawings) {
+                                                ExcelDrawingsOverlay(
+                                                    visuals = visuals,
+                                                    scale = committedScale,
+                                                    scrollOffsetXPx = horizontalScrollState.value.toFloat(),
+                                                    scrollOffsetYPx = drawingScrollYPx,
+                                                    defaultColWidthDp = visuals.defaultColWidthDp,
+                                                    defaultRowHeightDp = visuals.defaultRowHeightDp,
+                                                    gridPadPx = gridPadPx,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            }
+                                        }
+
+                                        // Subtle badge indicating how many drawings/charts/images are shown on this sheet
+                                        if (visuals.hasDrawings) {
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = BrandPrimary.copy(alpha = 0.90f),
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(top = 8.dp, end = 10.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Drawings (${visuals.drawings.size})",
+                                                    color = Color.White,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                )
                                             }
                                         }
                                     }

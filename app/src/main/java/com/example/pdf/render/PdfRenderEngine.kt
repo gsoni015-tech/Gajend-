@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
+import android.graphics.pdf.RenderParams
+import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -132,13 +134,31 @@ class PdfRenderEngine(
                 config = Bitmap.Config.ARGB_8888,
                 clearColor = Color.WHITE
             )
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            renderPageWithParams(page, bitmap, null)
             bitmap
         } catch (_: OutOfMemoryError) {
             cache.trimHalf()
             null
         } finally {
             try { page.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun renderPageWithParams(
+        page: PdfRenderer.Page,
+        bitmap: Bitmap,
+        matrix: Matrix?
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            val renderParams = RenderParams.Builder(RenderParams.RENDER_MODE_FOR_DISPLAY)
+                .setRenderFlags(
+                    RenderParams.FLAG_RENDER_TEXT_ANNOTATIONS or
+                        RenderParams.FLAG_RENDER_HIGHLIGHT_ANNOTATIONS
+                )
+                .build()
+            page.render(bitmap, null, matrix, renderParams)
+        } else {
+            page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
         }
     }
 
@@ -187,12 +207,11 @@ class PdfRenderEngine(
                     val regionY = descriptor.normTop * pageH
                     val regionW = ((descriptor.normRight - descriptor.normLeft) * pageW).coerceAtLeast(1f)
                     val regionH = ((descriptor.normBottom - descriptor.normTop) * pageH).coerceAtLeast(1f)
-
                     val matrix = Matrix().apply {
                         postTranslate(-regionX, -regionY)
                         postScale(tileW.toFloat() / regionW, tileH.toFloat() / regionH)
                     }
-                    page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    renderPageWithParams(page, bitmap, matrix)
 
                     if (!isClosed.get()) {
                         cache.putTile(key, bitmap)
