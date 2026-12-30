@@ -97,6 +97,7 @@ import com.example.analytics.AppAnalytics
 import com.example.data.local.AppearanceMode
 import com.example.data.local.PdfEntity
 import com.example.pdf.PdfToolsHelper
+import com.example.pdf.word.PdfToWordOptions
 import com.example.pdf.word.PdfToWordResult
 import com.example.ui.components.AppUpdateToolsCard
 import com.example.ui.components.AppearanceModeDialog
@@ -140,6 +141,8 @@ fun PdfToolsScreen(
     val scope = rememberCoroutineScope()
     val isProcessing by viewModel.isProcessing.collectAsState()
     val progressMessage by viewModel.progressMessage.collectAsState()
+    val progressFraction by viewModel.progressFraction.collectAsState()
+    val isWordConversionRunning by viewModel.isWordConversionRunning.collectAsState()
     val isRewardedAdLoading by AdMobManager.isRewardedLoadingFlow.collectAsState()
     val updateState by AppUpdateManager.state.collectAsState()
     val appearanceMode by viewModel.appearanceMode.collectAsState()
@@ -160,6 +163,9 @@ fun PdfToolsScreen(
     var selectedPdfForWord by remember { mutableStateOf<File?>(null) }
     var selectedPdfDisplayNameForWord by remember { mutableStateOf("") }
     var wordConversionResult by remember { mutableStateOf<PdfToWordResult?>(null) }
+    var pendingWordOptionsForPassword by remember { mutableStateOf<PdfToWordOptions?>(null) }
+    var showWordPasswordDialog by remember { mutableStateOf(false) }
+    var wordPasswordWrong by remember { mutableStateOf(false) }
 
     var showImageToPdfDialog by remember { mutableStateOf(false) }
     var selectedImageUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
@@ -668,7 +674,9 @@ fun PdfToolsScreen(
                             shape = RoundedCornerShape(12.dp),
                             color = Color.White,
                             shadowElevation = 8.dp,
-                            modifier = Modifier.padding(24.dp)
+                            modifier = Modifier
+                                .padding(24.dp)
+                                .widthIn(min = 240.dp, max = 360.dp)
                         ) {
                             Column(
                                 modifier = Modifier.padding(24.dp),
@@ -677,6 +685,24 @@ fun PdfToolsScreen(
                                 CircularProgressIndicator(color = BrandPrimary)
                                 Spacer(modifier = Modifier.height(16.dp))
                                 Text(progressMessage, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                val frac = progressFraction
+                                if (isWordConversionRunning && frac != null) {
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    androidx.compose.material3.LinearProgressIndicator(
+                                        progress = { frac },
+                                        color = BrandPrimary,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                if (isWordConversionRunning) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    TextButton(
+                                        onClick = { viewModel.cancelPdfToWord() },
+                                        modifier = Modifier.testTag("pdf_to_word_cancel_button")
+                                    ) {
+                                        Text("Cancel", color = BrandCrimson, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1058,13 +1084,56 @@ fun PdfToolsScreen(
             onDismiss = { showPdfToWordDialog = false },
             onConfirmConvert = { options ->
                 showPdfToWordDialog = false
+                pendingWordOptionsForPassword = options
+                wordPasswordWrong = false
                 viewModel.executePdfToWord(
                     context = context,
                     sourceFile = file,
-                    options = options
+                    options = options,
+                    onPasswordRequired = { wrong ->
+                        wordPasswordWrong = wrong
+                        showWordPasswordDialog = true
+                    }
                 ) { result ->
                     AppAnalytics.logToolCompleted(context, "pdf_to_word", success = result != null)
                     if (result != null) {
+                        pendingWordOptionsForPassword = null
+                        wordConversionResult = result
+                        if (activity != null) {
+                            AdMobManager.showTaskCompletionInterstitial(activity) {}
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    if (showWordPasswordDialog && selectedPdfForWord != null && pendingWordOptionsForPassword != null) {
+        val file = selectedPdfForWord!!
+        val baseOptions = pendingWordOptionsForPassword!!
+        PdfToWordPasswordDialog(
+            displayName = selectedPdfDisplayNameForWord.ifBlank { file.name },
+            wrongPassword = wordPasswordWrong,
+            onDismiss = {
+                showWordPasswordDialog = false
+                pendingWordOptionsForPassword = null
+            },
+            onSubmitPassword = { enteredPwd ->
+                showWordPasswordDialog = false
+                val retryOptions = baseOptions.copy(password = enteredPwd)
+                pendingWordOptionsForPassword = retryOptions
+                viewModel.executePdfToWord(
+                    context = context,
+                    sourceFile = file,
+                    options = retryOptions,
+                    onPasswordRequired = { wrong ->
+                        wordPasswordWrong = wrong
+                        showWordPasswordDialog = true
+                    }
+                ) { result ->
+                    AppAnalytics.logToolCompleted(context, "pdf_to_word", success = result != null)
+                    if (result != null) {
+                        pendingWordOptionsForPassword = null
                         wordConversionResult = result
                         if (activity != null) {
                             AdMobManager.showTaskCompletionInterstitial(activity) {}

@@ -27,10 +27,13 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImage
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import com.tom_roush.pdfbox.pdmodel.interactive.action.PDActionURI
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationLink
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
+import com.google.mlkit.vision.text.Text
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -46,7 +49,7 @@ import kotlin.math.min
 enum class PdfToWordMode(val title: String, val subtitle: String) {
     EDITABLE_HYBRID(
         title = "Editable + Visuals (Recommended)",
-        subtitle = "True editable paragraphs, headings, lists, colors, tables, inline images & diagrams"
+        subtitle = "True editable paragraphs, headings, lists, colors, merged tables & full-res images"
     ),
     EXACT_LAYOUT(
         title = "Exact Visual Layout",
@@ -68,6 +71,7 @@ data class PdfToWordOptions(
     val mode: PdfToWordMode = PdfToWordMode.EDITABLE_HYBRID,
     val selectedPages: List<Int>? = null, // 1-based page numbers; null = all pages
     val outputFileName: String = "",
+    val password: String? = null,
     val convertKrutiDevToUnicode: Boolean = true,
     val includeImagesAndDiagrams: Boolean = true,
     val detectTables: Boolean = true,
@@ -84,42 +88,76 @@ data class PdfToWordResult(
     val imagesAndDiagramsCount: Int,
     val tablesDetected: Int,
     val ocrPagesUsed: Int,
-    val usedMode: PdfToWordMode
+    val usedMode: PdfToWordMode,
+    val failedPages: List<Int> = emptyList(),
+    val ocrNote: String? = null
 )
+
+sealed interface PdfToWordOutcome {
+    data class Success(val result: PdfToWordResult) : PdfToWordOutcome
+    data class PasswordRequired(val wrongPassword: Boolean) : PdfToWordOutcome
+    data object Cancelled : PdfToWordOutcome
+    data class Error(val message: String) : PdfToWordOutcome
+}
 
 /**
  * Advanced iLovePDF-style PDF -> Microsoft Word (.docx) conversion engine.
- * Extracts real text with colors/bold/italic/superscript/hyperlinks, real PDF vector
- * gridlines/shading/underlines via PDFGraphicsStreamEngine, CTM-positioned inline images,
- * cropped vector-diagram regions (never dumping duplicate full-page screenshots on text PDFs),
- * flowing merged paragraphs, OOXML bullet/numbered lists, mixed-orientation section breaks,
- * Kruti Dev -> Unicode Hindi conversion, and ML Kit OCR fallback for scanned pages.
+ * Extracts real text with fonts/colors/bold/italic/underline/hyperlinks, multi-column reading order,
+ * real PDF vector gridlines (including merged cells: gridSpan & vMerge), shading, full-resolution
+ * CTM-positioned inline images, cropped vector-diagram regions (no page screenshots in editable mode),
+ * flowing merged paragraphs, OOXML bullet/numbered lists, RTL/BiDi support, per-page size/orientation/margins,
+ * repeated header/footer detection, Kruti Dev -> Unicode Hindi conversion, password-protected PDF support,
+ * per-page error isolation, and structured ML Kit OCR fallback for scanned pages.
  */
 object PdfToWordConverter {
 
     private const val TAG = "PdfToWordConverter"
     private const val MAX_PDFBOX_SCRATCH_BYTES = 8L * 1024L * 1024L
-    private const val MAX_EMBEDDED_IMAGE_PX = 1400
+    private const val LARGE_PDF_TEMP_THRESHOLD_BYTES = 12L * 1024L * 1024L
+    private const val MAX_EMBEDDED_IMAGE_PX = 4096
     private const val MIN_EMBEDDED_IMAGE_PT = 16f
-    private const val MAX_IMAGES_PER_PAGE = 16
+    private const val MAX_IMAGES_PER_PAGE = 24
     private const val MAX_VECTOR_REGIONS_PER_PAGE = 6
 
-    private val DEVA_COMBINING_MARKS = setOf(
+    private val COMBINING_MARKS_AND_JOINERS = setOf(
+        // Devanagari
         '\u0900', '\u0901', '\u0902', '\u0903',
         '\u093A', '\u093B', '\u093C', '\u093E', '\u093F', '\u0940', '\u0941',
         '\u0942', '\u0943', '\u0944', '\u0945', '\u0946', '\u0947', '\u0948',
         '\u0949', '\u094A', '\u094B', '\u094C', '\u094D', '\u094E', '\u094F',
         '\u0951', '\u0952', '\u0953', '\u0954', '\u0955', '\u0956', '\u0957',
-        '\u0962', '\u0963'
+        '\u0962', '\u0963',
+        // Zero-width joiner / non-joiner (crucial for Hindi/Arabic/Malayalam shaping)
+        '\u200C', '\u200D',
+        // Arabic/Urdu harakat
+        '\u064B', '\u064C', '\u064D', '\u064E', '\u064F', '\u0650', '\u0651', '\u0652',
+        '\u0653', '\u0654', '\u0655', '\u0656', '\u0657', '\u0658', '\u0670',
+        // Hebrew niqqud
+        '\u05B0', '\u05B1', '\u05B2', '\u05B3', '\u05B4', '\u05B5', '\u05B6', '\u05B7',
+        '\u05B8', '\u05B9', '\u05BA', '\u05BB', '\u05BC', '\u05BD', '\u05BF', '\u05C1', '\u05C2'
     )
 
-    fun getPdfPageCount(sourceFile: File): Int {
+    fun getPdfPageCount(sourceFile: File, password: String? = null): Int {
         return try {
             ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { it.pageCount.coerceAtLeast(1) }
             }
-        } catch (_: Exception) {
-            1
+        } catch (_: Throwable) {
+            try {
+                val mem = if (sourceFile.length() > LARGE_PDF_TEMP_THRESHOLD_BYTES) {
+                    MemoryUsageSetting.setupTempFileOnly()
+                } else {
+                    MemoryUsageSetting.setupMixed(MAX_PDFBOX_SCRATCH_BYTES)
+                }
+                val doc = if (password.isNullOrEmpty()) {
+                    PDDocument.load(sourceFile, mem)
+                } else {
+                    PDDocument.load(sourceFile, password, mem)
+                }
+                doc.use { it.numberOfPages.coerceAtLeast(1) }
+            } catch (_: Throwable) {
+                1
+            }
         }
     }
 
@@ -128,8 +166,29 @@ object PdfToWordConverter {
         sourceFile: File,
         options: PdfToWordOptions,
         onProgress: (currentPage: Int, totalPages: Int, message: String) -> Unit = { _, _, _ -> }
-    ): PdfToWordResult? = withContext(Dispatchers.IO) {
-        if (!sourceFile.exists() || sourceFile.length() == 0L) return@withContext null
+    ): PdfToWordResult? {
+        return when (val outcome = convertWithOutcome(context, sourceFile, options, onProgress)) {
+            is PdfToWordOutcome.Success -> outcome.result
+            is PdfToWordOutcome.Cancelled -> throw CancellationException("Cancelled")
+            else -> null
+        }
+    }
+
+    private sealed interface LoadDocResult {
+        data class Loaded(val document: PDDocument) : LoadDocResult
+        data class PasswordError(val wrongPassword: Boolean) : LoadDocResult
+        data class Failed(val error: Throwable?) : LoadDocResult
+    }
+
+    suspend fun convertWithOutcome(
+        context: Context,
+        sourceFile: File,
+        options: PdfToWordOptions,
+        onProgress: (currentPage: Int, totalPages: Int, message: String) -> Unit = { _, _, _ -> }
+    ): PdfToWordOutcome = withContext(Dispatchers.IO) {
+        if (!sourceFile.exists() || sourceFile.length() == 0L) {
+            return@withContext PdfToWordOutcome.Error("PDF file is missing or empty.")
+        }
 
         try {
             PDFBoxResourceLoader.init(context.applicationContext)
@@ -140,12 +199,57 @@ object PdfToWordConverter {
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
         var pdDoc: PDDocument? = null
+        var tempDecryptedFile: File? = null
 
         try {
-            pfd = ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY)
-            renderer = PdfRenderer(pfd)
-            val totalDocPages = renderer.pageCount.coerceAtLeast(1)
+            // 1. Load via PDFBox first so password-protected PDFs are detected cleanly without crashing PdfRenderer
+            when (val loadRes = loadPdDocumentWithPassword(sourceFile, options.password)) {
+                is LoadDocResult.PasswordError -> {
+                    return@withContext PdfToWordOutcome.PasswordRequired(wrongPassword = loadRes.wrongPassword)
+                }
+                is LoadDocResult.Loaded -> {
+                    pdDoc = loadRes.document
+                }
+                is LoadDocResult.Failed -> {
+                    Log.w(TAG, "PDFBox load failed, continuing with PdfRenderer/OCR if possible", loadRes.error)
+                }
+            }
 
+            // 2. Open PdfRenderer (creating a temporary decrypted copy ONLY if PDF is encrypted)
+            try {
+                pfd = ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                renderer = PdfRenderer(pfd)
+            } catch (sec: SecurityException) {
+                if (pdDoc != null) {
+                    try { pfd?.close() } catch (_: Exception) {}
+                    pfd = null
+                    tempDecryptedFile = File.createTempFile("word_dec_", ".pdf", context.cacheDir)
+                    pdDoc.isAllSecurityToBeRemoved = true
+                    pdDoc.save(tempDecryptedFile)
+                    // Reload clean unlocked handle so page streams stay readable
+                    try {
+                        pfd = ParcelFileDescriptor.open(tempDecryptedFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                        renderer = PdfRenderer(pfd)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Decrypted temp PdfRenderer failed", t)
+                        try { pfd?.close() } catch (_: Exception) {}
+                        pfd = null
+                        renderer = null
+                    }
+                } else {
+                    Log.w(TAG, "Encrypted PDF could not be opened by PdfRenderer", sec)
+                    return@withContext PdfToWordOutcome.PasswordRequired(
+                        wrongPassword = !options.password.isNullOrEmpty()
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "PdfRenderer unavailable, falling back to PDFBox-only mode", t)
+                try { pfd?.close() } catch (_: Exception) {}
+                pfd = null
+                renderer = null
+            }
+
+            val totalDocPages = (pdDoc?.numberOfPages ?: renderer?.pageCount ?: 0).coerceAtLeast(1)
             val pagesToConvert = (options.selectedPages
                 ?.filter { it in 1..totalDocPages }
                 ?.distinct()
@@ -153,9 +257,30 @@ object PdfToWordConverter {
                 ?.takeIf { it.isNotEmpty() }
                 ?: (1..totalDocPages).toList())
 
-            pdDoc = loadPdDocumentSafely(sourceFile)
+            // 3. Lightweight first pass for repeated header/footer detection across multi-page documents
+            var headerFooter = PdfWordLayoutAnalyzer.RepeatedHeaderFooterResult()
+            if (options.mode == PdfToWordMode.EDITABLE_HYBRID && pdDoc != null && pagesToConvert.size >= 2 && pagesToConvert.size <= 150) {
+                val candidates = mutableListOf<PdfWordLayoutAnalyzer.PageBandCandidate>()
+                for (pageNumber in pagesToConvert) {
+                    coroutineContext.ensureActive()
+                    try {
+                        val pageIdx = pageNumber - 1
+                        val (_, pageH) = getPageSizePt(renderer, pdDoc, pageIdx)
+                        candidates.add(extractHeaderFooterCandidate(pdDoc, pageNumber, pageH))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        candidates.add(PdfWordLayoutAnalyzer.PageBandCandidate())
+                    }
+                }
+                headerFooter = PdfWordLayoutAnalyzer.detectRepeatedHeadersAndFooters(candidates)
+            }
 
-            fun sectionForPage(wPt: Float, hPt: Float): DocxPageSectionSpec {
+            fun sectionForPage(
+                wPt: Float,
+                hPt: Float,
+                margins: FloatArray? = null
+            ): DocxPageSectionSpec {
                 return if (options.mode == PdfToWordMode.EXACT_LAYOUT) {
                     DocxPageSectionSpec(
                         widthPt = wPt,
@@ -169,19 +294,21 @@ object PdfToWordConverter {
                     DocxPageSectionSpec(
                         widthPt = wPt,
                         heightPt = hPt,
-                        marginTopPt = 32f,
-                        marginBottomPt = 32f,
-                        marginLeftPt = 34f,
-                        marginRightPt = 34f
+                        marginTopPt = margins?.getOrNull(0) ?: 32f,
+                        marginBottomPt = margins?.getOrNull(1) ?: 32f,
+                        marginLeftPt = margins?.getOrNull(2) ?: 34f,
+                        marginRightPt = margins?.getOrNull(3) ?: 34f
                     )
                 }
             }
 
             val firstSize = getPageSizePt(renderer, pdDoc, pagesToConvert.first() - 1)
-            val initialSection = sectionForPage(firstSize.first, firstSize.second)
+            var initialSection = sectionForPage(firstSize.first, firstSize.second)
             var currentSection = initialSection
+            var hasSetInitialMargins = false
 
             val bodyElements = mutableListOf<DocxBodyElement>()
+            val failedPages = mutableListOf<Int>()
             var imagesAndDiagramsCount = 0
             var totalTablesDetected = 0
             var ocrPagesUsed = 0
@@ -192,259 +319,401 @@ object PdfToWordConverter {
                 val displayStep = stepIdx + 1
                 val stepTotal = pagesToConvert.size
 
-                val (pageWpt, pageHpt) = getPageSizePt(renderer, pdDoc, pageIndex)
-                val targetSection = sectionForPage(pageWpt, pageHpt)
+                try {
+                    val (pageWpt, pageHpt) = getPageSizePt(renderer, pdDoc, pageIndex)
+                    var targetSection = sectionForPage(pageWpt, pageHpt)
 
-                if (stepIdx > 0) {
-                    val sizeChanged = abs(targetSection.widthPt - currentSection.widthPt) > 24f ||
-                        abs(targetSection.heightPt - currentSection.heightPt) > 24f
-                    if (sizeChanged) {
-                        bodyElements.add(DocxBodyElement.SectionBreak(targetSection))
-                        currentSection = targetSection
+                    val pageElementsStartIdx = bodyElements.size
+                    var breakElementPlaceholderIdx = -1
+                    var insertedSectionBreak = false
+                    if (stepIdx > 0) {
+                        val sizeChanged = abs(targetSection.widthPt - currentSection.widthPt) > 24f ||
+                            abs(targetSection.heightPt - currentSection.heightPt) > 24f
+                        breakElementPlaceholderIdx = bodyElements.size
+                        if (sizeChanged) {
+                            insertedSectionBreak = true
+                            bodyElements.add(DocxBodyElement.SectionBreak(targetSection))
+                            currentSection = targetSection
+                        } else {
+                            bodyElements.add(DocxBodyElement.PageBreak)
+                        }
+                    }
+
+                    val printableW = if (options.mode == PdfToWordMode.EXACT_LAYOUT) {
+                        pageWpt
                     } else {
-                        bodyElements.add(DocxBodyElement.PageBreak)
+                        targetSection.printableWidthPt
                     }
-                }
-
-                val printableW = if (options.mode == PdfToWordMode.EXACT_LAYOUT) {
-                    pageWpt
-                } else {
-                    targetSection.printableWidthPt
-                }
-                val printableH = if (options.mode == PdfToWordMode.EXACT_LAYOUT) {
-                    pageHpt
-                } else {
-                    (targetSection.heightPt - targetSection.marginTopPt - targetSection.marginBottomPt - 18f)
-                        .coerceAtLeast(180f)
-                }
-
-                when (options.mode) {
-                    PdfToWordMode.EXACT_LAYOUT -> {
-                        onProgress(displayStep, stepTotal, "Rendering page $pageNumber ($displayStep/$stepTotal)...")
-                        val jpeg = renderPageToJpegBytes(
-                            renderer = renderer,
-                            pageIndex = pageIndex,
-                            quality = options.quality
-                        )
-                        if (jpeg != null) {
-                            val (imgBytes, aspect) = jpeg
-                            val targetW = printableW
-                            val targetH = (targetW / aspect).coerceAtMost(printableH)
-                            val finalW = if ((targetW / aspect) > printableH) printableH * aspect else targetW
-                            bodyElements.add(
-                                DocxBodyElement.Image(
-                                    mediaBytes = imgBytes,
-                                    extension = "jpg",
-                                    widthPt = finalW,
-                                    heightPt = targetH,
-                                    align = DocxAlign.CENTER,
-                                    name = "PDF_Page_$pageNumber",
-                                    spaceBeforeTwips = 0,
-                                    spaceAfterTwips = 0
-                                )
-                            )
-                            imagesAndDiagramsCount++
-                        }
+                    val printableH = if (options.mode == PdfToWordMode.EXACT_LAYOUT) {
+                        pageHpt
+                    } else {
+                        (targetSection.heightPt - targetSection.marginTopPt - targetSection.marginBottomPt - 18f)
+                            .coerceAtLeast(180f)
                     }
 
-                    PdfToWordMode.OCR_EDITABLE -> {
-                        onProgress(displayStep, stepTotal, "Running OCR on page $pageNumber ($displayStep/$stepTotal)...")
-                        val ocrBmp = renderPageToBitmap(
-                            renderer = renderer,
-                            pageIndex = pageIndex,
-                            quality = PdfToWordQuality.HIGH
-                        )
-                        if (ocrBmp != null) {
-                            try {
-                                val ocrText = try {
-                                    PdfOcrEngine.recognizeBitmap(ocrBmp, OcrLanguageMode.HINDI_AND_ENGLISH)
-                                } catch (_: Throwable) {
-                                    ""
-                                }
-                                if (ocrText.isNotBlank()) {
-                                    ocrPagesUsed++
-                                    bodyElements.addAll(
-                                        PdfWordLayoutAnalyzer.paragraphsFromPlainText(
-                                            rawText = ocrText,
-                                            convertKrutiDevToUnicode = options.convertKrutiDevToUnicode
-                                        )
-                                    )
-                                }
-                                // Only attach scanned reference image if OCR got no text or user specifically wants visual copy
-                                if (options.includeImagesAndDiagrams && ocrText.isBlank()) {
-                                    val jpgBytes = compressBitmapToJpeg(ocrBmp, options.quality.jpegQuality)
-                                    if (jpgBytes != null) {
-                                        val aspect = ocrBmp.width.toFloat() / ocrBmp.height.coerceAtLeast(1)
-                                        val maxH = printableH * 0.92f
-                                        var drawW = printableW
-                                        var drawH = drawW / aspect
-                                        if (drawH > maxH) {
-                                            drawH = maxH
-                                            drawW = drawH * aspect
-                                        }
-                                        bodyElements.add(
-                                            DocxBodyElement.Image(
-                                                mediaBytes = jpgBytes,
-                                                extension = "jpg",
-                                                widthPt = drawW,
-                                                heightPt = drawH,
-                                                align = DocxAlign.CENTER,
-                                                name = "Scanned_Page_$pageNumber"
-                                            )
-                                        )
-                                        imagesAndDiagramsCount++
-                                    }
-                                }
-                            } finally {
-                                if (!ocrBmp.isRecycled) ocrBmp.recycle()
-                            }
-                        }
-                    }
-
-                    PdfToWordMode.EDITABLE_HYBRID -> {
-                        onProgress(displayStep, stepTotal, "Converting page $pageNumber ($displayStep/$stepTotal)...")
-                        val pdPage = pdDoc?.takeIf { pageIndex in 0 until it.numberOfPages }?.getPage(pageIndex)
-
-                        // 1. Extract positioned styled text chunks (with real RGB colors, bold/italic, sub/superscript)
-                        val chunks = if (pdDoc != null && pageIndex in 0 until pdDoc.numberOfPages) {
-                            extractStyledChunksFromPage(pdDoc, pageNumber)
-                        } else {
-                            emptyList()
-                        }
-
-                        // 2. Extract real vector graphics (rects, lines, CTM-positioned images, complex drawing regions)
-                        val graphics = if (pdPage != null) {
-                            extractPageGraphics(
-                                page = pdPage,
-                                pageWpt = pageWpt,
-                                pageHpt = pageHpt,
-                                extractImages = options.includeImagesAndDiagrams,
-                                pageNumber = pageNumber
-                            )
-                        } else {
-                            PageGraphicsData()
-                        }
-
-                        // 3. Extract clickable URI hyperlinks
-                        val linkRects = if (pdPage != null) {
-                            extractLinkRects(pdPage, pageWpt, pageHpt)
-                        } else {
-                            emptyList()
-                        }
-
-                        // 4. Crop genuine non-table vector diagrams/charts inline (NO full-page duplicate screenshots!)
-                        val allPositionedImages = graphics.images.toMutableList()
-                        if (options.includeImagesAndDiagrams && graphics.complexVectorRegions.isNotEmpty()) {
-                            val croppedRegions = cropVectorDiagramRegions(
-                                renderer = renderer,
-                                pageIndex = pageIndex,
-                                pageWpt = pageWpt,
-                                pageHpt = pageHpt,
-                                regions = graphics.complexVectorRegions,
-                                quality = options.quality,
-                                pageNumber = pageNumber
-                            )
-                            allPositionedImages.addAll(croppedRegions)
-                        }
-
-                        // 5. Analyze layout: gridline/borderless tables, flowing paragraphs, bullets, colors, underlines & inline images
-                        val analysis = PdfWordLayoutAnalyzer.analyzePageChunks(
-                            chunks = chunks,
-                            pageWidthPt = pageWpt,
-                            pageHeightPt = pageHpt,
-                            printableWidthPt = printableW,
-                            convertKrutiDevToUnicode = options.convertKrutiDevToUnicode,
-                            detectTables = options.detectTables,
-                            graphicRects = graphics.rects,
-                            graphicLines = graphics.lines,
-                            positionedImages = if (options.includeImagesAndDiagrams) allPositionedImages else emptyList(),
-                            linkRects = linkRects
-                        )
-
-                        var pageHasText = analysis.hasSubstantialText
-                        if (analysis.elements.isNotEmpty()) {
-                            bodyElements.addAll(analysis.elements)
-                            totalTablesDetected += analysis.tablesDetected
-                            imagesAndDiagramsCount += analysis.imagesPlaced
-                        } else {
-                            // 6. Fallback to Narayani's Unicode/CMap extractor when PDFBox gets empty text
-                            val fallbackText = try {
-                                PdfTextExtractor.extractPageText(
-                                    file = sourceFile,
+                    when (options.mode) {
+                        PdfToWordMode.EXACT_LAYOUT -> {
+                            onProgress(displayStep, stepTotal, "Rendering page $pageNumber ($displayStep/$stepTotal)...")
+                            val activeRenderer = renderer
+                            val jpeg = if (activeRenderer != null) {
+                                renderPageToJpegBytes(
+                                    renderer = activeRenderer,
                                     pageIndex = pageIndex,
-                                    totalPages = totalDocPages
-                                ).text
-                            } catch (_: Throwable) {
-                                ""
-                            }
-                            if (fallbackText.isNotBlank()) {
-                                pageHasText = fallbackText.trim().length >= 12
-                                bodyElements.addAll(
-                                    PdfWordLayoutAnalyzer.paragraphsFromPlainText(
-                                        rawText = fallbackText,
-                                        convertKrutiDevToUnicode = options.convertKrutiDevToUnicode
+                                    quality = options.quality
+                                )
+                            } else null
+                            if (jpeg != null) {
+                                val (imgBytes, aspect) = jpeg
+                                val targetW = printableW
+                                val targetH = (targetW / aspect).coerceAtMost(printableH)
+                                val finalW = if ((targetW / aspect) > printableH) printableH * aspect else targetW
+                                bodyElements.add(
+                                    DocxBodyElement.Image(
+                                        mediaBytes = imgBytes,
+                                        extension = "jpg",
+                                        widthPt = finalW,
+                                        heightPt = targetH,
+                                        align = DocxAlign.CENTER,
+                                        name = "PDF_Page_$pageNumber",
+                                        spaceBeforeTwips = 0,
+                                        spaceAfterTwips = 0
                                     )
                                 )
+                                imagesAndDiagramsCount++
+                            } else {
+                                failedPages.add(pageNumber)
                             }
                         }
 
-                        // 7. OCR fallback ONLY for genuinely scanned / image-only pages
-                        if (!pageHasText && options.ocrFallbackForScannedPages) {
-                            onProgress(displayStep, stepTotal, "OCR reading scanned page $pageNumber ($displayStep/$stepTotal)...")
-                            val bmp = renderPageToBitmap(renderer, pageIndex, PdfToWordQuality.HIGH)
-                            if (bmp != null) {
+                        PdfToWordMode.OCR_EDITABLE -> {
+                            onProgress(displayStep, stepTotal, "Running OCR on page $pageNumber ($displayStep/$stepTotal)...")
+                            val activeRenderer = renderer
+                            val ocrBmp = if (activeRenderer != null) {
+                                renderPageToBitmap(
+                                    renderer = activeRenderer,
+                                    pageIndex = pageIndex,
+                                    quality = PdfToWordQuality.HIGH
+                                )
+                            } else null
+                            if (ocrBmp != null) {
                                 try {
-                                    val ocrText = try {
-                                        PdfOcrEngine.recognizeBitmap(bmp, OcrLanguageMode.HINDI_AND_ENGLISH)
+                                    val (ocrText, mlText) = try {
+                                        PdfOcrEngine.recognizeBitmapStructured(ocrBmp, OcrLanguageMode.HINDI_AND_ENGLISH)
                                     } catch (_: Throwable) {
-                                        ""
+                                        "" to null
                                     }
-                                    if (ocrText.isNotBlank()) {
+                                    if (mlText != null && ocrText.isNotBlank()) {
                                         ocrPagesUsed++
-                                        pageHasText = true
+                                        val ocrChunks = buildChunksFromMlKitResult(
+                                            mlText = mlText,
+                                            bitmapW = ocrBmp.width,
+                                            bitmapH = ocrBmp.height,
+                                            pageWpt = pageWpt,
+                                            pageHpt = pageHpt
+                                        )
+                                        val ocrAnalysis = PdfWordLayoutAnalyzer.analyzePageChunks(
+                                            chunks = ocrChunks,
+                                            pageWidthPt = pageWpt,
+                                            pageHeightPt = pageHpt,
+                                            printableWidthPt = printableW,
+                                            convertKrutiDevToUnicode = options.convertKrutiDevToUnicode,
+                                            detectTables = options.detectTables
+                                        )
+                                        bodyElements.add(buildOcrBadgeParagraph(pageNumber))
+                                        if (ocrAnalysis.elements.isNotEmpty()) {
+                                            bodyElements.addAll(ocrAnalysis.elements)
+                                            totalTablesDetected += ocrAnalysis.tablesDetected
+                                        } else {
+                                            bodyElements.addAll(
+                                                PdfWordLayoutAnalyzer.paragraphsFromPlainText(
+                                                    rawText = ocrText,
+                                                    convertKrutiDevToUnicode = options.convertKrutiDevToUnicode
+                                                )
+                                            )
+                                        }
+                                    } else if (ocrText.isNotBlank()) {
+                                        ocrPagesUsed++
+                                        bodyElements.add(buildOcrBadgeParagraph(pageNumber))
                                         bodyElements.addAll(
                                             PdfWordLayoutAnalyzer.paragraphsFromPlainText(
                                                 rawText = ocrText,
                                                 convertKrutiDevToUnicode = options.convertKrutiDevToUnicode
                                             )
                                         )
+                                    } else {
+                                        bodyElements.add(
+                                            DocxBodyElement.Paragraph(
+                                                runs = listOf(
+                                                    DocxRunSpec(
+                                                        text = "[OCR used — no readable text detected on page $pageNumber]",
+                                                        isItalic = true,
+                                                        fontSizePt = 9.5f,
+                                                        colorRgbHex = "64748B"
+                                                    )
+                                                )
+                                            )
+                                        )
                                     }
                                 } finally {
-                                    if (!bmp.isRecycled) bmp.recycle()
+                                    if (!ocrBmp.isRecycled) ocrBmp.recycle()
                                 }
+                            } else {
+                                failedPages.add(pageNumber)
                             }
                         }
 
-                        // 8. Attach full-page snapshot ONLY when page truly has zero readable text and zero extracted images
-                        if (!pageHasText && options.includeImagesAndDiagrams && allPositionedImages.isEmpty()) {
-                            val snapshot = renderPageToJpegBytes(
-                                renderer = renderer,
-                                pageIndex = pageIndex,
-                                quality = options.quality
+                        PdfToWordMode.EDITABLE_HYBRID -> {
+                            onProgress(displayStep, stepTotal, "Converting page $pageNumber ($displayStep/$stepTotal)...")
+                            val pdPage = pdDoc?.takeIf { pageIndex in 0 until it.numberOfPages }?.getPage(pageIndex)
+
+                            // 1. Extract positioned styled text chunks (with real RGB colors, bold/italic, fonts, combining marks)
+                            val chunks = if (pdDoc != null && pageIndex in 0 until pdDoc.numberOfPages) {
+                                extractStyledChunksFromPage(pdDoc, pageNumber)
+                            } else {
+                                emptyList()
+                            }
+
+                            // 2. Extract real vector graphics (rects, lines, full-res CTM-positioned images, complex drawing regions)
+                            val graphics = if (pdPage != null) {
+                                extractPageGraphics(
+                                    page = pdPage,
+                                    pageWpt = pageWpt,
+                                    pageHpt = pageHpt,
+                                    extractImages = options.includeImagesAndDiagrams,
+                                    pageNumber = pageNumber
+                                )
+                            } else {
+                                PageGraphicsData()
+                            }
+
+                            // 3. Extract clickable URI hyperlinks
+                            val linkRects = if (pdPage != null) {
+                                extractLinkRects(pdPage, pageWpt, pageHpt)
+                            } else {
+                                emptyList()
+                            }
+
+                            // 4. Estimate real page margins from content bounds
+                            val estimatedMargins = PdfWordLayoutAnalyzer.estimatePageMargins(
+                                chunks = chunks,
+                                images = graphics.images,
+                                pageWidthPt = pageWpt,
+                                pageHeightPt = pageHpt
                             )
-                            if (snapshot != null) {
-                                val (bytes, aspect) = snapshot
-                                val maxH = printableH * 0.94f
-                                var drawW = printableW
-                                var drawH = drawW / aspect
-                                if (drawH > maxH) {
-                                    drawH = maxH
-                                    drawW = drawH * aspect
+                            targetSection = sectionForPage(pageWpt, pageHpt, estimatedMargins)
+                            if (stepIdx == 0 && !hasSetInitialMargins) {
+                                initialSection = targetSection
+                                currentSection = targetSection
+                                hasSetInitialMargins = true
+                            } else if (breakElementPlaceholderIdx >= 0) {
+                                val sizeChanged = abs(targetSection.widthPt - currentSection.widthPt) > 24f ||
+                                    abs(targetSection.heightPt - currentSection.heightPt) > 24f
+                                val marginsChanged = abs(targetSection.marginTopPt - currentSection.marginTopPt) > 14f ||
+                                    abs(targetSection.marginBottomPt - currentSection.marginBottomPt) > 14f ||
+                                    abs(targetSection.marginLeftPt - currentSection.marginLeftPt) > 14f ||
+                                    abs(targetSection.marginRightPt - currentSection.marginRightPt) > 14f
+                                if (insertedSectionBreak || sizeChanged || marginsChanged) {
+                                    bodyElements[breakElementPlaceholderIdx] = DocxBodyElement.SectionBreak(targetSection)
+                                    currentSection = targetSection
                                 }
+                            }
+                            val effPrintableW = targetSection.printableWidthPt
+
+                            // 5. Crop ONLY genuine non-text vector diagrams/charts inline (never full pages!)
+                            val allPositionedImages = graphics.images.toMutableList()
+                            val activeRenderer = renderer
+                            if (options.includeImagesAndDiagrams && activeRenderer != null && graphics.complexVectorRegions.isNotEmpty()) {
+                                val croppedRegions = cropVectorDiagramRegions(
+                                    renderer = activeRenderer,
+                                    pageIndex = pageIndex,
+                                    pageWpt = pageWpt,
+                                    pageHpt = pageHpt,
+                                    regions = graphics.complexVectorRegions,
+                                    quality = options.quality,
+                                    pageNumber = pageNumber
+                                )
+                                allPositionedImages.addAll(croppedRegions)
+                            }
+
+                            // Check if this looks like a scanned image-only page (no real text, only 1 large background scan image)
+                            val looksScannedImageOnly = chunks.sumOf { it.text.trim().length } < 12 &&
+                                graphics.images.any { it.widthPt >= pageWpt * 0.6f && it.heightPt >= pageHpt * 0.5f }
+
+                            // 6. Analyze layout: multi-column order, merged gridline/borderless tables, flowing paragraphs, lists, RTL, hyperlinks & inline images
+                            val analysis = PdfWordLayoutAnalyzer.analyzePageChunks(
+                                chunks = chunks,
+                                pageWidthPt = pageWpt,
+                                pageHeightPt = pageHpt,
+                                printableWidthPt = effPrintableW,
+                                convertKrutiDevToUnicode = options.convertKrutiDevToUnicode,
+                                detectTables = options.detectTables,
+                                graphicRects = graphics.rects,
+                                graphicLines = graphics.lines,
+                                positionedImages = if (options.includeImagesAndDiagrams && !looksScannedImageOnly) allPositionedImages else emptyList(),
+                                linkRects = linkRects,
+                                stripHeaderNormalized = headerFooter.headerNormalized,
+                                stripFooterNormalized = headerFooter.footerNormalized
+                            )
+
+                            var pageHasText = analysis.hasSubstantialText
+                            if (analysis.elements.isNotEmpty()) {
+                                bodyElements.addAll(analysis.elements)
+                                totalTablesDetected += analysis.tablesDetected
+                                imagesAndDiagramsCount += analysis.imagesPlaced
+                            } else if (!looksScannedImageOnly && options.password.isNullOrBlank()) {
+                                // 7. Fallback to Unicode/CMap extractor when PDFBox gets empty text
+                                val fallbackText = try {
+                                    PdfTextExtractor.extractPageText(
+                                        file = sourceFile,
+                                        pageIndex = pageIndex,
+                                        totalPages = totalDocPages
+                                    ).text
+                                } catch (_: Throwable) {
+                                    ""
+                                }
+                                if (fallbackText.isNotBlank()) {
+                                    pageHasText = fallbackText.trim().length >= 12
+                                    bodyElements.addAll(
+                                        PdfWordLayoutAnalyzer.paragraphsFromPlainText(
+                                            rawText = fallbackText,
+                                            convertKrutiDevToUnicode = options.convertKrutiDevToUnicode
+                                        )
+                                    )
+                                }
+                            }
+
+                            // 8. Structured on-device ML Kit OCR fallback for scanned / image-only pages (NO full-page screenshots!)
+                            if (!pageHasText && options.ocrFallbackForScannedPages && activeRenderer != null) {
+                                onProgress(displayStep, stepTotal, "OCR reading scanned page $pageNumber ($displayStep/$stepTotal)...")
+                                val bmp = renderPageToBitmap(activeRenderer, pageIndex, PdfToWordQuality.HIGH)
+                                if (bmp != null) {
+                                    try {
+                                        val (ocrText, mlText) = try {
+                                            PdfOcrEngine.recognizeBitmapStructured(bmp, OcrLanguageMode.HINDI_AND_ENGLISH)
+                                        } catch (_: Throwable) {
+                                            "" to null
+                                        }
+                                        if (ocrText.isNotBlank()) {
+                                            ocrPagesUsed++
+                                            pageHasText = true
+                                            bodyElements.add(buildOcrBadgeParagraph(pageNumber))
+                                            if (mlText != null) {
+                                                val ocrChunks = buildChunksFromMlKitResult(
+                                                    mlText = mlText,
+                                                    bitmapW = bmp.width,
+                                                    bitmapH = bmp.height,
+                                                    pageWpt = pageWpt,
+                                                    pageHpt = pageHpt
+                                                )
+                                                val ocrAnalysis = PdfWordLayoutAnalyzer.analyzePageChunks(
+                                                    chunks = ocrChunks,
+                                                    pageWidthPt = pageWpt,
+                                                    pageHeightPt = pageHpt,
+                                                    printableWidthPt = effPrintableW,
+                                                    convertKrutiDevToUnicode = options.convertKrutiDevToUnicode,
+                                                    detectTables = options.detectTables,
+                                                    graphicRects = graphics.rects,
+                                                    graphicLines = graphics.lines,
+                                                    linkRects = linkRects
+                                                )
+                                                if (ocrAnalysis.elements.isNotEmpty()) {
+                                                    bodyElements.addAll(ocrAnalysis.elements)
+                                                    totalTablesDetected += ocrAnalysis.tablesDetected
+                                                } else {
+                                                    bodyElements.addAll(
+                                                        PdfWordLayoutAnalyzer.paragraphsFromPlainText(
+                                                            rawText = ocrText,
+                                                            convertKrutiDevToUnicode = options.convertKrutiDevToUnicode
+                                                        )
+                                                    )
+                                                }
+                                            } else {
+                                                bodyElements.addAll(
+                                                    PdfWordLayoutAnalyzer.paragraphsFromPlainText(
+                                                        rawText = ocrText,
+                                                        convertKrutiDevToUnicode = options.convertKrutiDevToUnicode
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    } finally {
+                                        if (!bmp.isRecycled) bmp.recycle()
+                                    }
+                                }
+                            }
+
+                            // 9. If page still has zero editable text, preserve genuine embedded images (NOT page screenshots!)
+                            if (!pageHasText && options.includeImagesAndDiagrams && looksScannedImageOnly) {
+                                for (img in graphics.images) {
+                                    if (img.mediaBytes.isEmpty()) continue
+                                    val aspect = if (img.heightPt > 1f) img.widthPt / img.heightPt else img.widthPx.toFloat() / img.heightPx.coerceAtLeast(1)
+                                    val maxH = printableH * 0.90f
+                                    var drawW = min(effPrintableW, img.widthPt.coerceAtLeast(48f))
+                                    var drawH = drawW / aspect.coerceIn(0.15f, 8f)
+                                    if (drawH > maxH) {
+                                        drawH = maxH
+                                        drawW = drawH * aspect.coerceIn(0.15f, 8f)
+                                    }
+                                    bodyElements.add(
+                                        DocxBodyElement.Image(
+                                            mediaBytes = img.mediaBytes,
+                                            extension = img.extension,
+                                            widthPt = drawW,
+                                            heightPt = drawH,
+                                            align = DocxAlign.CENTER,
+                                            name = img.name
+                                        )
+                                    )
+                                    imagesAndDiagramsCount++
+                                }
+                                if (graphics.images.isEmpty()) {
+                                    bodyElements.add(
+                                        DocxBodyElement.Paragraph(
+                                            runs = listOf(
+                                                DocxRunSpec(
+                                                    text = "[OCR used — no readable text detected on page $pageNumber]",
+                                                    isItalic = true,
+                                                    fontSizePt = 9.5f,
+                                                    colorRgbHex = "64748B"
+                                                )
+                                            )
+                                        )
+                                    )
+                                }
+                            } else if (!pageHasText && bodyElements.size == pageElementsStartIdx) {
                                 bodyElements.add(
-                                    DocxBodyElement.Image(
-                                        mediaBytes = bytes,
-                                        extension = "jpg",
-                                        widthPt = drawW,
-                                        heightPt = drawH,
-                                        align = DocxAlign.CENTER,
-                                        name = "Page_${pageNumber}_Scan"
+                                    DocxBodyElement.Paragraph(
+                                        runs = listOf(
+                                            DocxRunSpec(
+                                                text = "[No extractable text found on page $pageNumber]",
+                                                isItalic = true,
+                                                fontSizePt = 9.5f,
+                                                colorRgbHex = "64748B"
+                                            )
+                                        )
                                     )
                                 )
-                                imagesAndDiagramsCount++
                             }
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    // A bad page must never fail the whole file
+                    Log.w(TAG, "Skipping failed page $pageNumber", t)
+                    failedPages.add(pageNumber)
+                    bodyElements.add(
+                        DocxBodyElement.Paragraph(
+                            runs = listOf(
+                                DocxRunSpec(
+                                    text = "[Page $pageNumber could not be converted]",
+                                    isItalic = true,
+                                    fontSizePt = 9.5f,
+                                    colorRgbHex = "DC2626"
+                                )
+                            )
+                        )
+                    )
                 }
             }
 
@@ -452,7 +721,6 @@ object PdfToWordConverter {
 
             val rawBase = options.outputFileName.ifBlank { "${sourceFile.nameWithoutExtension}_converted" }
             val baseName = sanitizeFileName(rawBase).replace(Regex("\\.docx$", RegexOption.IGNORE_CASE), "")
-            val finalFileName = "$baseName.docx"
 
             val internalDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
             val internalFile = uniqueFile(internalDir, baseName, "docx")
@@ -461,7 +729,9 @@ object PdfToWordConverter {
                 title = baseName,
                 elements = bodyElements,
                 section = initialSection,
-                includePageFooter = options.includePageFooter && options.mode != PdfToWordMode.EXACT_LAYOUT,
+                includePageFooter = (options.includePageFooter || headerFooter.footerHasPageNumber) && options.mode != PdfToWordMode.EXACT_LAYOUT,
+                headerText = headerFooter.headerText,
+                footerText = headerFooter.footerText,
                 defaultFontName = "Calibri"
             )
 
@@ -469,42 +739,168 @@ object PdfToWordConverter {
                 DocxXmlBuilder.writeDocxZip(docSpec, fos)
             }
 
-            val (mediaUri, displayLocation) = exportToPublicDocuments(context, internalFile, finalFileName)
+            val (mediaUri, displayLocation) = exportToPublicDocuments(context, internalFile, internalFile.name)
+            val ocrNote = if (ocrPagesUsed > 0) "OCR used on $ocrPagesUsed page${if (ocrPagesUsed == 1) "" else "s"}" else null
 
-            PdfToWordResult(
-                outputFile = internalFile,
-                mediaStoreUri = mediaUri,
-                displayLocation = displayLocation,
-                pagesConverted = pagesToConvert.size,
-                imagesAndDiagramsCount = imagesAndDiagramsCount,
-                tablesDetected = totalTablesDetected,
-                ocrPagesUsed = ocrPagesUsed,
-                usedMode = options.mode
+            PdfToWordOutcome.Success(
+                PdfToWordResult(
+                    outputFile = internalFile,
+                    mediaStoreUri = mediaUri,
+                    displayLocation = displayLocation,
+                    pagesConverted = (pagesToConvert.size - failedPages.size).coerceAtLeast(0),
+                    imagesAndDiagramsCount = imagesAndDiagramsCount,
+                    tablesDetected = totalTablesDetected,
+                    ocrPagesUsed = ocrPagesUsed,
+                    usedMode = options.mode,
+                    failedPages = failedPages,
+                    ocrNote = ocrNote
+                )
             )
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
+        } catch (e: CancellationException) {
+            PdfToWordOutcome.Cancelled
         } catch (e: Throwable) {
             Log.e(TAG, "Conversion failed", e)
-            null
+            PdfToWordOutcome.Error(e.localizedMessage?.takeIf { it.isNotBlank() } ?: "PDF to Word conversion failed.")
         } finally {
             try { pdDoc?.close() } catch (_: Exception) {}
             try { renderer?.close() } catch (_: Exception) {}
             try { pfd?.close() } catch (_: Exception) {}
+            try { tempDecryptedFile?.delete() } catch (_: Exception) {}
         }
     }
 
-    private fun loadPdDocumentSafely(sourceFile: File): PDDocument? {
+    private fun buildOcrBadgeParagraph(pageNumber: Int): DocxBodyElement.Paragraph {
+        return DocxBodyElement.Paragraph(
+            runs = listOf(
+                DocxRunSpec(
+                    text = "OCR used (page $pageNumber)",
+                    isItalic = true,
+                    fontSizePt = 8.5f,
+                    colorRgbHex = "64748B"
+                )
+            ),
+            spaceBeforeTwips = 0,
+            spaceAfterTwips = 40,
+            lineSpacingTwips = 240
+        )
+    }
+
+    /**
+     * Converts ML Kit OCR blocks/lines/elements into PDF-point positioned chunks so scanned pages
+     * flow through the exact same layout analyzer (headings, paragraphs, lists, borderless tables).
+     */
+    private fun buildChunksFromMlKitResult(
+        mlText: Text,
+        bitmapW: Int,
+        bitmapH: Int,
+        pageWpt: Float,
+        pageHpt: Float
+    ): List<PdfExtractedChunk> {
+        val sx = pageWpt / bitmapW.coerceAtLeast(1).toFloat()
+        val sy = pageHpt / bitmapH.coerceAtLeast(1).toFloat()
+        val chunks = mutableListOf<PdfExtractedChunk>()
+        for (block in mlText.textBlocks) {
+            for (line in block.lines) {
+                val elems = line.elements
+                if (elems.isNotEmpty()) {
+                    for (el in elems) {
+                        val txt = el.text.trim()
+                        val box = el.boundingBox ?: continue
+                        if (txt.isEmpty()) continue
+                        val hPt = (box.height() * sy).coerceAtLeast(6f)
+                        chunks.add(
+                            PdfExtractedChunk(
+                                text = txt,
+                                x = box.left * sx,
+                                y = box.top * sy,
+                                width = (box.width() * sx).coerceAtLeast(1f),
+                                height = hPt,
+                                fontName = "",
+                                fontSizePt = (hPt * 0.85f).coerceIn(7f, 48f),
+                                colorRgbHex = "1E293B"
+                            )
+                        )
+                    }
+                } else {
+                    val txt = line.text.trim()
+                    val box = line.boundingBox ?: continue
+                    if (txt.isEmpty()) continue
+                    val hPt = (box.height() * sy).coerceAtLeast(6f)
+                    chunks.add(
+                        PdfExtractedChunk(
+                            text = txt,
+                            x = box.left * sx,
+                            y = box.top * sy,
+                            width = (box.width() * sx).coerceAtLeast(1f),
+                            height = hPt,
+                            fontName = "",
+                            fontSizePt = (hPt * 0.85f).coerceIn(7f, 48f),
+                            colorRgbHex = "1E293B"
+                        )
+                    )
+                }
+            }
+        }
+        return chunks
+    }
+
+    private fun extractHeaderFooterCandidate(
+        doc: PDDocument,
+        pageNumber: Int,
+        pageHeightPt: Float
+    ): PdfWordLayoutAnalyzer.PageBandCandidate {
+        val chunks = extractStyledChunksFromPage(doc, pageNumber)
+        if (chunks.isEmpty()) return PdfWordLayoutAnalyzer.PageBandCandidate()
+        val lines = PdfWordLayoutAnalyzer.groupIntoLines(chunks)
+        val topBand = lines.firstOrNull { it.y <= pageHeightPt * 0.12f }?.fullText
+        val botBand = lines.lastOrNull { it.bottom >= pageHeightPt * 0.88f }?.fullText
+        return PdfWordLayoutAnalyzer.PageBandCandidate(topLineText = topBand, bottomLineText = botBand)
+    }
+
+    private fun loadPdDocumentWithPassword(sourceFile: File, password: String?): LoadDocResult {
+        val useTempOnly = sourceFile.length() > LARGE_PDF_TEMP_THRESHOLD_BYTES
+        val mem = if (useTempOnly) {
+            MemoryUsageSetting.setupTempFileOnly()
+        } else {
+            MemoryUsageSetting.setupMixed(MAX_PDFBOX_SCRATCH_BYTES)
+        }
         return try {
-            PDDocument.load(sourceFile, MemoryUsageSetting.setupMixed(MAX_PDFBOX_SCRATCH_BYTES))
-        } catch (e: InvalidPasswordException) {
-            Log.w(TAG, "Source PDF is password protected", e)
-            null
+            val doc = if (password.isNullOrEmpty()) {
+                PDDocument.load(sourceFile, mem)
+            } else {
+                PDDocument.load(sourceFile, password, mem)
+            }
+            LoadDocResult.Loaded(doc)
+        } catch (_: InvalidPasswordException) {
+            LoadDocResult.PasswordError(wrongPassword = !password.isNullOrEmpty())
         } catch (t: OutOfMemoryError) {
             Log.w(TAG, "Mixed memory load OOM, retrying tempFileOnly", t)
-            runCatching { PDDocument.load(sourceFile, MemoryUsageSetting.setupTempFileOnly()) }.getOrNull()
+            try {
+                val doc = if (password.isNullOrEmpty()) {
+                    PDDocument.load(sourceFile, MemoryUsageSetting.setupTempFileOnly())
+                } else {
+                    PDDocument.load(sourceFile, password, MemoryUsageSetting.setupTempFileOnly())
+                }
+                LoadDocResult.Loaded(doc)
+            } catch (_: InvalidPasswordException) {
+                LoadDocResult.PasswordError(wrongPassword = !password.isNullOrEmpty())
+            } catch (t2: Throwable) {
+                LoadDocResult.Failed(t2)
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "PDDocument.load failed, retrying tempFileOnly", t)
-            runCatching { PDDocument.load(sourceFile, MemoryUsageSetting.setupTempFileOnly()) }.getOrNull()
+            try {
+                val doc = if (password.isNullOrEmpty()) {
+                    PDDocument.load(sourceFile, MemoryUsageSetting.setupTempFileOnly())
+                } else {
+                    PDDocument.load(sourceFile, password, MemoryUsageSetting.setupTempFileOnly())
+                }
+                LoadDocResult.Loaded(doc)
+            } catch (_: InvalidPasswordException) {
+                LoadDocResult.PasswordError(wrongPassword = !password.isNullOrEmpty())
+            } catch (t2: Throwable) {
+                LoadDocResult.Failed(t2)
+            }
         }
     }
 
@@ -604,7 +1000,7 @@ object PdfToWordConverter {
                     val py = pos.yDirAdj - ph
                     val pr = pos.xDirAdj + pos.widthDirAdj
 
-                    val isCombining = unicode.all { it in DEVA_COMBINING_MARKS }
+                    val isCombining = unicode.all { it in COMBINING_MARKS_AND_JOINERS }
                     val gap = px - maxRight
                     val styleChanged = sb.isNotEmpty() && !isCombining &&
                         (isBold != curBold || isItalic != curItalic || posColor != curColorHex)
@@ -904,15 +1300,48 @@ object PdfToWordConverter {
                     }
                     if (alreadyExists) return
 
+                    // Extract raw full-resolution JPEG bytes directly when available (zero re-compression loss)
+                    val isPlainJpeg = pdImage.suffix.equals("jpg", ignoreCase = true) &&
+                        pdImage.bitsPerComponent == 8 &&
+                        pdImage.decode == null &&
+                        (pdImage as? PDImageXObject)?.softMask == null &&
+                        runCatching {
+                            val cs = pdImage.colorSpace?.name
+                            cs == "DeviceRGB" || cs == "DeviceGray"
+                        }.getOrDefault(false)
+
+                    if (isPlainJpeg) {
+                        val rawBytes = runCatching {
+                            pdImage.createInputStream(listOf(COSName.DCT_DECODE.name)).use { it.readBytes() }
+                        }.getOrNull()
+                        if (rawBytes != null && rawBytes.size > 64 && pdImage.width >= 20 && pdImage.height >= 20) {
+                            imageCounter++
+                            images.add(
+                                PdfPositionedImage(
+                                    mediaBytes = rawBytes,
+                                    extension = "jpg",
+                                    widthPx = pdImage.width,
+                                    heightPx = pdImage.height,
+                                    x = minX.coerceIn(0f, pageWpt),
+                                    y = minY.coerceIn(0f, pageHpt),
+                                    widthPt = wPt.coerceAtMost(pageWpt),
+                                    heightPt = hPt.coerceAtMost(pageHpt),
+                                    name = "Page_${pageNumber}_Img_$imageCounter"
+                                )
+                            )
+                            return
+                        }
+                    }
+
                     val bmp = pdImage.image ?: return
                     try {
                         if (bmp.width < 20 || bmp.height < 20) return
-                        val usePng = bmp.hasAlpha() && bmp.width * bmp.height <= 900_000
+                        val usePng = bmp.hasAlpha() && bmp.width * bmp.height <= 4_000_000
                         val capped = capBitmap(bmp, MAX_EMBEDDED_IMAGE_PX, flattenWhite = !usePng)
                         val bytes = if (usePng) {
                             compressBitmapToPng(capped)
                         } else {
-                            compressBitmapToJpeg(capped, 88)
+                            compressBitmapToJpeg(capped, 92)
                         }
                         if (bytes != null && bytes.isNotEmpty()) {
                             imageCounter++
@@ -1081,7 +1510,7 @@ object PdfToWordConverter {
         }
     }
 
-    private fun getPageSizePt(renderer: PdfRenderer, pdDoc: PDDocument?, pageIndex: Int): Pair<Float, Float> {
+    private fun getPageSizePt(renderer: PdfRenderer?, pdDoc: PDDocument?, pageIndex: Int): Pair<Float, Float> {
         if (pdDoc != null && pageIndex in 0 until pdDoc.numberOfPages) {
             try {
                 val p = pdDoc.getPage(pageIndex)
@@ -1097,7 +1526,7 @@ object PdfToWordConverter {
             } catch (_: Throwable) {}
         }
         return try {
-            val rp = renderer.openPage(pageIndex)
+            val rp = renderer?.openPage(pageIndex) ?: return 595.28f to 841.89f
             val w = rp.width.toFloat().coerceAtLeast(200f)
             val h = rp.height.toFloat().coerceAtLeast(200f)
             rp.close()

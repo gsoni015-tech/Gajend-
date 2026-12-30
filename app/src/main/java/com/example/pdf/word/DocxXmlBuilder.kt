@@ -36,7 +36,8 @@ data class DocxRunSpec(
     val highlightName: String? = null,
     val bgRgbHex: String? = null,
     val hyperlinkUrl: String? = null,
-    val verticalAlign: DocxVerticalAlign = DocxVerticalAlign.BASELINE
+    val verticalAlign: DocxVerticalAlign = DocxVerticalAlign.BASELINE,
+    val isRtl: Boolean = false
 )
 
 data class DocxBorderSpec(
@@ -72,7 +73,8 @@ sealed interface DocxBodyElement {
         val rightBorderRgbHex: String? = null,
         val listType: DocxListType? = null,
         val listLevel: Int = 0,
-        val keepNext: Boolean = false
+        val keepNext: Boolean = false,
+        val isRtl: Boolean = false
     ) : DocxBodyElement
 
     data class Table(
@@ -137,6 +139,7 @@ data class DocxTableCellSpec(
     val paragraphs: List<DocxBodyElement.Paragraph>,
     val bgRgbHex: String? = null,
     val gridSpan: Int = 1,
+    val vMerge: String? = null, // "restart", "continue", or null
     val vAlign: String = "top", // "top", "center", "bottom"
     val borders: DocxCellBorders? = null
 )
@@ -159,6 +162,7 @@ data class DocxDocumentSpec(
     val section: DocxPageSectionSpec = DocxPageSectionSpec(),
     val includePageFooter: Boolean = true,
     val headerText: String? = null,
+    val footerText: String? = null,
     val defaultFontName: String = "Calibri"
 )
 
@@ -177,19 +181,29 @@ object DocxXmlBuilder {
     fun sanitizeXmlText(raw: String): String {
         if (raw.isEmpty()) return ""
         val sb = StringBuilder(raw.length + 16)
-        for (ch in raw) {
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
             val code = ch.code
+            if (Character.isHighSurrogate(ch) && i + 1 < raw.length && Character.isLowSurrogate(raw[i + 1])) {
+                sb.append(ch)
+                sb.append(raw[i + 1])
+                i += 2
+                continue
+            }
             val allowed = code == 0x09 || code == 0x0A || code == 0x0D ||
                 (code in 0x20..0xD7FF) || (code in 0xE000..0xFFFD)
-            if (!allowed) continue
-            when (ch) {
-                '&' -> sb.append("&amp;")
-                '<' -> sb.append("&lt;")
-                '>' -> sb.append("&gt;")
-                '"' -> sb.append("&quot;")
-                '\'' -> sb.append("&apos;")
-                else -> sb.append(ch)
+            if (allowed) {
+                when (ch) {
+                    '&' -> sb.append("&amp;")
+                    '<' -> sb.append("&lt;")
+                    '>' -> sb.append("&gt;")
+                    '"' -> sb.append("&quot;")
+                    '\'' -> sb.append("&apos;")
+                    else -> sb.append(ch)
+                }
             }
+            i++
         }
         return sb.toString()
     }
@@ -227,8 +241,9 @@ object DocxXmlBuilder {
         val themeRid = "rId${nextRid++}"
         val numberingRid = "rId${nextRid++}"
         val cleanHeader = spec.headerText?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanFooter = spec.footerText?.trim()?.takeIf { it.isNotEmpty() }
         val headerRid = if (cleanHeader != null) "rId${nextRid++}" else null
-        val footerRid = if (spec.includePageFooter) "rId${nextRid++}" else null
+        val footerRid = if (spec.includePageFooter || cleanFooter != null) "rId${nextRid++}" else null
 
         val registerHyperlink: (String) -> String? = { rawUrl ->
             val trimmed = rawUrl.trim()
@@ -334,7 +349,7 @@ object DocxXmlBuilder {
                 writeUtf8Entry(zip, "word/header1.xml", buildHeaderXml(cleanHeader))
             }
             if (footerRid != null) {
-                writeUtf8Entry(zip, "word/footer1.xml", buildFooterXml())
+                writeUtf8Entry(zip, "word/footer1.xml", buildFooterXml(cleanFooter, spec.includePageFooter))
             }
             writeUtf8Entry(zip, "word/document.xml", buildDocumentXml(bodyXml.toString()))
             for (media in mediaList) {
@@ -433,8 +448,12 @@ object DocxXmlBuilder {
             }
             sb.append("/>")
         }
-        if (p.align != DocxAlign.LEFT) {
-            sb.append("<w:jc w:val=\"${p.align.xmlValue}\"/>")
+        if (p.isRtl) {
+            sb.append("<w:bidi/>")
+        }
+        if (p.align != DocxAlign.LEFT || p.isRtl) {
+            val effAlign = if (p.isRtl && p.align == DocxAlign.LEFT) DocxAlign.RIGHT else p.align
+            sb.append("<w:jc w:val=\"${effAlign.xmlValue}\"/>")
         }
         sb.append("</w:pPr>")
 
@@ -486,6 +505,7 @@ object DocxXmlBuilder {
             val halfPts = (pt * 2f).toInt().coerceIn(10, 144)
             sb.append("<w:sz w:val=\"$halfPts\"/><w:szCs w:val=\"$halfPts\"/>")
         }
+        if (run.isRtl) sb.append("<w:rtl/>")
         when (run.verticalAlign) {
             DocxVerticalAlign.SUPERSCRIPT -> sb.append("<w:vertAlign w:val=\"superscript\"/>")
             DocxVerticalAlign.SUBSCRIPT -> sb.append("<w:vertAlign w:val=\"subscript\"/>")
@@ -560,6 +580,10 @@ object DocxXmlBuilder {
                 sb.append("<w:tc><w:tcPr>")
                 sb.append("<w:tcW w:w=\"$cellWidth\" w:type=\"dxa\"/>")
                 if (span > 1) sb.append("<w:gridSpan w:val=\"$span\"/>")
+                when (cell.vMerge) {
+                    "restart" -> sb.append("<w:vMerge w:val=\"restart\"/>")
+                    "continue" -> sb.append("<w:vMerge/>")
+                }
                 cell.borders?.let { cb ->
                     sb.append("<w:tcBorders>")
                     appendTcBorder(sb, "top", cb.top)
@@ -868,10 +892,16 @@ object DocxXmlBuilder {
 <w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:font w:name="Calibri"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
   <w:font w:name="Times New Roman"><w:family w:val="roman"/><w:pitch w:val="variable"/></w:font>
+  <w:font w:name="Georgia"><w:family w:val="roman"/><w:pitch w:val="variable"/></w:font>
+  <w:font w:name="Cambria"><w:family w:val="roman"/><w:pitch w:val="variable"/></w:font>
   <w:font w:name="Courier New"><w:family w:val="modern"/><w:pitch w:val="fixed"/></w:font>
+  <w:font w:name="Arial"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
+  <w:font w:name="Helvetica"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
+  <w:font w:name="Verdana"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
+  <w:font w:name="Tahoma"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
   <w:font w:name="Mangal"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
   <w:font w:name="Noto Sans Devanagari"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
-  <w:font w:name="Arial"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
+  <w:font w:name="Noto Sans Arabic"><w:family w:val="swiss"/><w:pitch w:val="variable"/></w:font>
 </w:fonts>
 """.trimIndent()
 
@@ -933,18 +963,32 @@ object DocxXmlBuilder {
 </w:hdr>
 """.trimIndent()
 
-    private fun buildFooterXml(): String = """
+    private fun buildFooterXml(customFooterText: String? = null, includePageNumbers: Boolean = true): String {
+        val clean = customFooterText?.trim()?.takeIf { it.isNotEmpty() }
+        val inner = buildString {
+            if (clean != null) {
+                append("<w:r><w:rPr><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">${sanitizeXmlText(clean)}</w:t></w:r>")
+                if (includePageNumbers) {
+                    append("<w:r><w:rPr><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">  |  </w:t></w:r>")
+                }
+            }
+            if (includePageNumbers) {
+                append("<w:r><w:rPr><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">Page </w:t></w:r>")
+                append("<w:fldSimple w:instr=\" PAGE \"><w:r><w:rPr><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple>")
+                append("<w:r><w:rPr><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\"> of </w:t></w:r>")
+                append("<w:fldSimple w:instr=\" NUMPAGES \"><w:r><w:rPr><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple>")
+            }
+        }
+        return """
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:p>
-    <w:pPr><w:jc w:val="center"/></w:pPr>
-    <w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve">Page </w:t></w:r>
-    <w:fldSimple w:instr=" PAGE "><w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple>
-    <w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr><w:t xml:space="preserve"> of </w:t></w:r>
-    <w:fldSimple w:instr=" NUMPAGES "><w:r><w:rPr><w:color w:val="64748B"/><w:sz w:val="18"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple>
+    <w:pPr><w:jc w:val="center"/><w:pBdr><w:top w:val="single" w:sz="4" w:space="2" w:color="CBD5E1"/></w:pBdr></w:pPr>
+    $inner
   </w:p>
 </w:ftr>
 """.trimIndent()
+    }
 
     private fun buildDocumentXml(bodyInnerXml: String): String = """
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>

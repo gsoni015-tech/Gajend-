@@ -23,6 +23,7 @@ import com.example.pdf.PdfToolsHelper
 import com.example.pdf.SplitRangeGroup
 import com.example.pdf.word.PdfToWordConverter
 import com.example.pdf.word.PdfToWordOptions
+import com.example.pdf.word.PdfToWordOutcome
 import com.example.pdf.word.PdfToWordResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -173,6 +174,9 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     val isScanning = MutableStateFlow(false)
     val isProcessing = MutableStateFlow(false)
     val progressMessage = MutableStateFlow("")
+    val progressFraction = MutableStateFlow<Float?>(null)
+    val isWordConversionRunning = MutableStateFlow(false)
+    private var pdfToWordJob: Job? = null
     val pendingOpenDocument = MutableStateFlow<PdfEntity?>(null)
     val pendingInitialPage = MutableStateFlow<Int?>(null)
     private var lastScanCompletedAtMs: Long = 0L
@@ -912,39 +916,84 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelPdfToWord() {
+        pdfToWordJob?.cancel()
+        pdfToWordJob = null
+        isWordConversionRunning.value = false
+        isProcessing.value = false
+        progressFraction.value = null
+        progressMessage.value = ""
+    }
+
     fun executePdfToWord(
         context: Context,
         sourceFile: File,
         options: PdfToWordOptions,
+        onPasswordRequired: ((wrongPassword: Boolean) -> Unit)? = null,
         onComplete: (PdfToWordResult?) -> Unit
     ) {
-        viewModelScope.launch {
+        pdfToWordJob?.cancel()
+        pdfToWordJob = viewModelScope.launch {
             isProcessing.value = true
+            isWordConversionRunning.value = true
+            progressFraction.value = 0f
             progressMessage.value = "Preparing PDF to Word conversion..."
-            val result = try {
-                PdfToWordConverter.convert(
+            val outcome = try {
+                PdfToWordConverter.convertWithOutcome(
                     context = context,
                     sourceFile = sourceFile,
                     options = options,
-                    onProgress = { _, _, msg ->
+                    onProgress = { current, total, msg ->
                         progressMessage.value = msg
+                        if (total > 0) {
+                            progressFraction.value = (current.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        }
                     }
                 )
             } catch (_: kotlinx.coroutines.CancellationException) {
-                null
+                PdfToWordOutcome.Cancelled
+            } finally {
+                isProcessing.value = false
+                isWordConversionRunning.value = false
+                progressFraction.value = null
+                pdfToWordJob = null
             }
-            isProcessing.value = false
-            if (result != null) {
-                repository.addCreatedPdf(result.outputFile, "Converted Word")
-                Toast.makeText(
-                    context,
-                    "Word file ready (${result.pagesConverted} pages) in ${result.displayLocation}",
-                    Toast.LENGTH_LONG
-                ).show()
-            } else {
-                Toast.makeText(context, "PDF to Word conversion failed", Toast.LENGTH_SHORT).show()
+
+            when (outcome) {
+                is PdfToWordOutcome.Success -> {
+                    val result = outcome.result
+                    val createdEntity = repository.addCreatedPdf(result.outputFile, "Converted Word")
+                    // Add directly to Recent Files so the user sees their new .docx immediately
+                    repository.recordOpened(createdEntity.path)
+                    val ocrSuffix = result.ocrNote?.let { " • $it" }.orEmpty()
+                    Toast.makeText(
+                        context,
+                        "Word file ready (${result.pagesConverted} pages$ocrSuffix) in ${result.displayLocation}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    onComplete(result)
+                }
+                is PdfToWordOutcome.PasswordRequired -> {
+                    if (onPasswordRequired != null) {
+                        onPasswordRequired(outcome.wrongPassword)
+                    } else {
+                        Toast.makeText(
+                            context,
+                            if (outcome.wrongPassword) "Incorrect password." else "This PDF is password-protected.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        onComplete(null)
+                    }
+                }
+                is PdfToWordOutcome.Cancelled -> {
+                    Toast.makeText(context, "PDF to Word conversion cancelled", Toast.LENGTH_SHORT).show()
+                    onComplete(null)
+                }
+                is PdfToWordOutcome.Error -> {
+                    Toast.makeText(context, outcome.message, Toast.LENGTH_SHORT).show()
+                    onComplete(null)
+                }
             }
-            onComplete(result)
         }
     }
 

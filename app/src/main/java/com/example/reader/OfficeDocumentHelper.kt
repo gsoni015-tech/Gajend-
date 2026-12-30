@@ -29,7 +29,13 @@ data class WordRun(
     val isStrike: Boolean = false,
     val textColorArgb: Long? = null,
     val highlightArgb: Long? = null,
-    val fontSizePt: Float? = null
+    val fontSizePt: Float? = null,
+    val vertAlign: WordVertAlign = WordVertAlign.BASELINE,
+    val isDoubleUnderline: Boolean = false,
+    val hyperlinkUrl: String? = null,
+    val isRtl: Boolean = false,
+    val isAllCaps: Boolean = false,
+    val isSmallCaps: Boolean = false
 )
 
 data class WordParagraph(
@@ -48,14 +54,30 @@ data class WordParagraph(
     val indentLeftDp: Float = 0f,
     val spaceBeforeDp: Float = 0f,
     val spaceAfterDp: Float = 0f,
-    val listPrefix: String? = null
+    val listPrefix: String? = null,
+    val headingLevel: Int = 0,
+    val lineSpacingMultiplier: Float = 1.18f,
+    val indentRightDp: Float = 0f,
+    val firstLineIndentDp: Float = 0f,
+    val borders: WordParagraphBorders? = null,
+    val isRtl: Boolean = false,
+    val commentIds: List<String> = emptyList(),
+    val isFootnoteOrEndnote: Boolean = false
 )
 
 data class WordDocument(
     val title: String,
     val paragraphs: List<WordParagraph>,
     val primaryDetectedFont: AppFonts.SupportedFont = AppFonts.SupportedFont.SYSTEM_DEFAULT,
-    val detectedFontNames: List<String> = emptyList()
+    val detectedFontNames: List<String> = emptyList(),
+    val pageLayout: WordPageLayout = WordPageLayout(),
+    val comments: List<WordComment> = emptyList(),
+    val footnotes: List<WordNote> = emptyList(),
+    val endnotes: List<WordNote> = emptyList(),
+    val isLimitedPreview: Boolean = false,
+    val isEncrypted: Boolean = false,
+    val isCorrupted: Boolean = false,
+    val statusMessage: String? = null
 )
 
 data class ExcelTableData(
@@ -146,22 +168,154 @@ object OfficeDocumentHelper {
             ?.trim()
     }
 
+    private fun parseHyperlinkRelsMap(inputStream: InputStream): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        return try {
+            val doc = ExcelVisualParser.parseDocumentSafe(inputStream) ?: return emptyMap()
+            val nodes = doc.getElementsByTagName("*")
+            for (i in 0 until nodes.length) {
+                val el = nodes.item(i) as? org.w3c.dom.Element ?: continue
+                if (!el.nodeName.substringAfter(':').equals("Relationship", true)) continue
+                val type = el.getAttribute("Type")
+                if (!type.contains("hyperlink", ignoreCase = true)) continue
+                val id = el.getAttribute("Id")
+                val target = el.getAttribute("Target")
+                if (id.isNotBlank() && target.isNotBlank()) {
+                    map[id] = target
+                }
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun isOle2EncryptedBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 512) return false
+        // OLE2 Compound Binary magic: D0 CF 11 E0 A1 B1 1A E1
+        val isOle = (bytes[0].toInt() and 0xFF) == 0xD0 &&
+            (bytes[1].toInt() and 0xFF) == 0xCF &&
+            (bytes[2].toInt() and 0xFF) == 0x11 &&
+            (bytes[3].toInt() and 0xFF) == 0xE0
+        if (!isOle) return false
+        // Check UTF-16LE directory entry names for EncryptionInfo / EncryptedPackage
+        val scanLen = bytes.size.coerceAtMost(262_144)
+        val probe = String(bytes, 0, scanLen, StandardCharsets.UTF_16LE)
+        return probe.contains("EncryptedPackage", ignoreCase = true) ||
+            probe.contains("EncryptionInfo", ignoreCase = true)
+    }
+
+    private fun isZipBytes(file: File): Boolean {
+        return try {
+            FileInputStream(file).use { fis ->
+                val sig = ByteArray(4)
+                fis.read(sig) == 4 &&
+                    sig[0] == 0x50.toByte() &&
+                    sig[1] == 0x4B.toByte()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Parses a Word document (.docx or .doc) completely on Dispatchers.IO.
+     * Supports rich styles (with basedOn inheritance), numbering.xml lists, tables,
+     * inline/anchored/VML images with crops, textboxes, hyperlinks, footnotes/endnotes,
+     * headers/footers, page numbers, tracked changes (final text), comments, Hindi/Kruti Dev/RTL,
+     * and safe handling of encrypted, corrupted, empty, or huge files.
+     */
     suspend fun parseWordDocument(
         file: File,
         context: Context? = null,
         uriString: String? = null
+    ): WordDocument = parseWordDocumentChunked(
+        file = file,
+        context = context,
+        uriString = uriString,
+        onProgress = null,
+        onFirstChunkReady = null
+    )
+
+    /**
+     * Parses a Word document and optionally streams progress + an early first-chunk snapshot
+     * so 200–300+ page documents display page 1 almost immediately without UI jank.
+     */
+    suspend fun parseWordDocumentChunked(
+        file: File,
+        context: Context? = null,
+        uriString: String? = null,
+        onProgress: ((Float) -> Unit)? = null,
+        onFirstChunkReady: ((WordDocument) -> Unit)? = null
     ): WordDocument = withContext(Dispatchers.IO) {
-        val paragraphs = mutableListOf<WordParagraph>()
+        val docTitle = file.nameWithoutExtension.ifBlank { "Word Document" }
         val fileName = file.name.ifBlank { uriString?.substringAfterLast('/') ?: "Document" }
-        val isDocx = fileName.endsWith(".docx", ignoreCase = true) ||
-                (uriString != null && uriString.contains("docx", ignoreCase = true))
+        val isDocxExt = fileName.endsWith(".docx", ignoreCase = true) ||
+            fileName.endsWith(".docm", ignoreCase = true) ||
+            fileName.endsWith(".dotx", ignoreCase = true) ||
+            (uriString != null && uriString.contains("docx", ignoreCase = true))
+        val isLegacyDocExt = fileName.endsWith(".doc", ignoreCase = true) && !isDocxExt
 
+        onProgress?.invoke(0.05f)
         val resolvedFile = getFileOrCopyToTemp(context, file, uriString, "word_temp")
-        var styleInfo = DocxStyleInfo()
+        if (resolvedFile == null) {
+            return@withContext WordDocument(
+                title = docTitle,
+                paragraphs = listOf(WordParagraph("Unable to open this file. It may have been moved, deleted, or is unreadable.")),
+                isCorrupted = true,
+                statusMessage = "File could not be opened."
+            )
+        }
+        if (resolvedFile.length() == 0L) {
+            return@withContext WordDocument(
+                title = docTitle,
+                paragraphs = listOf(WordParagraph("This document is empty (0 bytes).")),
+                statusMessage = "Empty document."
+            )
+        }
 
-        if (isDocx && resolvedFile != null) {
+        // Guard against encrypted modern Office (.docx wrapped in OLE2 EncryptedPackage)
+        val headerSampleLen = resolvedFile.length().coerceAtMost(262_144L).toInt()
+        val headerSample = try {
+            FileInputStream(resolvedFile).use { fis ->
+                val buf = ByteArray(headerSampleLen)
+                val read = fis.read(buf)
+                if (read > 0) buf.copyOf(read) else ByteArray(0)
+            }
+        } catch (_: Exception) {
+            ByteArray(0)
+        }
+        if (isOle2EncryptedBytes(headerSample)) {
+            return@withContext WordDocument(
+                title = docTitle,
+                paragraphs = listOf(
+                    WordParagraph(
+                        "This document is password-protected (encrypted). Please unlock it in Microsoft Word, Google Docs, or WPS to view its contents.",
+                        isBold = true
+                    )
+                ),
+                isEncrypted = true,
+                statusMessage = "Password-protected document."
+            )
+        }
+
+        val isZipContainer = isDocxExt || isZipBytes(resolvedFile)
+        val isHugeFile = resolvedFile.length() > 30L * 1024L * 1024L
+        val paragraphs = mutableListOf<WordParagraph>()
+        val comments = mutableListOf<WordComment>()
+        val footnotes = mutableListOf<WordNote>()
+        val endnotes = mutableListOf<WordNote>()
+        var pageLayout = WordPageLayout()
+        var styleInfo = DocxStyleInfo()
+        var isLimitedPreview = false
+        var isCorrupted = false
+        var statusMessage: String? = if (isHugeFile) "Large file (>30 MB): media may be partially skipped to prevent memory issues." else null
+
+        if (isZipContainer) {
+            var parsedDocxOk = false
             try {
                 ZipFile(resolvedFile).use { zip ->
+                    onProgress?.invoke(0.15f)
                     val themeColors = zip.getEntry("word/theme/theme1.xml")?.let { entry ->
                         zip.getInputStream(entry).use { ExcelVisualParser.parseThemeColors(it) }
                     } ?: ExcelVisualParser.DEFAULT_THEME_COLORS
@@ -171,9 +325,25 @@ object OfficeDocumentHelper {
                     } ?: DocxRichStyleInfo()
                     styleInfo = DocxStyleInfo(richStyleInfo.defaultFont, richStyleInfo.styleFonts)
 
-                    // Bounded media/chart byte cache (prevents OOM on large media-heavy DOCX)
+                    val numberingInfo = zip.getEntry("word/numbering.xml")?.let { entry ->
+                        zip.getInputStream(entry).use { WordVisualParser.parseDocxNumbering(it) }
+                    } ?: DocxNumberingInfo()
+
+                    zip.getEntry("word/comments.xml")?.let { entry ->
+                        zip.getInputStream(entry).use { comments.addAll(WordVisualParser.parseCommentsXml(it)) }
+                    }
+                    zip.getEntry("word/footnotes.xml")?.let { entry ->
+                        zip.getInputStream(entry).use { footnotes.addAll(WordVisualParser.parseNotesXml(it, isEndnote = false)) }
+                    }
+                    zip.getEntry("word/endnotes.xml")?.let { entry ->
+                        zip.getInputStream(entry).use { endnotes.addAll(WordVisualParser.parseNotesXml(it, isEndnote = true)) }
+                    }
+                    val footnoteNumMap = footnotes.associate { it.id to it.displayNumber }
+                    val endnoteNumMap = endnotes.associate { it.id to it.displayNumber }
+
+                    // Bounded media/chart byte cache (prevents OOM on huge media-heavy DOCX)
                     var loadedMediaBytes = 0L
-                    val maxMediaBytes = 24L * 1024L * 1024L
+                    val maxMediaBytes = if (isHugeFile) 12L * 1024L * 1024L else 28L * 1024L * 1024L
                     val entryBytesCache = HashMap<String, ByteArray>()
                     val loadZipBytes: (String) -> ByteArray? = { path ->
                         entryBytesCache[path] ?: run {
@@ -191,9 +361,15 @@ object OfficeDocumentHelper {
                         }
                     }
 
-                    val docRels = zip.getEntry("word/_rels/document.xml.rels")?.let { entry ->
+                    val docRelsEntry = zip.getEntry("word/_rels/document.xml.rels")
+                    val docRels = docRelsEntry?.let { entry ->
                         zip.getInputStream(entry).use { ExcelVisualParser.parseRelsMap(it, "word/document.xml") }
                     } ?: emptyMap()
+                    val docHyperlinks = docRelsEntry?.let { entry ->
+                        zip.getInputStream(entry).use { parseHyperlinkRelsMap(it) }
+                    } ?: emptyMap()
+
+                    onProgress?.invoke(0.30f)
 
                     // Parse primary header (letterheads / logos / stamps) if present
                     val headerEntryName = zip.entries().asSequence()
@@ -203,28 +379,130 @@ object OfficeDocumentHelper {
                         .firstOrNull()
                     if (headerEntryName != null) {
                         val hdrFile = headerEntryName.substringAfterLast('/')
-                        val hdrRels = zip.getEntry("word/_rels/$hdrFile.rels")?.let { e ->
+                        val hdrRelsEntry = zip.getEntry("word/_rels/$hdrFile.rels")
+                        val hdrRels = hdrRelsEntry?.let { e ->
                             zip.getInputStream(e).use { ExcelVisualParser.parseRelsMap(it, headerEntryName) }
+                        } ?: emptyMap()
+                        val hdrLinks = hdrRelsEntry?.let { e ->
+                            zip.getInputStream(e).use { parseHyperlinkRelsMap(it) }
                         } ?: emptyMap()
                         zip.getEntry(headerEntryName)?.let { e ->
                             val hdrParas = zip.getInputStream(e).use {
-                                WordVisualParser.parseWordPart(it, hdrRels, richStyleInfo, themeColors, loadZipBytes, isHeaderOrFooter = true)
+                                WordVisualParser.parseWordPart(
+                                    inputStream = it,
+                                    partRels = hdrRels,
+                                    styleInfo = richStyleInfo,
+                                    themeColors = themeColors,
+                                    loadZipBytes = loadZipBytes,
+                                    isHeaderOrFooter = true,
+                                    numberingInfo = numberingInfo,
+                                    hyperlinkTargets = hdrLinks
+                                )
                             }
                             paragraphs.addAll(hdrParas)
                         }
                     }
 
+                    onProgress?.invoke(0.45f)
+
                     val docEntry = zip.getEntry("word/document.xml")
                     if (docEntry != null) {
+                        parsedDocxOk = true
                         val parsedBody = zip.getInputStream(docEntry).use { input ->
-                            WordVisualParser.parseWordPart(input, docRels, richStyleInfo, themeColors, loadZipBytes)
+                            WordVisualParser.parseWordPart(
+                                inputStream = input,
+                                partRels = docRels,
+                                styleInfo = richStyleInfo,
+                                themeColors = themeColors,
+                                loadZipBytes = loadZipBytes,
+                                isHeaderOrFooter = false,
+                                numberingInfo = numberingInfo,
+                                hyperlinkTargets = docHyperlinks,
+                                footnoteNumbers = footnoteNumMap,
+                                endnoteNumbers = endnoteNumMap,
+                                onPageLayoutFound = { pageLayout = it }
+                            )
                         }
                         if (parsedBody.isNotEmpty()) {
+                            if (onFirstChunkReady != null && parsedBody.size > 40) {
+                                val firstSlice = paragraphs + parsedBody.take(30)
+                                onFirstChunkReady(
+                                    finalizeWordDocument(
+                                        title = docTitle,
+                                        paragraphs = firstSlice,
+                                        styleInfo = styleInfo,
+                                        binaryDetectedFonts = emptyList(),
+                                        pageLayout = pageLayout,
+                                        comments = comments,
+                                        footnotes = emptyList(),
+                                        endnotes = emptyList(),
+                                        isLimitedPreview = false,
+                                        isEncrypted = false,
+                                        isCorrupted = false,
+                                        statusMessage = statusMessage
+                                    )
+                                )
+                            }
                             paragraphs.addAll(parsedBody)
                         } else {
                             zip.getInputStream(docEntry).use { input ->
                                 paragraphs.addAll(parseDocxDocumentXml(input, styleInfo))
                             }
+                        }
+                        parsedDocxOk = true
+                    }
+
+                    onProgress?.invoke(0.80f)
+
+                    // Append collected footnotes and endnotes cleanly at the bottom
+                    if (footnotes.isNotEmpty()) {
+                        paragraphs.add(
+                            WordParagraph(
+                                text = "Footnotes",
+                                isHeading = true,
+                                isBold = true,
+                                headingLevel = 3,
+                                borderBottomArgb = 0xFFCBD5E1L,
+                                spaceBeforeDp = 12f,
+                                isFootnoteOrEndnote = true
+                            )
+                        )
+                        footnotes.forEach { fn ->
+                            paragraphs.add(
+                                WordParagraph(
+                                    text = "${fn.displayNumber}. ${fn.text}",
+                                    isFootnoteOrEndnote = true,
+                                    runs = listOf(
+                                        WordRun("${fn.displayNumber} ", isBold = true, fontSizePt = 10f, vertAlign = WordVertAlign.SUPERSCRIPT),
+                                        WordRun(fn.text, fontSizePt = 11f)
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    if (endnotes.isNotEmpty()) {
+                        paragraphs.add(
+                            WordParagraph(
+                                text = "Endnotes",
+                                isHeading = true,
+                                isBold = true,
+                                headingLevel = 3,
+                                borderBottomArgb = 0xFFCBD5E1L,
+                                spaceBeforeDp = 12f,
+                                isFootnoteOrEndnote = true
+                            )
+                        )
+                        endnotes.forEach { en ->
+                            paragraphs.add(
+                                WordParagraph(
+                                    text = "[${en.displayNumber}] ${en.text}",
+                                    isFootnoteOrEndnote = true,
+                                    runs = listOf(
+                                        WordRun("[${en.displayNumber}] ", isBold = true, fontSizePt = 10f, vertAlign = WordVertAlign.SUPERSCRIPT),
+                                        WordRun(en.text, fontSizePt = 11f)
+                                    )
+                                )
+                            )
                         }
                     }
 
@@ -236,23 +514,37 @@ object OfficeDocumentHelper {
                         .firstOrNull()
                     if (footerEntryName != null) {
                         val ftrFile = footerEntryName.substringAfterLast('/')
-                        val ftrRels = zip.getEntry("word/_rels/$ftrFile.rels")?.let { e ->
+                        val ftrRelsEntry = zip.getEntry("word/_rels/$ftrFile.rels")
+                        val ftrRels = ftrRelsEntry?.let { e ->
                             zip.getInputStream(e).use { ExcelVisualParser.parseRelsMap(it, footerEntryName) }
+                        } ?: emptyMap()
+                        val ftrLinks = ftrRelsEntry?.let { e ->
+                            zip.getInputStream(e).use { parseHyperlinkRelsMap(it) }
                         } ?: emptyMap()
                         zip.getEntry(footerEntryName)?.let { e ->
                             val ftrParas = zip.getInputStream(e).use {
-                                WordVisualParser.parseWordPart(it, ftrRels, richStyleInfo, themeColors, loadZipBytes, isHeaderOrFooter = true)
+                                WordVisualParser.parseWordPart(
+                                    inputStream = it,
+                                    partRels = ftrRels,
+                                    styleInfo = richStyleInfo,
+                                    themeColors = themeColors,
+                                    loadZipBytes = loadZipBytes,
+                                    isHeaderOrFooter = true,
+                                    numberingInfo = numberingInfo,
+                                    hyperlinkTargets = ftrLinks
+                                )
                             }
                             paragraphs.addAll(ftrParas)
                         }
                     }
                 }
             } catch (e: Exception) {
-                // If ZipFile fails (e.g. streaming or format variant), try ZipInputStream fallback
+                // ZipInputStream fallback for non-standard / streaming DOCX files
                 try {
                     var themeBytes: ByteArray? = null
                     var docXmlBytes: ByteArray? = null
                     var stylesXmlBytes: ByteArray? = null
+                    var numberingBytes: ByteArray? = null
                     val zipPartsMap = HashMap<String, ByteArray>()
                     var loadedBytesTotal = 0L
                     val maxTotalBytes = 24L * 1024L * 1024L
@@ -264,10 +556,14 @@ object OfficeDocumentHelper {
                                 when {
                                     name == "word/theme/theme1.xml" -> themeBytes = zis.readBytes()
                                     name == "word/styles.xml" -> stylesXmlBytes = zis.readBytes()
+                                    name == "word/numbering.xml" -> numberingBytes = zis.readBytes()
                                     name == "word/document.xml" -> docXmlBytes = zis.readBytes()
                                     (name.startsWith("word/_rels/") ||
                                         name.startsWith("word/media/") ||
                                         name.startsWith("word/charts/") ||
+                                        name == "word/comments.xml" ||
+                                        name == "word/footnotes.xml" ||
+                                        name == "word/endnotes.xml" ||
                                         name.matches(Regex("^word/(header|footer)\\d+\\.xml$", RegexOption.IGNORE_CASE))) &&
                                         loadedBytesTotal < maxTotalBytes -> {
                                         val b = zis.readBytes()
@@ -285,41 +581,87 @@ object OfficeDocumentHelper {
                         ?: ExcelVisualParser.DEFAULT_THEME_COLORS
                     val richStyleInfo = stylesXmlBytes?.let { WordVisualParser.parseDocxRichStyles(ByteArrayInputStream(it), themeColors) }
                         ?: DocxRichStyleInfo()
+                    val numberingInfo = numberingBytes?.let { WordVisualParser.parseDocxNumbering(ByteArrayInputStream(it)) }
+                        ?: DocxNumberingInfo()
                     styleInfo = DocxStyleInfo(richStyleInfo.defaultFont, richStyleInfo.styleFonts)
-                    val docRels = zipPartsMap["word/_rels/document.xml.rels"]?.let {
+                    val docRelsBytes = zipPartsMap["word/_rels/document.xml.rels"]
+                    val docRels = docRelsBytes?.let {
                         ExcelVisualParser.parseRelsMap(ByteArrayInputStream(it), "word/document.xml")
                     } ?: emptyMap()
+                    val docLinks = docRelsBytes?.let {
+                        parseHyperlinkRelsMap(ByteArrayInputStream(it))
+                    } ?: emptyMap()
                     if (docXmlBytes != null) {
+                        parsedDocxOk = true
                         val parsedBody = WordVisualParser.parseWordPart(
-                            ByteArrayInputStream(docXmlBytes),
-                            docRels,
-                            richStyleInfo,
-                            themeColors,
-                            { path -> zipPartsMap[path] }
+                            inputStream = ByteArrayInputStream(docXmlBytes),
+                            partRels = docRels,
+                            styleInfo = richStyleInfo,
+                            themeColors = themeColors,
+                            loadZipBytes = { path -> zipPartsMap[path] },
+                            numberingInfo = numberingInfo,
+                            hyperlinkTargets = docLinks,
+                            onPageLayoutFound = { pageLayout = it }
                         )
                         if (parsedBody.isNotEmpty()) {
                             paragraphs.addAll(parsedBody)
+                            parsedDocxOk = true
                         } else {
                             paragraphs.addAll(parseDocxDocumentXml(ByteArrayInputStream(docXmlBytes), styleInfo))
+                            parsedDocxOk = true
                         }
+                    } else if (isDocxExt) {
+                        isCorrupted = true
+                        statusMessage = "This .docx archive appears corrupted or incomplete."
                     }
-                } catch (ex: Exception) {
-                    // Fall through to plain text extraction
+                } catch (_: Exception) {
+                    if (!parsedDocxOk) {
+                        isCorrupted = true
+                        statusMessage = "This .docx archive appears corrupted or incomplete."
+                    }
                 }
+            }
+            if (!parsedDocxOk && isDocxExt && paragraphs.isEmpty()) {
+                isCorrupted = true
+                statusMessage = statusMessage ?: "This .docx archive appears corrupted or incomplete."
             }
         }
 
-        // If paragraphs still empty, or if it is a binary .doc or plain text file
+        // Legacy binary .doc or fallback text extraction (capped to 16 MB to prevent OOM)
         var binaryDetectedFonts = emptyList<String>()
-        if (paragraphs.isEmpty()) {
+        if (paragraphs.isEmpty() && !isCorrupted) {
             try {
-                val bytes = resolvedFile?.readBytes() ?: getInputStream(context, file, uriString)?.readBytes()
-                if (bytes != null && bytes.isNotEmpty()) {
+                val maxBinaryRead = 16L * 1024L * 1024L
+                val bytes = if (resolvedFile.length() <= maxBinaryRead) {
+                    resolvedFile.readBytes()
+                } else {
+                    statusMessage = "Large legacy file (>16 MB): showing partial preview."
+                    FileInputStream(resolvedFile).use { fis ->
+                        val buf = ByteArray(4 * 1024 * 1024)
+                        val r = fis.read(buf)
+                        if (r > 0) buf.copyOf(r) else ByteArray(0)
+                    }
+                }
+                if (bytes.isNotEmpty()) {
+                    if (isOle2EncryptedBytes(bytes)) {
+                        return@withContext WordDocument(
+                            title = docTitle,
+                            paragraphs = listOf(WordParagraph("This document is password-protected (encrypted) and cannot be previewed here.", isBold = true)),
+                            isEncrypted = true,
+                            statusMessage = "Password-protected document."
+                        )
+                    }
                     val extracted = extractCleanTextFromDocBytes(bytes)
                     paragraphs.addAll(extracted.first)
                     binaryDetectedFonts = extracted.second
+                    if (isLegacyDocExt || !isZipContainer) {
+                        isLimitedPreview = true
+                        statusMessage = statusMessage ?: "Limited preview for legacy .doc file. Complex formatting may differ."
+                    }
                 }
             } catch (e: Exception) {
+                isCorrupted = true
+                statusMessage = "Error reading document: ${e.message}"
                 paragraphs.add(WordParagraph("Error reading document: ${e.message}"))
             }
         }
@@ -328,9 +670,43 @@ object OfficeDocumentHelper {
             paragraphs.add(
                 WordParagraph("दस्तावेज़ में कोई पाठ्य सामग्री नहीं मिली (No readable text found). Use 'Open with' to view with Microsoft Word or Google Docs.")
             )
+            if (isDocxExt) {
+                isCorrupted = isCorrupted || true
+                statusMessage = statusMessage ?: "Empty or unsupported .docx file."
+            }
         }
 
-        // Compute primary detected font across all paragraphs & runs
+        onProgress?.invoke(1.0f)
+        finalizeWordDocument(
+            title = docTitle,
+            paragraphs = paragraphs,
+            styleInfo = styleInfo,
+            binaryDetectedFonts = binaryDetectedFonts,
+            pageLayout = pageLayout,
+            comments = comments,
+            footnotes = footnotes,
+            endnotes = endnotes,
+            isLimitedPreview = isLimitedPreview,
+            isEncrypted = false,
+            isCorrupted = isCorrupted,
+            statusMessage = statusMessage
+        )
+    }
+
+    private fun finalizeWordDocument(
+        title: String,
+        paragraphs: List<WordParagraph>,
+        styleInfo: DocxStyleInfo,
+        binaryDetectedFonts: List<String>,
+        pageLayout: WordPageLayout,
+        comments: List<WordComment>,
+        footnotes: List<WordNote>,
+        endnotes: List<WordNote>,
+        isLimitedPreview: Boolean,
+        isEncrypted: Boolean,
+        isCorrupted: Boolean,
+        statusMessage: String?
+    ): WordDocument {
         val fontFrequency = mutableMapOf<AppFonts.SupportedFont, Int>()
         val rawFontNames = linkedSetOf<String>()
         styleInfo.defaultFont?.let { rawFontNames.add(it) }
@@ -350,10 +726,13 @@ object OfficeDocumentHelper {
             }
         }
 
-        // If Kruti Dev was detected anywhere strongly or in font table on non-Unicode text, prefer it cleanly
         val combinedSample = paragraphs.take(12).joinToString(" ") { it.text }
         val hasUnicodeDevanagari = AppFonts.containsDevanagariUnicode(combinedSample)
-        val hasKrutiMetadata = rawFontNames.any { it.contains("kruti", ignoreCase = true) || it.contains("devlys", ignoreCase = true) }
+        val hasKrutiMetadata = rawFontNames.any {
+            it.contains("kruti", ignoreCase = true) ||
+                it.contains("devlys", ignoreCase = true) ||
+                it.contains("chanakya", ignoreCase = true)
+        }
 
         val primaryFont = when {
             !hasUnicodeDevanagari && hasKrutiMetadata -> AppFonts.SupportedFont.KRUTI_DEV
@@ -362,7 +741,6 @@ object OfficeDocumentHelper {
                 ?: AppFonts.detectFontForText(combinedSample, rawFontNames.firstOrNull())
         }
 
-        // Normalize paragraphs that relied on document default font if primaryFont is Kruti Dev
         val finalParagraphs = if (primaryFont == AppFonts.SupportedFont.KRUTI_DEV) {
             paragraphs.map { para ->
                 if (!AppFonts.containsDevanagariUnicode(para.text) &&
@@ -381,11 +759,19 @@ object OfficeDocumentHelper {
             paragraphs
         }
 
-        WordDocument(
-            title = file.nameWithoutExtension.ifBlank { "Word Document" },
+        return WordDocument(
+            title = title,
             paragraphs = finalParagraphs,
             primaryDetectedFont = primaryFont,
-            detectedFontNames = rawFontNames.toList()
+            detectedFontNames = rawFontNames.toList(),
+            pageLayout = pageLayout,
+            comments = comments,
+            footnotes = footnotes,
+            endnotes = endnotes,
+            isLimitedPreview = isLimitedPreview,
+            isEncrypted = isEncrypted,
+            isCorrupted = isCorrupted,
+            statusMessage = statusMessage
         )
     }
 
@@ -716,8 +1102,10 @@ object OfficeDocumentHelper {
     }
 
     /**
-     * Parses word/document.xml with XmlPullParser preserving UTF-8 Devanagari, Hindi,
-     * English, run-level font metadata (w:rFonts), bold/italic styles, and Kruti Dev 010 detection.
+     * Parses word/document.xml with XmlPullParser preserving UTF-8 Devanagari, Hindi, English,
+     * RTL/complex-script fonts, full run formatting (size, color, highlight, underline, strike,
+     * super/subscript), paragraph alignment/indents/spacing/borders/shading/page breaks,
+     * tracked changes (skip w:del), and Kruti Dev 010 detection.
      */
     private fun parseDocxDocumentXml(
         inputStream: InputStream,
@@ -731,139 +1119,247 @@ object OfficeDocumentHelper {
         var insideParagraph = false
         var insideParagraphProps = false
         var insideRun = false
+        var insideDel = false
         var currentStyleId: String? = null
         var isHeading = false
+        var headingLevel = 0
         var paraDefaultBold = false
+        var paraDefaultItalic = false
         var paraDefaultFont: String? = null
+        var paraAlign = WordAlign.LEFT
+        var paraIsBidi = false
+        var paraIndentLeftDp = 0f
+        var paraIndentRightDp = 0f
+        var paraFirstLineDp = 0f
+        var paraSpaceBeforeDp = 0f
+        var paraSpaceAfterDp = 0f
+        var paraLineSpacing = 1.18f
+        var paraBgArgb: Long? = null
+        var paraBorderBottomArgb: Long? = null
+        var paraPageBreak = false
 
         var runBold = false
         var runItalic = false
+        var runUnderline = false
+        var runDoubleUnderline = false
+        var runStrike = false
         var runFont: String? = null
+        var runSizePt: Float? = null
+        var runColorArgb: Long? = null
+        var runHighlightArgb: Long? = null
+        var runVertAlign = WordVertAlign.BASELINE
+        var runRtl = false
         var currentRunText = StringBuilder()
         val currentParagraphRuns = mutableListOf<WordRun>()
 
         while (eventType != XmlPullParser.END_DOCUMENT) {
             when (eventType) {
                 XmlPullParser.START_TAG -> {
-                    when (parser.name) {
+                    when (parser.name.substringAfter(':')) {
+                        "del", "moveFrom" -> insideDel = true
                         "p" -> {
                             insideParagraph = true
                             insideParagraphProps = false
                             insideRun = false
                             currentStyleId = null
                             isHeading = false
+                            headingLevel = 0
                             paraDefaultBold = false
+                            paraDefaultItalic = false
                             paraDefaultFont = null
+                            paraAlign = WordAlign.LEFT
+                            paraIsBidi = false
+                            paraIndentLeftDp = 0f
+                            paraIndentRightDp = 0f
+                            paraFirstLineDp = 0f
+                            paraSpaceBeforeDp = 0f
+                            paraSpaceAfterDp = 0f
+                            paraLineSpacing = 1.18f
+                            paraBgArgb = null
+                            paraBorderBottomArgb = null
+                            paraPageBreak = false
                             currentParagraphRuns.clear()
                         }
-                        "pPr" -> {
-                            if (insideParagraph && !insideRun) {
-                                insideParagraphProps = true
+                        "pPr" -> if (insideParagraph && !insideRun) insideParagraphProps = true
+                        "pStyle" -> if (insideParagraph) {
+                            val styleVal = getXmlAttr(parser, "val") ?: ""
+                            currentStyleId = styleVal
+                            if (styleVal.contains("Heading", ignoreCase = true) || styleVal.contains("Title", ignoreCase = true)) {
+                                isHeading = true
+                                headingLevel = Regex("\\d").find(styleVal)?.value?.toIntOrNull() ?: 1
                             }
                         }
-                        "pStyle" -> {
-                            if (insideParagraph) {
-                                val styleVal = getXmlAttr(parser, "val") ?: ""
-                                currentStyleId = styleVal
-                                if (styleVal.contains("Heading", ignoreCase = true) ||
-                                    styleVal.contains("Title", ignoreCase = true)
-                                ) {
-                                    isHeading = true
-                                }
+                        "jc" -> if (insideParagraphProps) {
+                            paraAlign = when (getXmlAttr(parser, "val")?.lowercase()) {
+                                "center" -> WordAlign.CENTER
+                                "right", "end" -> WordAlign.RIGHT
+                                "both", "distribute" -> WordAlign.JUSTIFY
+                                else -> WordAlign.LEFT
                             }
                         }
-                        "r" -> {
-                            if (insideParagraph) {
-                                insideRun = true
-                                runBold = paraDefaultBold
-                                runItalic = false
-                                runFont = null
-                                currentRunText = StringBuilder()
+                        "bidi" -> if (insideParagraphProps) {
+                            val v = getXmlAttr(parser, "val")
+                            paraIsBidi = v == null || v == "1" || v.equals("true", true)
+                        }
+                        "ind" -> if (insideParagraphProps) {
+                            (getXmlAttr(parser, "left") ?: getXmlAttr(parser, "start"))?.toLongOrNull()?.let {
+                                paraIndentLeftDp = (it / 15f).coerceIn(0f, 96f)
                             }
+                            (getXmlAttr(parser, "right") ?: getXmlAttr(parser, "end"))?.toLongOrNull()?.let {
+                                paraIndentRightDp = (it / 15f).coerceIn(0f, 96f)
+                            }
+                            getXmlAttr(parser, "firstLine")?.toLongOrNull()?.let {
+                                paraFirstLineDp = (it / 15f).coerceIn(0f, 64f)
+                            }
+                            getXmlAttr(parser, "hanging")?.toLongOrNull()?.let {
+                                paraFirstLineDp = -(it / 15f).coerceIn(0f, 64f)
+                            }
+                        }
+                        "spacing" -> if (insideParagraphProps) {
+                            getXmlAttr(parser, "before")?.toLongOrNull()?.let { paraSpaceBeforeDp = (it / 15f).coerceIn(0f, 48f) }
+                            getXmlAttr(parser, "after")?.toLongOrNull()?.let { paraSpaceAfterDp = (it / 15f).coerceIn(0f, 40f) }
+                            getXmlAttr(parser, "line")?.toFloatOrNull()?.let { paraLineSpacing = (it / 240f).coerceIn(0.9f, 2.8f) }
+                        }
+                        "shd" -> {
+                            val fill = getXmlAttr(parser, "fill")
+                            if (!fill.isNullOrBlank() && !fill.equals("auto", true) && !fill.equals("FFFFFF", true)) {
+                                val parsed = ExcelVisualParser.parseHexArgb(fill)
+                                if (insideRun) runHighlightArgb = parsed else if (insideParagraphProps) paraBgArgb = parsed
+                            }
+                        }
+                        "bottom" -> if (insideParagraphProps) {
+                            val v = getXmlAttr(parser, "val")
+                            if (!v.isNullOrBlank() && v != "none" && v != "nil") {
+                                paraBorderBottomArgb = ExcelVisualParser.parseHexArgb(getXmlAttr(parser, "color").orEmpty()) ?: 0xFF64748BL
+                            }
+                        }
+                        "pageBreakBefore" -> if (insideParagraphProps) paraPageBreak = true
+                        "r" -> if (insideParagraph && !insideDel) {
+                            insideRun = true
+                            runBold = paraDefaultBold
+                            runItalic = paraDefaultItalic
+                            runUnderline = false
+                            runDoubleUnderline = false
+                            runStrike = false
+                            runFont = null
+                            runSizePt = null
+                            runColorArgb = null
+                            runHighlightArgb = null
+                            runVertAlign = WordVertAlign.BASELINE
+                            runRtl = paraIsBidi
+                            currentRunText = StringBuilder()
                         }
                         "rFonts" -> {
                             val font = extractFontNameFromRFonts(parser)
                             if (!font.isNullOrBlank()) {
-                                if (insideRun) {
-                                    runFont = font
-                                } else if (insideParagraphProps) {
-                                    paraDefaultFont = font
+                                if (insideRun) runFont = font else if (insideParagraphProps) paraDefaultFont = font
+                            }
+                        }
+                        "b", "bCs" -> {
+                            val bVal = getXmlAttr(parser, "val")
+                            val enabled = bVal == null || bVal == "1" || bVal.equals("true", true)
+                            if (insideRun) runBold = enabled else if (insideParagraphProps) paraDefaultBold = enabled
+                        }
+                        "i", "iCs" -> {
+                            val iVal = getXmlAttr(parser, "val")
+                            val enabled = iVal == null || iVal == "1" || iVal.equals("true", true)
+                            if (insideRun) runItalic = enabled else if (insideParagraphProps) paraDefaultItalic = enabled
+                        }
+                        "u" -> if (insideRun) {
+                            val uVal = getXmlAttr(parser, "val").orEmpty().lowercase()
+                            runUnderline = uVal.isBlank() || (uVal != "none" && uVal != "false")
+                            runDoubleUnderline = uVal == "double"
+                        }
+                        "strike", "dstrike" -> if (insideRun) {
+                            val sVal = getXmlAttr(parser, "val")
+                            runStrike = sVal == null || sVal == "1" || sVal.equals("true", true)
+                        }
+                        "sz", "szCs" -> if (insideRun) {
+                            getXmlAttr(parser, "val")?.toFloatOrNull()?.let { runSizePt = (it / 2f).coerceIn(6f, 72f) }
+                        }
+                        "color" -> if (insideRun) {
+                            getXmlAttr(parser, "val")?.let { raw ->
+                                if (raw.isNotBlank() && !raw.equals("auto", true)) {
+                                    runColorArgb = ExcelVisualParser.parseHexArgb(raw)
                                 }
                             }
                         }
-                        "b" -> {
-                            val bVal = getXmlAttr(parser, "val")
-                            val enabled = bVal == null || bVal == "1" || bVal.equals("true", ignoreCase = true)
-                            if (insideRun) {
-                                runBold = enabled
-                            } else if (insideParagraphProps) {
-                                paraDefaultBold = enabled
+                        "highlight" -> if (insideRun) {
+                            getXmlAttr(parser, "val")?.let { runHighlightArgb = WordVisualParser.mapWordHighlightColor(it) }
+                        }
+                        "vertAlign" -> if (insideRun) {
+                            runVertAlign = when (getXmlAttr(parser, "val")?.lowercase()) {
+                                "superscript" -> WordVertAlign.SUPERSCRIPT
+                                "subscript" -> WordVertAlign.SUBSCRIPT
+                                else -> WordVertAlign.BASELINE
                             }
                         }
-                        "i" -> {
-                            val iVal = getXmlAttr(parser, "val")
-                            val enabled = iVal == null || iVal == "1" || iVal.equals("true", ignoreCase = true)
-                            if (insideRun) {
-                                runItalic = enabled
-                            }
+                        "rtl" -> if (insideRun) {
+                            val v = getXmlAttr(parser, "val")
+                            runRtl = v == null || v == "1" || v.equals("true", true)
                         }
-                        "t" -> {
-                            if (insideParagraph) {
-                                val text = parser.nextText()
-                                if (insideRun) {
-                                    currentRunText.append(text)
-                                } else {
-                                    currentParagraphRuns.add(
-                                        WordRun(
+                        "t" -> if (insideParagraph && !insideDel) {
+                            val text = parser.nextText()
+                            if (insideRun) {
+                                currentRunText.append(text)
+                            } else {
+                                currentParagraphRuns.add(
+                                    WordRun(
+                                        text = text,
+                                        isBold = paraDefaultBold,
+                                        isItalic = paraDefaultItalic,
+                                        fontName = paraDefaultFont,
+                                        detectedFont = AppFonts.detectFontForText(
                                             text = text,
-                                            isBold = paraDefaultBold,
-                                            fontName = paraDefaultFont,
-                                            detectedFont = AppFonts.detectFontForText(
-                                                text = text,
-                                                declaredFontName = paraDefaultFont ?: currentStyleId?.let { styleInfo.styleFonts[it] } ?: styleInfo.defaultFont,
-                                                isKrutiLikely = KrutiDevConverter.isLikelyKrutiDev(text)
-                                            )
+                                            declaredFontName = paraDefaultFont ?: currentStyleId?.let { styleInfo.styleFonts[it] } ?: styleInfo.defaultFont,
+                                            isKrutiLikely = KrutiDevConverter.isLikelyKrutiDev(text)
                                         )
                                     )
-                                }
+                                )
                             }
                         }
-                        "tab" -> {
-                            if (insideRun) currentRunText.append("    ")
-                        }
-                        "br" -> {
-                            if (insideRun) currentRunText.append("\n")
+                        "tab" -> if (insideRun && !insideDel) currentRunText.append("    ")
+                        "br" -> if (insideRun && !insideDel) {
+                            if (getXmlAttr(parser, "type").equals("page", true)) paraPageBreak = true
+                            else currentRunText.append("\n")
                         }
                     }
                 }
                 XmlPullParser.END_TAG -> {
-                    when (parser.name) {
+                    when (parser.name.substringAfter(':')) {
+                        "del", "moveFrom" -> insideDel = false
                         "pPr" -> insideParagraphProps = false
-                        "r" -> {
-                            if (insideRun) {
-                                val rText = currentRunText.toString()
-                                if (rText.isNotEmpty()) {
-                                    val effectiveFontName = runFont
-                                        ?: paraDefaultFont
-                                        ?: currentStyleId?.let { styleInfo.styleFonts[it] }
-                                        ?: styleInfo.defaultFont
-                                    val detected = AppFonts.detectFontForText(
+                        "r" -> if (insideRun) {
+                            val rText = currentRunText.toString()
+                            if (rText.isNotEmpty()) {
+                                val effectiveFontName = runFont
+                                    ?: paraDefaultFont
+                                    ?: currentStyleId?.let { styleInfo.styleFonts[it] }
+                                    ?: styleInfo.defaultFont
+                                val detected = AppFonts.detectFontForText(
+                                    text = rText,
+                                    declaredFontName = effectiveFontName,
+                                    isKrutiLikely = KrutiDevConverter.isLikelyKrutiDev(rText)
+                                )
+                                currentParagraphRuns.add(
+                                    WordRun(
                                         text = rText,
-                                        declaredFontName = effectiveFontName,
-                                        isKrutiLikely = KrutiDevConverter.isLikelyKrutiDev(rText)
+                                        isBold = runBold,
+                                        isItalic = runItalic,
+                                        fontName = effectiveFontName,
+                                        detectedFont = detected,
+                                        isUnderline = runUnderline,
+                                        isStrike = runStrike,
+                                        textColorArgb = runColorArgb,
+                                        highlightArgb = runHighlightArgb,
+                                        fontSizePt = runSizePt,
+                                        vertAlign = runVertAlign,
+                                        isDoubleUnderline = runDoubleUnderline,
+                                        isRtl = runRtl || WordVisualParser.containsRtlText(rText)
                                     )
-                                    currentParagraphRuns.add(
-                                        WordRun(
-                                            text = rText,
-                                            isBold = runBold,
-                                            isItalic = runItalic,
-                                            fontName = effectiveFontName,
-                                            detectedFont = detected
-                                        )
-                                    )
-                                }
-                                insideRun = false
+                                )
                             }
+                            insideRun = false
                         }
                         "p" -> {
                             val fullText = currentParagraphRuns.joinToString("") { it.text }.trim()
@@ -882,17 +1378,14 @@ object OfficeDocumentHelper {
                                     !AppFonts.containsDevanagariUnicode(fullText)
                                 ) {
                                     currentParagraphRuns.map { run ->
-                                        if (run.detectedFont == AppFonts.SupportedFont.ENGLISH_OPEN_SANS &&
-                                            run.fontName == null
-                                        ) {
+                                        if (run.detectedFont == AppFonts.SupportedFont.ENGLISH_OPEN_SANS && run.fontName == null) {
                                             run.copy(detectedFont = AppFonts.SupportedFont.KRUTI_DEV)
                                         } else run
                                     }
-                                } else {
-                                    currentParagraphRuns.toList()
-                                }
+                                } else currentParagraphRuns.toList()
 
                                 val allBold = normalizedRuns.isNotEmpty() && normalizedRuns.all { it.isBold }
+                                val isRtlPara = paraIsBidi || WordVisualParser.containsRtlText(fullText)
                                 result.add(
                                     WordParagraph(
                                         text = fullText,
@@ -900,9 +1393,23 @@ object OfficeDocumentHelper {
                                         isBold = allBold || paraDefaultBold,
                                         fontName = paraRawFont,
                                         detectedFont = paraDetectedFont,
-                                        runs = normalizedRuns
+                                        runs = normalizedRuns,
+                                        align = if (isRtlPara && paraAlign == WordAlign.LEFT) WordAlign.RIGHT else paraAlign,
+                                        bgArgb = paraBgArgb,
+                                        borderBottomArgb = paraBorderBottomArgb,
+                                        indentLeftDp = paraIndentLeftDp,
+                                        spaceBeforeDp = paraSpaceBeforeDp,
+                                        spaceAfterDp = paraSpaceAfterDp,
+                                        headingLevel = headingLevel,
+                                        lineSpacingMultiplier = paraLineSpacing,
+                                        indentRightDp = paraIndentRightDp,
+                                        firstLineIndentDp = paraFirstLineDp,
+                                        isRtl = isRtlPara
                                     )
                                 )
+                            }
+                            if (paraPageBreak) {
+                                result.add(WordParagraph("", mediaElements = listOf(WordMediaElement.PageBreakBlock), isPageBreak = true))
                             }
                             insideParagraph = false
                         }
@@ -911,7 +1418,6 @@ object OfficeDocumentHelper {
             }
             eventType = parser.next()
         }
-
         return result
     }
 
@@ -980,29 +1486,31 @@ object OfficeDocumentHelper {
             }
         }
 
-        // Try scanning UTF-16LE characters (2 bytes per char) - standard in Word 97-2003
+        // Preserve basic Word 97-2003 table cell (0x07) delimiters alongside paragraphs
+        val isReadableDocChar: (Int) -> Boolean = { charCode ->
+            (charCode in 0x0020..0x007E) ||
+                (charCode in 0x00A1..0x00FF) ||
+                (charCode in 0x02C0..0x02DF) ||
+                (charCode in 0x0900..0x097F) ||
+                (charCode in 0x0600..0x06FF) ||
+                (charCode in 0x2000..0x206F) ||
+                charCode == 0x2122 ||
+                charCode == 0x0007 || charCode == 0x000A || charCode == 0x000D || charCode == 0x0009
+        }
+
+        // First scan UTF-16LE characters (Word 97-2003 standard)
         var i = 0
         var currentRun = StringBuilder()
         while (i < bytes.size - 1) {
             val b0 = bytes[i].toInt() and 0xFF
             val b1 = bytes[i + 1].toInt() and 0xFF
             val charCode = (b1 shl 8) or b0
-
-            val isReadable = (charCode in 0x0020..0x007E) ||
-                    (charCode in 0x00A1..0x00FF) ||
-                    (charCode in 0x02C0..0x02DF) || // Includes ˜ (0x02DC)
-                    (charCode in 0x0900..0x097F) ||
-                    (charCode in 0x2000..0x206F) ||
-                    charCode == 0x2122 ||
-                    charCode == 0x000A || charCode == 0x000D || charCode == 0x0009
-
-            if (isReadable) {
-                if (charCode == 0x000D || charCode == 0x000A) {
-                    currentRun.append("\n")
-                } else {
-                    currentRun.append(charCode.toChar())
+            if (isReadableDocChar(charCode)) {
+                when (charCode) {
+                    0x000D, 0x000A -> currentRun.append("\n")
+                    0x0007 -> currentRun.append('\u0007')
+                    else -> currentRun.append(charCode.toChar())
                 }
-                i += 2
             } else {
                 if (currentRun.length >= 4) {
                     val s = currentRun.toString().trim()
@@ -1012,8 +1520,8 @@ object OfficeDocumentHelper {
                     }
                 }
                 currentRun = StringBuilder()
-                i += 2
             }
+            i += 2
         }
         if (currentRun.length >= 4) {
             val s = currentRun.toString().trim()
@@ -1023,14 +1531,20 @@ object OfficeDocumentHelper {
             }
         }
 
-        // If UTF-16LE didn't find much text, scan 8-bit Windows-1252 text runs (important for legacy ANSI / Kruti Dev .doc!)
+        // Fallback to 8-bit Windows-1252 (important for legacy ANSI / Kruti Dev .doc!)
         if (sb.length < 30) {
             var j = 0
             var ansiRun = StringBuilder()
             while (j < bytes.size) {
                 val b = bytes[j].toInt() and 0xFF
-                if (b == 0x0A || b == 0x0D || b == 0x09) {
-                    ansiRun.append(if (b == 0x09) "    " else "\n")
+                if (b == 0x0A || b == 0x0D || b == 0x09 || b == 0x07) {
+                    ansiRun.append(
+                        when (b) {
+                            0x09 -> "    "
+                            0x07 -> "\u0007"
+                            else -> "\n"
+                        }
+                    )
                 } else {
                     val ch = decodeWindows1252Byte(b)
                     if (ch != null) {
@@ -1058,13 +1572,67 @@ object OfficeDocumentHelper {
         }
 
         val primaryBinaryFontName = foundFontNames.firstOrNull {
-            it.contains("Kruti", ignoreCase = true) || it.contains("DevLys", ignoreCase = true)
+            it.contains("Kruti", ignoreCase = true) || it.contains("DevLys", ignoreCase = true) || it.contains("Chanakya", ignoreCase = true)
         } ?: foundFontNames.firstOrNull()
 
-        // Split accumulated text into paragraphs
-        val lines = sb.toString().split(Regex("[\r\n]{2,}"))
-        for (line in lines) {
-            val clean = line.trim()
+        val blocks = sb.toString().split(Regex("[\r\n]{2,}"))
+        val pendingTableRows = mutableListOf<List<String>>()
+        fun flushPendingTable() {
+            if (pendingTableRows.isEmpty()) return
+            val maxCols = pendingTableRows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
+            val colW = (320f / maxCols).coerceIn(72f, 180f)
+            val tableRows = pendingTableRows.mapIndexed { rIdx, rowCells ->
+                WordTableRow(
+                    isHeader = rIdx == 0 && pendingTableRows.size >= 2,
+                    cells = (0 until maxCols).map { cIdx ->
+                        val cellText = rowCells.getOrNull(cIdx).orEmpty()
+                        val cellFont = AppFonts.detectFontForText(
+                            text = cellText,
+                            declaredFontName = primaryBinaryFontName,
+                            isKrutiLikely = KrutiDevConverter.isLikelyKrutiDev(cellText)
+                        )
+                        WordTableCell(
+                            paragraphs = if (cellText.isNotBlank()) listOf(
+                                WordParagraph(
+                                    text = cellText,
+                                    isBold = rIdx == 0 && pendingTableRows.size >= 2,
+                                    fontName = primaryBinaryFontName,
+                                    detectedFont = cellFont
+                                )
+                            ) else emptyList()
+                        )
+                    }
+                )
+            }
+            val searchable = pendingTableRows.joinToString("\n") { it.joinToString(" | ") }
+            paragraphs.add(
+                WordParagraph(
+                    text = searchable,
+                    fontName = primaryBinaryFontName,
+                    detectedFont = AppFonts.detectFontForText(searchable, primaryBinaryFontName, KrutiDevConverter.isLikelyKrutiDev(searchable)),
+                    mediaElements = listOf(WordMediaElement.TableBlock(tableRows, List(maxCols) { colW }))
+                )
+            )
+            pendingTableRows.clear()
+        }
+
+        for (block in blocks) {
+            val raw = block.trim()
+            if (raw.length < 2) continue
+            if (raw.contains('\u0007')) {
+                val rowsInBlock = raw.split("\u0007\u0007")
+                for (rb in rowsInBlock) {
+                    val cells = rb.split('\u0007').map { it.trim() }.filter { it.isNotEmpty() }
+                    if (cells.size >= 2) {
+                        pendingTableRows.add(cells)
+                    } else if (cells.size == 1 && pendingTableRows.isNotEmpty()) {
+                        pendingTableRows.add(cells)
+                    }
+                }
+                continue
+            }
+            flushPendingTable()
+            val clean = raw.replace('\u0007', ' ').trim()
             if (clean.length >= 2 && !ignoredKeywords.any { clean.equals(it, ignoreCase = true) }) {
                 val isHeading = clean.length < 60 && !clean.endsWith(".")
                 val detected = AppFonts.detectFontForText(
@@ -1078,11 +1646,13 @@ object OfficeDocumentHelper {
                         isHeading = isHeading,
                         isBold = isHeading,
                         fontName = primaryBinaryFontName,
-                        detectedFont = detected
+                        detectedFont = detected,
+                        isRtl = WordVisualParser.containsRtlText(clean)
                     )
                 )
             }
         }
+        flushPendingTable()
 
         return Pair(paragraphs, foundFontNames.toList())
     }

@@ -19,14 +19,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -48,6 +52,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -449,7 +455,8 @@ fun PdfToWordCompletedDialog(
                         append("Pages: ${result.pagesConverted} • Size: $sizeLabel")
                         if (result.tablesDetected > 0) append("\nTables preserved: ${result.tablesDetected}")
                         if (result.imagesAndDiagramsCount > 0) append("\nImages / Diagrams: ${result.imagesAndDiagramsCount}")
-                        if (result.ocrPagesUsed > 0) append("\nOCR scanned pages: ${result.ocrPagesUsed}")
+                        if (result.ocrPagesUsed > 0) append("\nOCR used on ${result.ocrPagesUsed} page${if (result.ocrPagesUsed == 1) "" else "s"}")
+                        if (result.failedPages.isNotEmpty()) append("\nSkipped unreadable page(s): ${result.failedPages.joinToString(", ")}")
                         append("\nSaved to: ${result.displayLocation}")
                     },
                     fontSize = 12.sp,
@@ -464,7 +471,7 @@ fun PdfToWordCompletedDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = WordBrandBlue),
                 modifier = Modifier.testTag("pdf_to_word_open_button")
             ) {
-                Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(5.dp))
                 Text("Open Word")
             }
@@ -482,6 +489,82 @@ fun PdfToWordCompletedDialog(
                 TextButton(onClick = onDismiss) {
                     Text("Done")
                 }
+            }
+        }
+    )
+}
+
+@Composable
+fun PdfToWordPasswordDialog(
+    displayName: String,
+    wrongPassword: Boolean,
+    onDismiss: () -> Unit,
+    onSubmitPassword: (String) -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    var visible by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = WordBrandBlue,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Password Required",
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Enter the password for \"$displayName\" to convert it to Word.",
+                    fontSize = 12.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("PDF Password") },
+                    singleLine = true,
+                    isError = wrongPassword,
+                    visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { visible = !visible }) {
+                            Icon(
+                                imageVector = if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (visible) "Hide password" else "Show password"
+                            )
+                        }
+                    },
+                    supportingText = if (wrongPassword) {
+                        { Text("Incorrect password. Please try again.", color = MaterialTheme.colorScheme.error) }
+                    } else null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pdf_to_word_password_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = password.isNotEmpty(),
+                onClick = { onSubmitPassword(password) },
+                colors = ButtonDefaults.buttonColors(containerColor = WordBrandBlue),
+                modifier = Modifier.testTag("pdf_to_word_password_submit_button")
+            ) {
+                Text("Unlock & Convert")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
             }
         }
     )

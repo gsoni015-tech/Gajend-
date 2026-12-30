@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
@@ -19,6 +21,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,26 +44,35 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Comment
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
@@ -73,12 +85,16 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -92,6 +108,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -106,15 +123,25 @@ import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -131,17 +158,22 @@ import com.example.pdf.OfficePrintHelper
 import com.example.pdf.text.DocumentSearchUtils
 import com.example.reader.OfficeDocumentHelper
 import com.example.reader.WordDocument
+import com.example.reader.WordMediaElement
 import com.example.reader.WordParagraph
 import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.DocumentLongPressSheet
 import com.example.ui.components.LazyListFastScrollbar
 import com.example.ui.components.LongPressActionItem
 import com.example.ui.components.WordMediaElementView
+import com.example.ui.components.WordReaderTheme
+import com.example.ui.components.WordViewMode
+import com.example.ui.components.buildWordRunSpanStyle
 import com.example.ui.components.copyToClipboard
+import com.example.ui.components.formatRunDisplayText
+import com.example.ui.components.isVeryDarkColor
 import com.example.ui.components.readFromClipboard
 import com.example.ui.components.sharePlainText
 import com.example.ui.components.toTextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import com.example.ui.theme.AppFonts
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
@@ -152,6 +184,7 @@ import com.example.ui.theme.WhiteMixBackground
 import com.example.ui.theme.WhiteMixBorder
 import com.example.ui.theme.WhiteMixSurface
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
@@ -184,6 +217,32 @@ fun WordViewerScreen(
     }
     var doc by remember { mutableStateOf<WordDocument?>(null) }
     var isLoading by remember { mutableStateOf(true) }
+    var loadProgress by remember(entity.path) { mutableFloatStateOf(0f) }
+    var isBackgroundStreaming by remember(entity.path) { mutableStateOf(false) }
+    var viewMode by remember(entity.path) { mutableStateOf(WordViewMode.READING) }
+    var readerTheme by remember(entity.path) { mutableStateOf(WordReaderTheme.LIGHT) }
+    var readingFontScale by remember(entity.path) { mutableFloatStateOf(1.0f) }
+    var showComments by remember(entity.path) { mutableStateOf(false) }
+    var dismissedStatusBanner by remember(entity.path) { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
+    val openHyperlink: (String) -> Unit = { rawUrl ->
+        val safeUrl = if (rawUrl.startsWith("http://", true) ||
+            rawUrl.startsWith("https://", true) ||
+            rawUrl.startsWith("mailto:", true) ||
+            rawUrl.startsWith("tel:", true)
+        ) rawUrl else "https://$rawUrl"
+        try {
+            uriHandler.openUri(safeUrl)
+        } catch (_: Exception) {
+            Toast.makeText(context, "Unable to open link", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val prefs = remember { context.getSharedPreferences("word_viewer_prefs", Context.MODE_PRIVATE) }
+    val scrollPrefKey = remember(entity.path) { "scroll_${entity.path.hashCode()}" }
+    val scrollOffsetPrefKey = remember(entity.path) { "scroll_off_${entity.path.hashCode()}" }
+    var scrollRestored by remember(entity.path) { mutableStateOf(false) }
+
     val coroutineScope = rememberCoroutineScope()
     var committedScale by remember(entity.path) { mutableFloatStateOf(1.0f) }
     var liveZoomScale by remember(entity.path) { mutableFloatStateOf(1.0f) }
@@ -206,6 +265,81 @@ fun WordViewerScreen(
     var isSearchActive by remember(entity.path) { mutableStateOf(false) }
     var searchQuery by remember(entity.path) { mutableStateOf("") }
     var currentMatchPos by remember(entity.path) { mutableIntStateOf(0) }
+
+    // Text-to-Speech (read-aloud) lifecycle
+    var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
+    var isTtsReady by remember { mutableStateOf(false) }
+    var isTtsSpeaking by remember { mutableStateOf(false) }
+    DisposableEffect(context) {
+        var engine: TextToSpeech? = null
+        engine = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                isTtsReady = true
+                engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        isTtsSpeaking = false
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        isTtsSpeaking = false
+                    }
+                })
+            }
+        }
+        ttsEngine = engine
+        onDispose {
+            try {
+                engine?.stop()
+                engine?.shutdown()
+            } catch (_: Exception) {}
+            ttsEngine = null
+            isTtsSpeaking = false
+        }
+    }
+
+    // Save reading position on exit
+    DisposableEffect(entity.path) {
+        onDispose {
+            prefs.edit()
+                .putInt(scrollPrefKey, wordListState.firstVisibleItemIndex)
+                .putInt(scrollOffsetPrefKey, wordListState.firstVisibleItemScrollOffset)
+                .apply()
+        }
+    }
+
+    val toggleTtsReadAloud: () -> Unit = {
+        val loaded = doc
+        val engine = ttsEngine
+        if (isTtsSpeaking) {
+            engine?.stop()
+            isTtsSpeaking = false
+        } else if (loaded != null && engine != null && isTtsReady) {
+            val startIdx = wordListState.firstVisibleItemIndex.coerceIn(0, (loaded.paragraphs.size - 1).coerceAtLeast(0))
+            val snippet = loaded.paragraphs
+                .drop(startIdx)
+                .asSequence()
+                .map { it.text.trim() }
+                .filter { it.isNotEmpty() }
+                .take(30)
+                .joinToString(". ")
+                .take(3800)
+            if (snippet.isNotBlank()) {
+                val hasDevanagari = snippet.any { it in '\u0900'..'\u097F' }
+                val targetLocale = if (hasDevanagari) Locale("hi", "IN") else Locale.getDefault()
+                val langRes = engine.setLanguage(targetLocale)
+                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.setLanguage(Locale.getDefault())
+                }
+                isTtsSpeaking = true
+                engine.speak(snippet, TextToSpeech.QUEUE_FLUSH, null, "word_reader_tts")
+            } else {
+                Toast.makeText(context, "No readable text from current position", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            Toast.makeText(context, "Text-to-speech is initializing...", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     BackHandler {
         if (isSearchActive) {
@@ -305,12 +439,42 @@ fun WordViewerScreen(
 
     LaunchedEffect(entity.path, entity.uriString) {
         isLoading = true
-        doc = when (entity.documentType) {
+        loadProgress = 0.05f
+        isBackgroundStreaming = false
+        val parsed = when (entity.documentType) {
             DocumentType.PPT -> OfficeDocumentHelper.parsePowerPointDocument(File(entity.path), context, entity.uriString)
             DocumentType.TEXT -> OfficeDocumentHelper.parseTextDocument(File(entity.path), context, entity.uriString)
-            else -> OfficeDocumentHelper.parseWordDocument(File(entity.path), context, entity.uriString)
+            else -> OfficeDocumentHelper.parseWordDocumentChunked(
+                file = File(entity.path),
+                context = context,
+                uriString = entity.uriString,
+                onProgress = { pct -> loadProgress = pct },
+                onFirstChunkReady = { firstChunk ->
+                    if (doc == null) {
+                        doc = firstChunk
+                        isLoading = false
+                        isBackgroundStreaming = true
+                    }
+                }
+            )
         }
+        doc = parsed
+        loadProgress = 1f
+        isBackgroundStreaming = false
         isLoading = false
+    }
+
+    // Restore last scroll position once full document is loaded
+    LaunchedEffect(doc, isBackgroundStreaming) {
+        val loaded = doc
+        if (loaded != null && !isBackgroundStreaming && !scrollRestored && !isSearchActive) {
+            val savedIdx = prefs.getInt(scrollPrefKey, 0)
+            val savedOff = prefs.getInt(scrollOffsetPrefKey, 0)
+            if (savedIdx in loaded.paragraphs.indices && savedIdx > 0) {
+                wordListState.scrollToItem(savedIdx, savedOff.coerceAtLeast(0))
+            }
+            scrollRestored = true
+        }
     }
 
     val detectedPrimaryFont = doc?.primaryDetectedFont ?: AppFonts.SupportedFont.ENGLISH_OPEN_SANS
@@ -328,11 +492,11 @@ fun WordViewerScreen(
             emptyList()
         } else {
             loaded.paragraphs.mapIndexedNotNull { index, para ->
-                if (DocumentSearchUtils.containsMultilingual(para.text, searchQuery, assumeKrutiDev = isKrutiActive)) {
-                    index
-                } else {
-                    null
+                val textHit = DocumentSearchUtils.containsMultilingual(para.text, searchQuery, assumeKrutiDev = isKrutiActive)
+                val tableHit = !textHit && para.mediaElements.any { media ->
+                    media is WordMediaElement.TableBlock && tableContainsQuery(media, searchQuery, isKrutiActive)
                 }
+                if (textHit || tableHit) index else null
             }
         }
     }
@@ -344,10 +508,15 @@ fun WordViewerScreen(
         }
     }
 
+    val isDarkReader = readerTheme == WordReaderTheme.DARK
+    val commentMap = remember(doc?.comments) {
+        doc?.comments?.associateBy { it.id } ?: emptyMap()
+    }
+
     Scaffold(
         modifier = modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        containerColor = WhiteMixBackground,
+        containerColor = readerTheme.background,
         topBar = {
             Surface(
                 color = WhiteMixSurface,
@@ -852,6 +1021,206 @@ fun WordViewerScreen(
                             )
                         }
                     }
+
+                    // Reader controls row: Mode, Theme, Font Size, TTS, Comments
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        // Reading vs Page Layout mode toggle
+                        Surface(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    viewMode = if (viewMode == WordViewMode.READING) {
+                                        WordViewMode.PAGE_LAYOUT
+                                    } else {
+                                        WordViewMode.READING
+                                    }
+                                }
+                                .testTag("word_view_mode_toggle"),
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (viewMode == WordViewMode.PAGE_LAYOUT) BrandPrimary else Color(0xFFF3F6FC),
+                            border = BorderStroke(
+                                1.dp,
+                                if (viewMode == WordViewMode.PAGE_LAYOUT) BrandPrimary else BrandPrimary.copy(alpha = 0.25f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (viewMode == WordViewMode.PAGE_LAYOUT) Icons.Default.Description else Icons.Default.Article,
+                                    contentDescription = viewMode.label,
+                                    tint = if (viewMode == WordViewMode.PAGE_LAYOUT) Color.White else BrandPrimary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = viewMode.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (viewMode == WordViewMode.PAGE_LAYOUT) Color.White else TextPrimary
+                                )
+                            }
+                        }
+
+                        // Theme cycle chip (Light / Sepia / Dark)
+                        Surface(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    readerTheme = when (readerTheme) {
+                                        WordReaderTheme.LIGHT -> WordReaderTheme.SEPIA
+                                        WordReaderTheme.SEPIA -> WordReaderTheme.DARK
+                                        WordReaderTheme.DARK -> WordReaderTheme.LIGHT
+                                    }
+                                }
+                                .testTag("word_theme_cycle_chip"),
+                            shape = RoundedCornerShape(8.dp),
+                            color = readerTheme.paperSurface,
+                            border = BorderStroke(1.dp, readerTheme.border)
+                        ) {
+                            Text(
+                                text = readerTheme.label,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = readerTheme.textPrimary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+
+                        // Font size controls in Reading Mode
+                        if (viewMode == WordViewMode.READING) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFFF3F6FC),
+                                border = BorderStroke(1.dp, WhiteMixBorder)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "A-",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (readingFontScale > 0.76f) BrandPrimary else TextTertiary,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clickable {
+                                                readingFontScale = (readingFontScale - 0.1f).coerceIn(0.75f, 1.8f)
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            .testTag("word_font_smaller_btn")
+                                    )
+                                    Text(
+                                        text = "${(readingFontScale * 100).roundToInt()}%",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextSecondary,
+                                        modifier = Modifier.padding(horizontal = 2.dp)
+                                    )
+                                    Text(
+                                        text = "A+",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (readingFontScale < 1.79f) BrandPrimary else TextTertiary,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clickable {
+                                                readingFontScale = (readingFontScale + 0.1f).coerceIn(0.75f, 1.8f)
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            .testTag("word_font_larger_btn")
+                                    )
+                                }
+                            }
+                        }
+
+                        // Read-aloud TTS button
+                        Surface(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { toggleTtsReadAloud() }
+                                .testTag("word_tts_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isTtsSpeaking) BrandCrimson else Color(0xFFF3F6FC),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isTtsSpeaking) BrandCrimson else BrandPrimary.copy(alpha = 0.25f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isTtsSpeaking) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                    contentDescription = if (isTtsSpeaking) "Stop Reading" else "Read Aloud",
+                                    tint = if (isTtsSpeaking) Color.White else BrandPrimary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (isTtsSpeaking) "Stop" else "Listen",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isTtsSpeaking) Color.White else TextPrimary
+                                )
+                            }
+                        }
+
+                        // Comments toggle chip (only when document contains comments)
+                        val commentCount = doc?.comments?.size ?: 0
+                        if (commentCount > 0) {
+                            Surface(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showComments = !showComments }
+                                    .testTag("word_comments_toggle"),
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (showComments) Color(0xFFD97706) else Color(0xFFFEF3C7),
+                                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Comment,
+                                        contentDescription = "Toggle Comments",
+                                        tint = if (showComments) Color.White else Color(0xFFB45309),
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Comments ($commentCount)",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (showComments) Color.White else Color(0xFF92400E)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (isBackgroundStreaming) {
+                        LinearProgressIndicator(
+                            progress = { loadProgress.coerceIn(0.05f, 1f) },
+                            color = BrandPrimary,
+                            trackColor = BrandPrimary.copy(alpha = 0.15f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.5.dp)
+                        )
+                    }
                 }
             }
         },
@@ -882,15 +1251,134 @@ fun WordViewerScreen(
         ) {
             if (isLoading) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = BrandPrimary)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(color = BrandPrimary)
+                        Text(
+                            text = if (loadProgress > 0.1f) "Loading document… ${(loadProgress * 100).roundToInt()}%" else "Opening document…",
+                            fontSize = 12.sp,
+                            color = readerTheme.textSecondary
+                        )
+                    }
                 }
             } else {
                 doc?.let { wordDoc ->
-                    val currentFontSize = (14f * committedScale).coerceIn(7f, 35f).sp
-                    val currentHeadingFontSize = (17f * committedScale).coerceIn(9f, 42f).sp
-                    val currentLineHeight = (22f * committedScale).coerceIn(11f, 54f).sp
-                    val currentHeadingLineHeight = (24f * committedScale).coerceIn(13f, 58f).sp
-                    val currentPadding = (16.dp * committedScale).coerceIn(8.dp, 32.dp)
+                    if (wordDoc.isEncrypted) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = readerTheme.paperSurface,
+                                border = BorderStroke(1.dp, readerTheme.border),
+                                shadowElevation = 2.dp
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "Protected Document",
+                                        tint = BrandPrimary,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Text(
+                                        text = "Password-Protected Document",
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = readerTheme.textPrimary
+                                    )
+                                    Text(
+                                        text = wordDoc.statusMessage
+                                            ?: "This Word file is encrypted. Remove the password in Microsoft Word or open it with an external app.",
+                                        fontSize = 13.sp,
+                                        color = readerTheme.textSecondary,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                    Button(
+                                        onClick = { openWordInExternalApp(context, entity) },
+                                        modifier = Modifier.padding(top = 6.dp)
+                                    ) {
+                                        Text("Open with External App")
+                                    }
+                                }
+                            }
+                        }
+                    } else if (wordDoc.isCorrupted || wordDoc.paragraphs.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = readerTheme.paperSurface,
+                                border = BorderStroke(1.dp, readerTheme.border),
+                                shadowElevation = 2.dp
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = "Document Notice",
+                                        tint = Color(0xFFD97706),
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Text(
+                                        text = if (wordDoc.isCorrupted) "Unable to Read Document" else "Empty Document",
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = readerTheme.textPrimary
+                                    )
+                                    Text(
+                                        text = wordDoc.statusMessage
+                                            ?: if (wordDoc.isCorrupted) {
+                                                "This file appears damaged or uses an unsupported format."
+                                            } else {
+                                                "No readable content was found in this document."
+                                            },
+                                        fontSize = 13.sp,
+                                        color = readerTheme.textSecondary,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                    Button(
+                                        onClick = { openWordInExternalApp(context, entity) },
+                                        modifier = Modifier.padding(top = 6.dp)
+                                    ) {
+                                        Text("Open with External App")
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                    val effectiveTextScale = if (viewMode == WordViewMode.READING) readingFontScale else 1f
+                    val currentFontSize = (14f * effectiveTextScale * committedScale).coerceIn(7f, 40f).sp
+                    val currentHeadingFontSize = (17f * effectiveTextScale * committedScale).coerceIn(9f, 48f).sp
+                    val currentLineHeight = (22f * effectiveTextScale * committedScale).coerceIn(11f, 62f).sp
+                    val currentHeadingLineHeight = (24f * effectiveTextScale * committedScale).coerceIn(13f, 66f).sp
+                    val pageLayout = wordDoc.pageLayout
+                    val pageMarginH = if (viewMode == WordViewMode.PAGE_LAYOUT) {
+                        ((pageLayout.marginLeftPt * 0.42f + pageLayout.marginRightPt * 0.42f) / 2f * committedScale)
+                            .coerceIn(12f, 52f).dp
+                    } else {
+                        (18.dp * committedScale).coerceIn(10.dp, 36.dp)
+                    }
+                    val pageMarginV = if (viewMode == WordViewMode.PAGE_LAYOUT) {
+                        (pageLayout.marginTopPt * 0.42f * committedScale).coerceIn(14f, 44f).dp
+                    } else {
+                        (14.dp * committedScale).coerceIn(8.dp, 28.dp)
+                    }
                     val visualMultiplier = (zoomScale / committedScale).coerceIn(0.2f, 5.0f)
 
                     val density = LocalDensity.current
@@ -1290,12 +1778,10 @@ fun WordViewerScreen(
                                     }
                                 }
                         ) {
-                            LazyColumn(
-                                state = wordListState,
-                                userScrollEnabled = abs(visualMultiplier - 1f) <= 0.02f,
+                            SelectionContainer(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .widthIn(max = 760.dp)
+                                    .widthIn(max = 820.dp)
                                     .align(Alignment.TopCenter)
                                     .graphicsLayer {
                                         scaleX = visualMultiplier
@@ -1303,9 +1789,61 @@ fun WordViewerScreen(
                                         translationX = livePanX
                                         translationY = livePanY
                                         transformOrigin = TransformOrigin(0f, 0f)
-                                    },
-                                contentPadding = PaddingValues(currentPadding)
+                                    }
                             ) {
+                            LazyColumn(
+                                state = wordListState,
+                                userScrollEnabled = abs(visualMultiplier - 1f) <= 0.02f,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = if (viewMode == WordViewMode.PAGE_LAYOUT) 8.dp else 0.dp)
+                                    .background(if (viewMode == WordViewMode.PAGE_LAYOUT) readerTheme.paperSurface else readerTheme.background),
+                                contentPadding = PaddingValues(horizontal = pageMarginH, vertical = pageMarginV)
+                            ) {
+                                // Limited-preview / multi-column / huge-file notice banner
+                                if (!dismissedStatusBanner && (wordDoc.isLimitedPreview || wordDoc.statusMessage != null || pageLayout.columnCount > 1)) {
+                                    item(key = "__status_banner__", contentType = "banner") {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isDarkReader) Color(0xFF3B2F12) else Color(0xFFFFFBEB),
+                                            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.5f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 10.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                val bannerText = buildList {
+                                                    if (wordDoc.isLimitedPreview) add("Limited preview for legacy .doc file")
+                                                    if (pageLayout.columnCount > 1) add("${pageLayout.columnCount}-column layout (shown in reading flow)")
+                                                    wordDoc.statusMessage?.let { if (it.isNotBlank()) add(it) }
+                                                }.joinToString(" • ")
+                                                Text(
+                                                    text = bannerText,
+                                                    fontSize = 11.5.sp,
+                                                    color = if (isDarkReader) Color(0xFFFDE68A) else Color(0xFF92400E),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                IconButton(
+                                                    onClick = { dismissedStatusBanner = true },
+                                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Close,
+                                                        contentDescription = "Dismiss notice",
+                                                        tint = if (isDarkReader) Color(0xFFFDE68A) else Color(0xFF92400E),
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             itemsIndexed(
                                 items = wordDoc.paragraphs,
                                 key = { index, _ -> index },
@@ -1314,6 +1852,8 @@ fun WordViewerScreen(
                                         para.isPageBreak -> "page_break"
                                         para.mediaElements.isNotEmpty() -> "media"
                                         para.isHeading -> "heading"
+                                        para.isHeaderOrFooter -> "header_footer"
+                                        para.isFootnoteOrEndnote -> "note"
                                         else -> "para"
                                     }
                                 }
@@ -1323,48 +1863,121 @@ fun WordViewerScreen(
                                 } else {
                                     (4.dp * committedScale).coerceIn(2.dp, 10.dp)
                                 }
-                                val hasTableOnly = para.mediaElements.any { it is com.example.reader.WordMediaElement.TableBlock }
-                                val effectiveFontSize = if (para.isHeading) currentHeadingFontSize else currentFontSize
-                                val effectiveLineHeight = if (para.isHeading) currentHeadingLineHeight else currentLineHeight
-                                val effectiveColor = if (para.isHeading) BrandPrimary else TextPrimary
+                                val hasTableOnly = para.mediaElements.any { it is WordMediaElement.TableBlock }
+                                val headingScaleFactor = when (para.headingLevel) {
+                                    1 -> 1.48f
+                                    2 -> 1.30f
+                                    3 -> 1.18f
+                                    4 -> 1.09f
+                                    in 5..9 -> 1.02f
+                                    else -> 1f
+                                }
+                                val effectiveFontSize = when {
+                                    para.headingLevel > 0 -> (14f * headingScaleFactor * effectiveTextScale * committedScale).coerceIn(9f, 48f).sp
+                                    para.isHeading -> currentHeadingFontSize
+                                    para.isFootnoteOrEndnote || para.isHeaderOrFooter -> (11.5f * effectiveTextScale * committedScale).coerceIn(7f, 28f).sp
+                                    else -> currentFontSize
+                                }
+                                val effectiveLineHeight = (effectiveFontSize.value * para.lineSpacingMultiplier.coerceIn(1.0f, 2.5f) * 1.25f)
+                                    .coerceIn(11f, 72f).sp
+                                val effectiveColor = when {
+                                    para.isHeaderOrFooter || para.isFootnoteOrEndnote -> readerTheme.textSecondary
+                                    para.isHeading || para.headingLevel > 0 -> readerTheme.headingColor
+                                    else -> readerTheme.textPrimary
+                                }
                                 val isMatchPara = isSearchActive &&
-                                    para.text.isNotEmpty() &&
                                     DocumentSearchUtils.isSearchableQuery(searchQuery) &&
-                                    DocumentSearchUtils.containsMultilingual(para.text, searchQuery, assumeKrutiDev = isKrutiActive)
+                                    (
+                                        (para.text.isNotEmpty() && DocumentSearchUtils.containsMultilingual(para.text, searchQuery, assumeKrutiDev = isKrutiActive)) ||
+                                            para.mediaElements.any { it is WordMediaElement.TableBlock && tableContainsQuery(it, searchQuery, isKrutiActive) }
+                                        )
+                                val rawParaBg = para.bgArgb?.let { Color(it.toInt()) }
+                                val safeParaBg = if (rawParaBg != null && isDarkReader && rawParaBg.red > 0.85f && rawParaBg.green > 0.85f && rawParaBg.blue > 0.85f) {
+                                    readerTheme.paperSurface
+                                } else {
+                                    rawParaBg
+                                }
                                 val highlightColor = when {
-                                    longPressedParagraphIndex == index -> BrandPrimary.copy(alpha = 0.12f)
-                                    isSearchActive && searchMatchIndices.getOrNull(currentMatchPos) == index -> Color(0xFFFEF08A)
-                                    isMatchPara -> Color(0xFFFEF9C3)
-                                    para.bgArgb != null -> Color(para.bgArgb.toInt())
+                                    longPressedParagraphIndex == index -> BrandPrimary.copy(alpha = 0.14f)
+                                    isSearchActive && searchMatchIndices.getOrNull(currentMatchPos) == index -> readerTheme.searchActiveHighlight
+                                    isMatchPara -> readerTheme.searchHighlight
+                                    safeParaBg != null -> safeParaBg
+                                    para.isHeaderOrFooter && viewMode == WordViewMode.PAGE_LAYOUT -> readerTheme.tableHeaderBg.copy(alpha = 0.55f)
                                     else -> Color.Transparent
                                 }
                                 val topSpace = if (para.spaceBeforeDp > 0f) {
-                                    (para.spaceBeforeDp * committedScale).coerceIn(0f, 32f).dp
+                                    (para.spaceBeforeDp * committedScale).coerceIn(0f, 36f).dp
                                 } else paraPaddingVertical
                                 val bottomSpace = if (para.spaceAfterDp > 0f) {
-                                    (para.spaceAfterDp * committedScale).coerceIn(0f, 28f).dp
+                                    (para.spaceAfterDp * committedScale).coerceIn(0f, 32f).dp
                                 } else paraPaddingVertical
-                                val leftIndent = (para.indentLeftDp * committedScale).coerceIn(0f, 64f).dp
+                                val leftIndent = (para.indentLeftDp * committedScale).coerceIn(0f, 72f).dp
+                                val rightIndent = (para.indentRightDp * committedScale).coerceIn(0f, 72f).dp
+                                val borders = para.borders
+                                val paraBorderModifier = if (borders != null && borders.hasAny) {
+                                    Modifier.drawBehind {
+                                        borders.top?.let { b ->
+                                            val col = Color(b.colorArgb.toInt()).let { if (isDarkReader && isVeryDarkColor(it)) readerTheme.border else it }
+                                            drawLine(col, Offset(0f, 0f), Offset(size.width, 0f), b.widthDp.coerceIn(0.6f, 4f).dp.toPx())
+                                        }
+                                        borders.bottom?.let { b ->
+                                            val col = Color(b.colorArgb.toInt()).let { if (isDarkReader && isVeryDarkColor(it)) readerTheme.border else it }
+                                            drawLine(col, Offset(0f, size.height), Offset(size.width, size.height), b.widthDp.coerceIn(0.6f, 4f).dp.toPx())
+                                        }
+                                        borders.left?.let { b ->
+                                            val col = Color(b.colorArgb.toInt()).let { if (isDarkReader && isVeryDarkColor(it)) readerTheme.border else it }
+                                            drawLine(col, Offset(0f, 0f), Offset(0f, size.height), b.widthDp.coerceIn(0.6f, 4f).dp.toPx())
+                                        }
+                                        borders.right?.let { b ->
+                                            val col = Color(b.colorArgb.toInt()).let { if (isDarkReader && isVeryDarkColor(it)) readerTheme.border else it }
+                                            drawLine(col, Offset(size.width, 0f), Offset(size.width, size.height), b.widthDp.coerceIn(0.6f, 4f).dp.toPx())
+                                        }
+                                    }
+                                } else Modifier
                                 val paraModifier = if (highlightColor != Color.Transparent) {
                                     Modifier
                                         .fillMaxWidth()
-                                        .padding(start = leftIndent)
+                                        .padding(start = leftIndent, end = rightIndent)
                                         .background(highlightColor, RoundedCornerShape(6.dp))
-                                        .padding(start = 4.dp, end = 4.dp, top = topSpace, bottom = bottomSpace)
+                                        .then(paraBorderModifier)
+                                        .padding(start = 6.dp, end = 6.dp, top = topSpace, bottom = bottomSpace)
                                 } else {
                                     Modifier
                                         .fillMaxWidth()
-                                        .padding(start = leftIndent + 4.dp, end = 4.dp, top = topSpace, bottom = bottomSpace)
+                                        .padding(start = leftIndent, end = rightIndent)
+                                        .then(paraBorderModifier)
+                                        .padding(start = 4.dp, end = 4.dp, top = topSpace, bottom = bottomSpace)
+                                }
+
+                                val paraLayoutDir = if (para.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+                                val paraTextDir = if (para.isRtl) TextDirection.Rtl else TextDirection.Content
+                                val textIndent = when {
+                                    para.firstLineIndentDp > 0.5f -> TextIndent(firstLine = (para.firstLineIndentDp * committedScale).coerceIn(0f, 48f).sp)
+                                    para.firstLineIndentDp < -0.5f -> TextIndent(
+                                        firstLine = 0.sp,
+                                        restLine = (abs(para.firstLineIndentDp) * committedScale).coerceIn(0f, 48f).sp
+                                    )
+                                    else -> TextIndent.None
                                 }
 
                                 Column(modifier = Modifier.fillMaxWidth()) {
-                                    // Render inline/anchored images, AutoShapes, charts, tables & page breaks as-is
+                                    // Render inline/anchored/VML images, AutoShapes, charts, tables & page breaks
                                     para.mediaElements.forEach { media ->
                                         WordMediaElementView(
                                             element = media,
                                             scale = committedScale,
                                             selectedFontOverride = selectedFontOverride,
-                                            modifier = if (media is com.example.reader.WordMediaElement.TableBlock && isMatchPara) {
+                                            textColor = readerTheme.textPrimary,
+                                            secondaryTextColor = readerTheme.textSecondary,
+                                            surfaceBg = readerTheme.paperSurface,
+                                            headerBg = readerTheme.tableHeaderBg,
+                                            linkColor = readerTheme.linkColor,
+                                            isDarkTheme = isDarkReader,
+                                            searchQuery = if (isSearchActive) searchQuery else "",
+                                            isKrutiActive = isKrutiActive,
+                                            searchHighlightColor = readerTheme.searchActiveHighlight,
+                                            onHyperlinkClick = openHyperlink,
+                                            modifier = if (media is WordMediaElement.TableBlock && isMatchPara) {
                                                 Modifier.background(highlightColor, RoundedCornerShape(4.dp))
                                             } else Modifier
                                         )
@@ -1373,121 +1986,180 @@ fun WordViewerScreen(
                                     // Render text paragraph (skip flattened duplicate text when already shown inside TableBlock)
                                     if (!hasTableOnly && para.text.isNotEmpty()) {
                                         val textAlign = para.align.toTextAlign()
-                                        if (para.runs.isNotEmpty()) {
-                                            val annotated = remember(para, selectedFontOverride, isSearchActive, searchQuery, isMatchPara, isKrutiActive, committedScale) {
-                                                buildAnnotatedString {
-                                                    for (run in para.runs) {
-                                                        val runFont = selectedFontOverride ?: run.detectedFont
-                                                        val runWeight = if (para.isHeading || run.isBold) FontWeight.Bold else FontWeight.Normal
-                                                        val runStyle = if (run.isItalic) FontStyle.Italic else FontStyle.Normal
-                                                        val runColor = run.textColorArgb?.let { Color(it.toInt()) } ?: Color.Unspecified
-                                                        val runBg = run.highlightArgb?.let { Color(it.toInt()) } ?: Color.Unspecified
-                                                        val runDec = when {
-                                                            run.isUnderline && run.isStrike -> TextDecoration.combine(
-                                                                listOf(TextDecoration.Underline, TextDecoration.LineThrough)
-                                                            )
-                                                            run.isUnderline -> TextDecoration.Underline
-                                                            run.isStrike -> TextDecoration.LineThrough
-                                                            else -> TextDecoration.None
-                                                        }
-                                                        val runSize = run.fontSizePt?.let { (it * committedScale).coerceIn(7f, 44f).sp }
-                                                            ?: androidx.compose.ui.unit.TextUnit.Unspecified
-                                                        withStyle(
-                                                            SpanStyle(
-                                                                fontFamily = runFont.fontFamily,
-                                                                fontWeight = runWeight,
-                                                                fontStyle = runStyle,
-                                                                color = runColor,
-                                                                background = runBg,
-                                                                textDecoration = runDec,
-                                                                fontSize = runSize
-                                                            )
-                                                        ) {
-                                                            append(run.text)
-                                                        }
-                                                    }
-                                                    if (isMatchPara && isSearchActive) {
-                                                        val fullText = toAnnotatedString().text
-                                                        var pos = 0
-                                                        while (pos < fullText.length) {
-                                                            val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
-                                                                haystack = fullText,
-                                                                needle = searchQuery,
-                                                                startIndex = pos,
-                                                                assumeKrutiDev = isKrutiActive
-                                                            )
-                                                            if (mStart < 0 || mLen <= 0) break
-                                                            val mEnd = (mStart + mLen).coerceAtMost(fullText.length)
-                                                            addStyle(
-                                                                SpanStyle(background = Color(0xFFFDE047)),
-                                                                start = mStart,
-                                                                end = mEnd
-                                                            )
-                                                            pos = mEnd.coerceAtLeast(pos + 1)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            Text(
-                                                text = annotated,
-                                                fontSize = effectiveFontSize,
-                                                color = if (para.isHeaderOrFooter) TextSecondary else effectiveColor,
-                                                lineHeight = effectiveLineHeight,
-                                                textAlign = textAlign,
-                                                modifier = paraModifier
-                                            )
-                                        } else {
-                                            val paraFont = selectedFontOverride ?: para.detectedFont
-                                            if (isMatchPara && isSearchActive) {
-                                                val highlighted = remember(para.text, searchQuery, isKrutiActive) {
+                                        val baseTextStyle = TextStyle(
+                                            textDirection = paraTextDir,
+                                            textIndent = textIndent
+                                        )
+                                        CompositionLocalProvider(LocalLayoutDirection provides paraLayoutDir) {
+                                            if (para.runs.isNotEmpty()) {
+                                                val annotated = remember(para, selectedFontOverride, isSearchActive, searchQuery, isMatchPara, isKrutiActive, committedScale, effectiveTextScale, readerTheme) {
                                                     buildAnnotatedString {
-                                                        append(para.text)
-                                                        var pos = 0
-                                                        while (pos < para.text.length) {
-                                                            val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
-                                                                haystack = para.text,
-                                                                needle = searchQuery,
-                                                                startIndex = pos,
-                                                                assumeKrutiDev = isKrutiActive
-                                                            )
-                                                            if (mStart < 0 || mLen <= 0) break
-                                                            val mEnd = (mStart + mLen).coerceAtMost(para.text.length)
-                                                            addStyle(
-                                                                SpanStyle(background = Color(0xFFFDE047)),
-                                                                start = mStart,
-                                                                end = mEnd
-                                                            )
-                                                            pos = mEnd.coerceAtLeast(pos + 1)
+                                                        withStyle(ParagraphStyle(textIndent = textIndent, textDirection = paraTextDir)) {
+                                                            for (run in para.runs) {
+                                                                val style = buildWordRunSpanStyle(
+                                                                    run = run,
+                                                                    selectedFontOverride = selectedFontOverride,
+                                                                    scale = effectiveTextScale * committedScale,
+                                                                    isHeadingOrBold = para.isHeading || para.headingLevel > 0 || run.isBold,
+                                                                    defaultColor = effectiveColor,
+                                                                    linkColor = readerTheme.linkColor,
+                                                                    isDarkTheme = isDarkReader
+                                                                )
+                                                                val display = formatRunDisplayText(run)
+                                                                val url = run.hyperlinkUrl
+                                                                if (!url.isNullOrBlank()) {
+                                                                    withLink(
+                                                                        LinkAnnotation.Clickable(
+                                                                            tag = url,
+                                                                            styles = TextLinkStyles(style = style)
+                                                                        ) {
+                                                                            openHyperlink(url)
+                                                                        }
+                                                                    ) {
+                                                                        append(display)
+                                                                    }
+                                                                } else {
+                                                                    withStyle(style) {
+                                                                        append(display)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if (isMatchPara && isSearchActive) {
+                                                            val fullText = toAnnotatedString().text
+                                                            var pos = 0
+                                                            while (pos < fullText.length) {
+                                                                val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
+                                                                    haystack = fullText,
+                                                                    needle = searchQuery,
+                                                                    startIndex = pos,
+                                                                    assumeKrutiDev = isKrutiActive
+                                                                )
+                                                                if (mStart < 0 || mLen <= 0) break
+                                                                val mEnd = (mStart + mLen).coerceAtMost(fullText.length)
+                                                                addStyle(
+                                                                    SpanStyle(background = readerTheme.searchActiveHighlight),
+                                                                    start = mStart,
+                                                                    end = mEnd
+                                                                )
+                                                                pos = mEnd.coerceAtLeast(pos + 1)
+                                                            }
                                                         }
                                                     }
                                                 }
                                                 Text(
-                                                    text = highlighted,
-                                                    fontFamily = paraFont.fontFamily,
+                                                    text = annotated,
                                                     fontSize = effectiveFontSize,
-                                                    fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
-                                                    color = if (para.isHeaderOrFooter) TextSecondary else effectiveColor,
+                                                    color = effectiveColor,
                                                     lineHeight = effectiveLineHeight,
                                                     textAlign = textAlign,
+                                                    style = baseTextStyle,
                                                     modifier = paraModifier
                                                 )
                                             } else {
-                                                Text(
-                                                    text = para.text,
-                                                    fontFamily = paraFont.fontFamily,
-                                                    fontSize = effectiveFontSize,
-                                                    fontWeight = if (para.isHeading || para.isBold) FontWeight.Bold else FontWeight.Normal,
-                                                    color = if (para.isHeaderOrFooter) TextSecondary else effectiveColor,
-                                                    lineHeight = effectiveLineHeight,
-                                                    textAlign = textAlign,
-                                                    modifier = paraModifier
-                                                )
+                                                val paraFont = selectedFontOverride ?: para.detectedFont
+                                                if (isMatchPara && isSearchActive) {
+                                                    val highlighted = remember(para.text, searchQuery, isKrutiActive, readerTheme) {
+                                                        buildAnnotatedString {
+                                                            append(para.text)
+                                                            var pos = 0
+                                                            while (pos < para.text.length) {
+                                                                val (mStart, mLen) = DocumentSearchUtils.indexOfMultilingual(
+                                                                    haystack = para.text,
+                                                                    needle = searchQuery,
+                                                                    startIndex = pos,
+                                                                    assumeKrutiDev = isKrutiActive
+                                                                )
+                                                                if (mStart < 0 || mLen <= 0) break
+                                                                val mEnd = (mStart + mLen).coerceAtMost(para.text.length)
+                                                                addStyle(
+                                                                    SpanStyle(background = readerTheme.searchActiveHighlight),
+                                                                    start = mStart,
+                                                                    end = mEnd
+                                                                )
+                                                                pos = mEnd.coerceAtLeast(pos + 1)
+                                                            }
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = highlighted,
+                                                        fontFamily = paraFont.fontFamily,
+                                                        fontSize = effectiveFontSize,
+                                                        fontWeight = if (para.isHeading || para.headingLevel > 0 || para.isBold) FontWeight.Bold else FontWeight.Normal,
+                                                        color = effectiveColor,
+                                                        lineHeight = effectiveLineHeight,
+                                                        textAlign = textAlign,
+                                                        style = baseTextStyle,
+                                                        modifier = paraModifier
+                                                    )
+                                                } else {
+                                                    Text(
+                                                        text = para.text,
+                                                        fontFamily = paraFont.fontFamily,
+                                                        fontSize = effectiveFontSize,
+                                                        fontWeight = if (para.isHeading || para.headingLevel > 0 || para.isBold) FontWeight.Bold else FontWeight.Normal,
+                                                        color = effectiveColor,
+                                                        lineHeight = effectiveLineHeight,
+                                                        textAlign = textAlign,
+                                                        style = baseTextStyle,
+                                                        modifier = paraModifier
+                                                    )
+                                                }
                                             }
                                         }
                                     }
 
-                                    // Explicit horizontal bottom paragraph border rule
-                                    if (para.borderBottomArgb != null) {
+                                    // Inline comment cards when comments toggle is enabled
+                                    if (showComments && para.commentIds.isNotEmpty()) {
+                                        para.commentIds.mapNotNull { commentMap[it] }.forEach { comment ->
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (isDarkReader) Color(0xFF332911) else Color(0xFFFEF3C7),
+                                                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f)),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(start = leftIndent + 8.dp, end = 8.dp, bottom = 6.dp)
+                                            ) {
+                                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Comment,
+                                                            contentDescription = "Comment",
+                                                            tint = Color(0xFFD97706),
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                        Text(
+                                                            text = comment.author.ifBlank { "Reviewer" },
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (isDarkReader) Color(0xFFFDE68A) else Color(0xFF92400E)
+                                                        )
+                                                        if (comment.date.isNotBlank()) {
+                                                            Text(
+                                                                text = comment.date.take(10),
+                                                                fontSize = 10.sp,
+                                                                color = if (isDarkReader) Color(0xFFFCD34D) else Color(0xFFB45309)
+                                                            )
+                                                        }
+                                                    }
+                                                    if (comment.text.isNotBlank()) {
+                                                        Text(
+                                                            text = comment.text,
+                                                            fontSize = 11.5.sp,
+                                                            color = if (isDarkReader) Color(0xFFFEF3C7) else Color(0xFF78350F),
+                                                            modifier = Modifier.padding(top = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Explicit horizontal bottom paragraph border rule (fallback when full borders object is absent)
+                                    if (para.borders?.bottom == null && para.borderBottomArgb != null) {
                                         HorizontalDivider(
                                             color = Color(para.borderBottomArgb.toInt()),
                                             thickness = 1.dp,
@@ -1495,6 +2167,7 @@ fun WordViewerScreen(
                                         )
                                     }
                                 }
+                            }
                             }
                             }
                         }
@@ -1534,6 +2207,7 @@ fun WordViewerScreen(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                             )
                         }
+                    }
                     }
                 }
             }
@@ -1714,3 +2388,27 @@ private fun openWordInExternalApp(context: Context, entity: PdfEntity) {
         Toast.makeText(context, "Unable to open external app: ${e.message}", Toast.LENGTH_SHORT).show()
     }
 }
+
+private fun tableContainsQuery(
+    table: WordMediaElement.TableBlock,
+    query: String,
+    isKrutiActive: Boolean
+): Boolean {
+    for (row in table.rows) {
+        for (cell in row.cells) {
+            if (cell.vMergeContinue) continue
+            for (p in cell.paragraphs) {
+                if (p.text.isNotEmpty() && DocumentSearchUtils.containsMultilingual(p.text, query, assumeKrutiDev = isKrutiActive)) {
+                    return true
+                }
+                for (media in p.mediaElements) {
+                    if (media is WordMediaElement.TableBlock && tableContainsQuery(media, query, isKrutiActive)) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+

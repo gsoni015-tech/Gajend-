@@ -1332,7 +1332,12 @@ fun PdfViewerScreen(
                     Text(wordProgressMessage, fontSize = 13.sp)
                 }
             },
-            confirmButton = {}
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { viewModel.cancelPdfToWord() }) {
+                    Text("Cancel", color = BrandCrimson)
+                }
+            }
         )
     }
 

@@ -69,8 +69,16 @@ object PdfOcrEngine {
         bitmap: Bitmap,
         languageMode: OcrLanguageMode = OcrLanguageMode.HINDI_AND_ENGLISH
     ): String {
-        val (text, _) = recognizeBitmapWithResult(bitmap, languageMode)
+        val (text, _) = recognizeBitmapStructured(bitmap, languageMode)
         return text
+    }
+
+    suspend fun recognizeBitmapStructured(
+        bitmap: Bitmap,
+        languageMode: OcrLanguageMode = OcrLanguageMode.HINDI_AND_ENGLISH
+    ): Pair<String, Text?> {
+        val (text, mlResult, _) = recognizeBitmapWithResult(bitmap, languageMode)
+        return text to mlResult
     }
 
     private suspend fun recognizeBitmapWithResult(
