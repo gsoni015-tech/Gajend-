@@ -7,7 +7,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -254,41 +253,68 @@ internal fun EditablePdfPageCard(
                     currentActiveTool == EditorToolMode.DRAW || currentActiveTool == EditorToolMode.HIGHLIGHT
                 ) {
                     if (currentActiveTool == EditorToolMode.DRAW || currentActiveTool == EditorToolMode.HIGHLIGHT) {
-                        detectDragGestures(
-                            onDragStart = { offset ->
-                                onActivatePage(pageIndex)
-                                onSelectAnnotation(null)
-                                val pt = DrawingPoint(
-                                    x = (offset.x / size.width).coerceIn(0f, 1f),
-                                    y = (offset.y / size.height).coerceIn(0f, 1f)
-                                )
-                                livePoints = listOf(pt)
-                            },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                val pt = DrawingPoint(
-                                    x = (change.position.x / size.width).coerceIn(0f, 1f),
-                                    y = (change.position.y / size.height).coerceIn(0f, 1f)
-                                )
-                                livePoints = livePoints + pt
-                            },
-                            onDragEnd = {
-                                if (livePoints.size >= 2) {
-                                    val isHighlight = currentActiveTool == EditorToolMode.HIGHLIGHT
-                                    val stroke = DrawingStroke(
-                                        points = livePoints,
-                                        color = if (isHighlight) currentHighlightColor else currentSelectedColor,
-                                        strokeWidth = if (isHighlight) currentStrokeWidth * 3f else currentStrokeWidth,
-                                        isHighlighter = isHighlight
-                                    )
-                                    onCommitStroke(pageIndex, stroke)
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            val w = size.width.toFloat().coerceAtLeast(1f)
+                            val h = size.height.toFloat().coerceAtLeast(1f)
+                            onActivatePage(pageIndex)
+                            onSelectAnnotation(null)
+                            val startPt = DrawingPoint(
+                                x = (down.position.x / w).coerceIn(0f, 1f),
+                                y = (down.position.y / h).coerceIn(0f, 1f)
+                            )
+                            var points = mutableListOf(startPt)
+                            livePoints = points.toList()
+                            var canceledForMultiTouch = false
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) {
+                                    break
                                 }
-                                livePoints = emptyList()
-                            },
-                            onDragCancel = {
-                                livePoints = emptyList()
+                                if (pressed.size >= 2) {
+                                    canceledForMultiTouch = true
+                                    break
+                                }
+                                val change = pressed.first()
+                                change.consume()
+                                val nextPt = DrawingPoint(
+                                    x = (change.position.x / w).coerceIn(0f, 1f),
+                                    y = (change.position.y / h).coerceIn(0f, 1f)
+                                )
+                                val prev = points.last()
+                                val dx = nextPt.x - prev.x
+                                val dy = nextPt.y - prev.y
+                                if (dx * dx + dy * dy >= 0.000004f) {
+                                    points.add(nextPt)
+                                    livePoints = points.toList()
+                                }
                             }
-                        )
+
+                            if (!canceledForMultiTouch && points.isNotEmpty()) {
+                                // Ensure single-tap dot strokes still persist as a valid 2-point stroke
+                                if (points.size == 1) {
+                                    val p = points.first()
+                                    points.add(
+                                        DrawingPoint(
+                                            x = (p.x + 0.002f).coerceIn(0f, 1f),
+                                            y = p.y
+                                        )
+                                    )
+                                }
+                                val isHighlight = currentActiveTool == EditorToolMode.HIGHLIGHT
+                                val stroke = DrawingStroke(
+                                    points = points.toList(),
+                                    color = if (isHighlight) currentHighlightColor else currentSelectedColor,
+                                    strokeWidth = if (isHighlight) currentStrokeWidth * 3f else currentStrokeWidth,
+                                    isHighlighter = isHighlight
+                                )
+                                onCommitStroke(pageIndex, stroke)
+                            }
+                            livePoints = emptyList()
+                        }
                     }
                 }
         ) {
@@ -719,47 +745,58 @@ internal fun DraggableTextAnnotationOverlay(
         val actionPill: @Composable () -> Unit = {
             Surface(
                 color = BrandPrimary,
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(12.dp),
                 shadowElevation = 3.dp,
-                modifier = Modifier.height(23.dp)
+                modifier = Modifier.height(32.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    modifier = Modifier.padding(horizontal = 6.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.OpenWith,
                         contentDescription = "Drag to move",
                         tint = Color.White,
-                        modifier = Modifier.size(12.dp)
+                        modifier = Modifier.size(13.dp)
                     )
                     Text(
                         text = "Move",
                         color = Color.White,
-                        fontSize = 9.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Medium
                     )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Icon(
-                        imageVector = Icons.Default.Edit,
-                        contentDescription = "Edit text",
-                        tint = Color.White,
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(16.dp)
+                            .size(width = 30.dp, height = 30.dp)
+                            .clip(CircleShape)
                             .clickable(onClick = onEditClick)
                             .testTag("editor_text_box_edit_button")
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = "Delete text",
-                        tint = Color(0xFFFEE2E2),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Edit text",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(16.dp)
+                            .size(width = 30.dp, height = 30.dp)
+                            .clip(CircleShape)
                             .clickable(onClick = onDeleteClick)
                             .testTag("editor_text_box_delete_button")
-                    )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "Delete text",
+                            tint = Color(0xFFFEE2E2),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1372,6 +1409,12 @@ internal fun TextAnnotationDialog(
                     val trimmed = annotationText.trim()
                     if (trimmed.isNotEmpty()) {
                         onSave(trimmed, textColor, fontSizePt, boxBackground, isBold, selectedFontId)
+                    } else {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Please enter some text first",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),

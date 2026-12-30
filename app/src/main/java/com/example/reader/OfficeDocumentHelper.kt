@@ -44,7 +44,11 @@ data class WordParagraph(
     val borderBottomArgb: Long? = null,
     val mediaElements: List<WordMediaElement> = emptyList(),
     val isPageBreak: Boolean = false,
-    val isHeaderOrFooter: Boolean = false
+    val isHeaderOrFooter: Boolean = false,
+    val indentLeftDp: Float = 0f,
+    val spaceBeforeDp: Float = 0f,
+    val spaceAfterDp: Float = 0f,
+    val listPrefix: String? = null
 )
 
 data class WordDocument(

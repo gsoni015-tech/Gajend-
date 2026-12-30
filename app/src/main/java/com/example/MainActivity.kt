@@ -411,7 +411,27 @@ fun MainAppContent(
                             viewModel = viewModel,
                             onBack = { currentScreen = AppScreen.Main },
                             onNavigateToEdit = { entity ->
-                                currentScreen = AppScreen.Editor(File(entity.path))
+                                val resolved = resolveReadablePdfFile(context, entity)
+                                if (resolved != null && resolved.exists() && resolved.length() > 0L) {
+                                    currentScreen = AppScreen.Editor(resolved)
+                                } else {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Unable to open this PDF for editing",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            onOpenDocumentFile = { file ->
+                                val outEntity = PdfEntity(
+                                    path = file.absolutePath,
+                                    title = file.name,
+                                    uriString = Uri.fromFile(file).toString(),
+                                    sizeBytes = file.length(),
+                                    lastModifiedTimestamp = file.lastModified(),
+                                    folderName = "Converted Word"
+                                )
+                                checkAndOpenDocument(outEntity)
                             },
                             initialPage = screen.initialPage
                         )
@@ -450,7 +470,16 @@ fun MainAppContent(
                             viewModel = viewModel,
                             onBack = { currentScreen = AppScreen.Main },
                             onNavigateToEdit = { entity ->
-                                currentScreen = AppScreen.Editor(File(entity.path))
+                                val resolved = resolveReadablePdfFile(context, entity)
+                                if (resolved != null && resolved.exists() && resolved.length() > 0L) {
+                                    currentScreen = AppScreen.Editor(resolved)
+                                } else {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Unable to open this PDF for editing",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             },
                             onOpenDocumentFile = { file ->
                                 val outEntity = PdfEntity(

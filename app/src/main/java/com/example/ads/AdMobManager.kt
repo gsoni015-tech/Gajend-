@@ -653,6 +653,14 @@ object AdMobManager {
         showOpenDocumentInterstitial(activity, onComplete)
     }
 
+    /**
+     * Displays a preloaded AdMob Interstitial when the user taps an option in the Tools menu,
+     * respecting the 30-second cooldown and always invoking [onComplete] safely.
+     */
+    fun showToolOptionInterstitial(activity: Activity?, onComplete: () -> Unit) {
+        showOpenDocumentInterstitial(activity, onComplete)
+    }
+
     fun cancelPendingRewardedAd() {
         clearPendingRewardedTimeout()
         val pending = pendingRewardedRequest

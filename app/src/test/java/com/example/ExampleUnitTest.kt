@@ -1874,6 +1874,202 @@ class ExampleUnitTest {
     assertTrue(opts.ocrFallbackForScannedPages)
     assertTrue(opts.convertKrutiDevToUnicode)
   }
+
+  @Test
+  fun pdfToWord_reflowMergesWrappedLinesAndInterleavesInlineImages() {
+    val fakeImg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+    val chunks = listOf(
+      // Line 1 of a wrapped body paragraph (fills right side, does not end sentence)
+      com.example.pdf.word.PdfExtractedChunk("This is the first line of a flowing Word paragraph that wraps naturally", x = 40f, y = 40f, width = 480f, height = 11f, fontSizePt = 11f),
+      // Line 2 directly beneath with tight leading -> must merge into SAME <w:p>
+      com.example.pdf.word.PdfExtractedChunk("onto the second line seamlessly when edited.", x = 40f, y = 55f, width = 260f, height = 11f, fontSizePt = 11f),
+      // Bullet list item after image
+      com.example.pdf.word.PdfExtractedChunk("•", x = 40f, y = 210f, width = 8f, height = 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("First key point", x = 54f, y = 210f, width = 95f, height = 11f, fontSizePt = 11f),
+      // Underlined & linked text line
+      com.example.pdf.word.PdfExtractedChunk("Visit Portal", x = 40f, y = 236f, width = 76f, height = 11f, fontSizePt = 11f, colorRgbHex = "1D4ED8")
+    )
+    val lines = listOf(
+      // Underline directly below "Visit Portal"
+      com.example.pdf.word.PdfGraphicLine(x1 = 40f, y1 = 248f, x2 = 116f, y2 = 248f, strokeRgbHex = "1D4ED8", lineWidthPt = 0.75f)
+    )
+    val images = listOf(
+      com.example.pdf.word.PdfPositionedImage(
+        mediaBytes = fakeImg,
+        extension = "jpg",
+        widthPx = 300,
+        heightPx = 120,
+        x = 120f,
+        y = 82f,
+        widthPt = 240f,
+        heightPt = 96f,
+        name = "Inline_Logo"
+      )
+    )
+    val links = listOf(
+      com.example.pdf.word.PdfLinkRect(x = 38f, y = 234f, width = 82f, height = 15f, url = "https://example.org")
+    )
+
+    val analyzed = com.example.pdf.word.PdfWordLayoutAnalyzer.analyzePageChunks(
+      chunks = chunks,
+      pageWidthPt = 595f,
+      pageHeightPt = 842f,
+      printableWidthPt = 527f,
+      graphicLines = lines,
+      positionedImages = images,
+      linkRects = links
+    )
+
+    // Expected order: [Merged Paragraph, Inline Image, Bullet Paragraph, Hyperlink Paragraph]
+    assertEquals(4, analyzed.elements.size)
+    assertEquals(1, analyzed.imagesPlaced)
+
+    val mergedPara = analyzed.elements[0] as com.example.pdf.word.DocxBodyElement.Paragraph
+    val mergedText = mergedPara.runs.joinToString("") { it.text }
+    assertTrue(mergedText.contains("wraps naturally onto the second line"))
+
+    val inlineImg = analyzed.elements[1] as com.example.pdf.word.DocxBodyElement.Image
+    assertEquals("Inline_Logo", inlineImg.name)
+
+    val bulletPara = analyzed.elements[2] as com.example.pdf.word.DocxBodyElement.Paragraph
+    assertEquals(com.example.pdf.word.DocxListType.BULLET, bulletPara.listType)
+    assertFalse(bulletPara.runs.joinToString("") { it.text }.startsWith("•"))
+
+    val linkPara = analyzed.elements[3] as com.example.pdf.word.DocxBodyElement.Paragraph
+    assertTrue(linkPara.runs.first().isUnderline)
+    assertEquals("https://example.org", linkPara.runs.first().hyperlinkUrl)
+  }
+
+  @Test
+  fun pdfToWord_gridlineTableDetector_handlesEmptyCellsShadingAndBorders() {
+    val gridLines = listOf(
+      // Horizontal gridlines (3 rows -> 4 lines)
+      com.example.pdf.word.PdfGraphicLine(40f, 100f, 440f, 100f, "334155", 0.75f),
+      com.example.pdf.word.PdfGraphicLine(40f, 128f, 440f, 128f, "334155", 0.75f),
+      com.example.pdf.word.PdfGraphicLine(40f, 156f, 440f, 156f, "334155", 0.75f),
+      com.example.pdf.word.PdfGraphicLine(40f, 184f, 440f, 184f, "334155", 0.75f),
+      // Vertical gridlines (3 cols -> 4 lines)
+      com.example.pdf.word.PdfGraphicLine(40f, 100f, 40f, 184f, "334155", 0.75f),
+      com.example.pdf.word.PdfGraphicLine(180f, 100f, 180f, 184f, "334155", 0.75f),
+      com.example.pdf.word.PdfGraphicLine(310f, 100f, 310f, 184f, "334155", 0.75f),
+      com.example.pdf.word.PdfGraphicLine(440f, 100f, 440f, 184f, "334155", 0.75f)
+    )
+    val headerFill = listOf(
+      com.example.pdf.word.PdfGraphicRect(40f, 100f, 400f, 28f, "DBEAFE")
+    )
+    val chunks = listOf(
+      com.example.pdf.word.PdfExtractedChunk("Item", 50f, 108f, 32f, 11f, fontSizePt = 11f, isBold = true),
+      com.example.pdf.word.PdfExtractedChunk("Note", 190f, 108f, 32f, 11f, fontSizePt = 11f, isBold = true),
+      com.example.pdf.word.PdfExtractedChunk("Total", 320f, 108f, 36f, 11f, fontSizePt = 11f, isBold = true),
+      // Row 1 has intentionally EMPTY middle cell ("Note")
+      com.example.pdf.word.PdfExtractedChunk("Paper", 50f, 136f, 40f, 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("250", 350f, 136f, 25f, 11f, fontSizePt = 11f),
+      // Row 2
+      com.example.pdf.word.PdfExtractedChunk("Ink", 50f, 164f, 24f, 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("Refill", 190f, 164f, 34f, 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("400", 350f, 164f, 25f, 11f, fontSizePt = 11f)
+    )
+
+    val analyzed = com.example.pdf.word.PdfWordLayoutAnalyzer.analyzePageChunks(
+      chunks = chunks,
+      pageWidthPt = 595f,
+      pageHeightPt = 842f,
+      printableWidthPt = 527f,
+      graphicRects = headerFill,
+      graphicLines = gridLines,
+      detectTables = true
+    )
+
+    assertEquals(1, analyzed.tablesDetected)
+    val table = analyzed.elements.filterIsInstance<com.example.pdf.word.DocxBodyElement.Table>().single()
+    assertEquals(3, table.rows.size)
+    assertEquals(3, table.colWidthsTwips.size)
+    assertEquals("DBEAFE", table.rows[0].cells[0].bgRgbHex)
+    // Middle cell in row 1 must stay EMPTY, and "250" must stay in column 2!
+    assertTrue(table.rows[1].cells[1].paragraphs.first().runs.isEmpty())
+    assertEquals("250", table.rows[1].cells[2].paragraphs.first().runs.joinToString("") { it.text }.trim())
+    assertEquals(com.example.pdf.word.DocxAlign.RIGHT, table.rows[1].cells[2].paragraphs.first().align)
+    assertNotNull(table.rows[1].cells[0].borders?.top)
+  }
+
+  @Test
+  fun pdfToWord_fullOoxmlPackage_includesNumberingThemeFontTableLinksAndListsRoundTrip() {
+    val spec = com.example.pdf.word.DocxDocumentSpec(
+      title = "Full OOXML Test",
+      elements = listOf(
+        com.example.pdf.word.DocxBodyElement.Paragraph(
+          runs = listOf(com.example.pdf.word.DocxRunSpec("Bullet One")),
+          listType = com.example.pdf.word.DocxListType.BULLET,
+          listLevel = 0,
+          indentLeftTwips = 540,
+          firstLineIndentTwips = -270
+        ),
+        com.example.pdf.word.DocxBodyElement.Paragraph(
+          runs = listOf(com.example.pdf.word.DocxRunSpec("Step One")),
+          listType = com.example.pdf.word.DocxListType.NUMBERED,
+          listLevel = 0,
+          indentLeftTwips = 540,
+          firstLineIndentTwips = -270
+        ),
+        com.example.pdf.word.DocxBodyElement.Paragraph(
+          runs = listOf(
+            com.example.pdf.word.DocxRunSpec(
+              text = "Open Website",
+              hyperlinkUrl = "https://example.com/docs"
+            )
+          )
+        ),
+        com.example.pdf.word.DocxBodyElement.SectionBreak(
+          nextSection = com.example.pdf.word.DocxPageSectionSpec(widthPt = 841.89f, heightPt = 595.28f)
+        ),
+        com.example.pdf.word.DocxBodyElement.Paragraph(
+          runs = listOf(com.example.pdf.word.DocxRunSpec("Landscape Page"))
+        )
+      ),
+      headerText = "Official Header"
+    )
+
+    val zipBytes = com.example.pdf.word.DocxXmlBuilder.buildDocxBytes(spec)
+    val entries = linkedMapOf<String, ByteArray>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(zipBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes()
+        zis.closeEntry()
+        entry = zis.nextEntry
+      }
+    }
+
+    assertTrue(entries.containsKey("word/numbering.xml"))
+    assertTrue(entries.containsKey("word/fontTable.xml"))
+    assertTrue(entries.containsKey("word/webSettings.xml"))
+    assertTrue(entries.containsKey("word/theme/theme1.xml"))
+    assertTrue(entries.containsKey("word/header1.xml"))
+    assertTrue(entries.containsKey("docProps/app.xml"))
+
+    val docXml = String(entries["word/document.xml"]!!, Charsets.UTF_8)
+    assertTrue(docXml.contains("w:orient=\"landscape\""))
+    assertTrue(docXml.contains("<w:hyperlink"))
+
+    val relsXml = String(entries["word/_rels/document.xml.rels"]!!, Charsets.UTF_8)
+    assertTrue(relsXml.contains("Target=\"https://example.com/docs\" TargetMode=\"External\""))
+
+    val styleInfo = com.example.reader.WordVisualParser.parseDocxRichStyles(
+      java.io.ByteArrayInputStream(entries["word/styles.xml"]!!)
+    )
+    val paras = com.example.reader.WordVisualParser.parseWordPart(
+      inputStream = java.io.ByteArrayInputStream(entries["word/document.xml"]!!),
+      partRels = emptyMap(),
+      styleInfo = styleInfo,
+      themeColors = com.example.reader.ExcelVisualParser.DEFAULT_THEME_COLORS,
+      loadZipBytes = { path -> entries[path] }
+    )
+
+    assertEquals("• ", paras[0].listPrefix)
+    assertTrue(paras[0].text.startsWith("• Bullet One"))
+    assertEquals("1. ", paras[1].listPrefix)
+    assertTrue(paras[1].text.startsWith("1. Step One"))
+    assertTrue(paras[2].runs.first().isUnderline)
+    assertEquals(0xFF1D4ED8L, paras[2].runs.first().textColorArgb)
+  }
 }
-
-

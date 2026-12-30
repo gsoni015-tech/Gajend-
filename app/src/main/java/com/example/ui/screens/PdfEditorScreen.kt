@@ -41,6 +41,8 @@ import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -48,6 +50,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -142,6 +145,7 @@ fun PdfEditorScreen(
     var pageCount by remember { mutableIntStateOf(0) }
     var currentPageIndex by remember { mutableIntStateOf(0) }
     var isLoadingDocument by remember { mutableStateOf(true) }
+    var loadErrorMessage by remember { mutableStateOf<String?>(null) }
 
     val listState = rememberLazyListState()
     val pageEditStates = remember { mutableStateMapOf<Int, PageEditState>() }
@@ -158,17 +162,32 @@ fun PdfEditorScreen(
 
     DisposableEffect(file.absolutePath) {
         isLoadingDocument = true
+        loadErrorMessage = null
+        pageCount = 0
         try {
-            val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            val pdfRenderer = PdfRenderer(descriptor)
-            val engine = PdfRenderEngine(pdfRenderer)
-            pfd = descriptor
-            renderer = pdfRenderer
-            renderEngine = engine
-            pageCount = pdfRenderer.pageCount
-            engine.prefetchSurroundingPages(0)
+            if (!file.exists() || !file.canRead() || file.length() <= 0L) {
+                loadErrorMessage = "This PDF file could not be found or read."
+            } else {
+                val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                val pdfRenderer = PdfRenderer(descriptor)
+                val engine = PdfRenderEngine(pdfRenderer)
+                pfd = descriptor
+                renderer = pdfRenderer
+                renderEngine = engine
+                pageCount = pdfRenderer.pageCount
+                if (pdfRenderer.pageCount <= 0) {
+                    loadErrorMessage = "This PDF has no editable pages."
+                } else {
+                    engine.prefetchSurroundingPages(0)
+                }
+            }
+        } catch (e: SecurityException) {
+            e.printStackTrace()
+            loadErrorMessage = "This PDF is password-protected or locked and cannot be edited."
         } catch (e: Exception) {
             e.printStackTrace()
+            loadErrorMessage = e.localizedMessage?.takeIf { it.isNotBlank() }
+                ?: "Unable to open this PDF for editing."
         } finally {
             isLoadingDocument = false
         }
@@ -358,7 +377,7 @@ fun PdfEditorScreen(
                                                 "Saved successfully: ${outFile.name}"
                                             }
                                             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                            viewModel.refreshDocuments(force = true)
+                                            viewModel.registerCreatedDocument(outFile, "Edited")
                                             if (activity != null) {
                                                 AdMobManager.showTaskCompletionInterstitial(activity) { onBack() }
                                             } else {
@@ -527,8 +546,31 @@ fun PdfEditorScreen(
             contentAlignment = Alignment.Center
         ) {
             val engine = renderEngine
-            if (isLoadingDocument || engine == null || pageCount <= 0) {
+            if (isLoadingDocument) {
                 CircularProgressIndicator(color = BrandPrimary)
+            } else if (engine == null || pageCount <= 0) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = loadErrorMessage ?: "Unable to open this PDF for editing.",
+                        color = TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center
+                    )
+                    Button(
+                        onClick = handleBack,
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                        modifier = Modifier.testTag("editor_error_back_button")
+                    ) {
+                        Text("Go Back")
+                    }
+                }
             } else {
                 SmoothZoomableBox(
                     modifier = Modifier.fillMaxSize(),

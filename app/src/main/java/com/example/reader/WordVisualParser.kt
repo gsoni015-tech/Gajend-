@@ -161,6 +161,7 @@ object WordVisualParser {
         val root = doc.documentElement ?: return emptyList()
         val body = findFirstChild(root, "body") ?: root
         val out = mutableListOf<WordParagraph>()
+        val listCounters = HashMap<Int, Int>()
         collectBodyChildren(
             container = body,
             partRels = partRels,
@@ -168,6 +169,7 @@ object WordVisualParser {
             themeColors = themeColors,
             loadZipBytes = loadZipBytes,
             isHeaderOrFooter = isHeaderOrFooter,
+            listCounters = listCounters,
             out = out
         )
         return out
@@ -180,6 +182,7 @@ object WordVisualParser {
         themeColors: List<Long>,
         loadZipBytes: (String) -> ByteArray?,
         isHeaderOrFooter: Boolean,
+        listCounters: MutableMap<Int, Int>,
         out: MutableList<WordParagraph>
     ) {
         for (child in directElementChildren(container)) {
@@ -192,7 +195,8 @@ object WordVisualParser {
                             styleInfo = styleInfo,
                             themeColors = themeColors,
                             loadZipBytes = loadZipBytes,
-                            isHeaderOrFooter = isHeaderOrFooter
+                            isHeaderOrFooter = isHeaderOrFooter,
+                            listCounters = listCounters
                         )
                     )
                 }
@@ -233,6 +237,7 @@ object WordVisualParser {
                             themeColors = themeColors,
                             loadZipBytes = loadZipBytes,
                             isHeaderOrFooter = isHeaderOrFooter,
+                            listCounters = listCounters,
                             out = out
                         )
                     }
@@ -247,11 +252,34 @@ object WordVisualParser {
         styleInfo: DocxRichStyleInfo,
         themeColors: List<Long>,
         loadZipBytes: (String) -> ByteArray?,
-        isHeaderOrFooter: Boolean
+        isHeaderOrFooter: Boolean,
+        listCounters: MutableMap<Int, Int> = HashMap()
     ): List<WordParagraph> {
         val emitted = mutableListOf<WordParagraph>()
         val pPr = findFirstChild(pEl, "pPr")
         val styleId = pPr?.let { findFirstChild(it, "pStyle") }?.let { attrLocal(it, "val") }?.takeIf { it.isNotBlank() }
+        val numPr = pPr?.let { findFirstChild(it, "numPr") }
+        val numId = numPr?.let { findFirstChild(it, "numId") }?.let { attrLocal(it, "val").toIntOrNull() }
+        val listLevel = numPr?.let { findFirstChild(it, "ilvl") }?.let { attrLocal(it, "val").toIntOrNull() } ?: 0
+        val listPrefix: String? = when (numId) {
+            1 -> when (listLevel) {
+                1 -> "○ "
+                2 -> "▪ "
+                else -> "• "
+            }
+            2 -> {
+                val next = (listCounters[numId] ?: 0) + 1
+                listCounters[numId] = next
+                "$next. "
+            }
+            else -> null
+        }
+        val indentLeftDp = pPr?.let { findFirstChild(it, "ind") }?.let { ind ->
+            attrLocal(ind, "left").toLongOrNull()?.let { twipsToDp(it).coerceIn(0f, 72f) }
+        } ?: if (listPrefix != null) (18f + listLevel * 12f) else 0f
+        val spacingEl = pPr?.let { findFirstChild(it, "spacing") }
+        val spaceBeforeDp = spacingEl?.let { attrLocal(it, "before").toLongOrNull()?.let { t -> twipsToDp(t).coerceIn(0f, 36f) } } ?: 0f
+        val spaceAfterDp = spacingEl?.let { attrLocal(it, "after").toLongOrNull()?.let { t -> twipsToDp(t).coerceIn(0f, 32f) } } ?: 0f
         val isHeading = styleId != null && (
             styleId in styleInfo.styleHeadings ||
                 styleId.contains("Heading", ignoreCase = true) ||
@@ -293,7 +321,12 @@ object WordVisualParser {
         val mediaItems = mutableListOf<WordMediaElement>()
         var hasPageBreak = false
 
-        fun processRunChildren(runContainer: Element, inheritedBold: Boolean, inheritedItalic: Boolean) {
+        fun processRunChildren(
+            runContainer: Element,
+            inheritedBold: Boolean,
+            inheritedItalic: Boolean,
+            insideHyperlink: Boolean = false
+        ) {
             for (child in directElementChildren(runContainer)) {
                 when (localName(child)) {
                     "r" -> {
@@ -308,13 +341,13 @@ object WordVisualParser {
                             rPr != null && findFirstChild(rPr, "i") != null -> hasToggleOn(rPr, "i")
                             else -> inheritedItalic
                         }
-                        val rUnderline = rPr?.let { findFirstChild(it, "u") }?.let { u ->
+                        val rUnderline = insideHyperlink || (rPr?.let { findFirstChild(it, "u") }?.let { u ->
                             val v = attrLocal(u, "val")
                             v != "none"
-                        } ?: false
+                        } ?: false)
                         val rStrike = rPr?.let { hasToggleOn(it, "strike") } == true
                         val rColor = rPr?.let { findFirstChild(it, "color") }?.let { resolveWordColor(it, themeColors) }
-                            ?: paraDefaultColor
+                            ?: if (insideHyperlink) 0xFF1D4ED8L else paraDefaultColor
                         val rHighlight = rPr?.let { findFirstChild(it, "highlight") }?.let {
                             mapWordHighlightColor(attrLocal(it, "val"))
                         } ?: rPr?.let { findFirstChild(it, "shd") }?.let { shd ->
@@ -409,11 +442,11 @@ object WordVisualParser {
                         }
                         flushRunText()
                     }
-                    "hyperlink" -> processRunChildren(child, inheritedBold, inheritedItalic)
-                    "ins", "smartTag" -> processRunChildren(child, inheritedBold, inheritedItalic)
+                    "hyperlink" -> processRunChildren(child, inheritedBold, inheritedItalic, insideHyperlink = true)
+                    "ins", "smartTag" -> processRunChildren(child, inheritedBold, inheritedItalic, insideHyperlink)
                     "sdt" -> {
                         findFirstChild(child, "sdtContent")?.let {
-                            processRunChildren(it, inheritedBold, inheritedItalic)
+                            processRunChildren(it, inheritedBold, inheritedItalic, insideHyperlink)
                         }
                     }
                 }
@@ -443,19 +476,34 @@ object WordVisualParser {
                 runs.toList()
             }
             val allBold = normalizedRuns.isNotEmpty() && normalizedRuns.all { it.isBold }
+            val displayText = if (listPrefix != null && fullText.isNotEmpty() && !fullText.startsWith(listPrefix.trim())) {
+                "$listPrefix$fullText"
+            } else {
+                fullText
+            }
+            val displayRuns = if (listPrefix != null && normalizedRuns.isNotEmpty() && !fullText.startsWith(listPrefix.trim())) {
+                val first = normalizedRuns.first()
+                listOf(first.copy(text = listPrefix, isUnderline = false)) + normalizedRuns
+            } else {
+                normalizedRuns
+            }
             emitted.add(
                 WordParagraph(
-                    text = fullText,
+                    text = displayText,
                     isHeading = isHeading,
                     isBold = allBold || paraDefaultBold,
                     fontName = paraRawFont,
                     detectedFont = paraDetectedFont,
-                    runs = normalizedRuns,
+                    runs = displayRuns,
                     align = align,
                     bgArgb = paraBg,
                     borderBottomArgb = bottomBorderCol,
                     mediaElements = mediaItems,
-                    isHeaderOrFooter = isHeaderOrFooter
+                    isHeaderOrFooter = isHeaderOrFooter,
+                    indentLeftDp = indentLeftDp,
+                    spaceBeforeDp = spaceBeforeDp,
+                    spaceAfterDp = spaceAfterDp,
+                    listPrefix = listPrefix
                 )
             )
         }
@@ -759,7 +807,7 @@ object WordVisualParser {
                 } ?: defaultBorderColor
 
                 val cellParas = mutableListOf<WordParagraph>()
-                collectBodyChildren(tc, partRels, styleInfo, themeColors, loadZipBytes, false, cellParas)
+                collectBodyChildren(tc, partRels, styleInfo, themeColors, loadZipBytes, false, HashMap(), cellParas)
                 cells.add(
                     WordTableCell(
                         paragraphs = cellParas,

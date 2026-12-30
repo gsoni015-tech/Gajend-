@@ -1338,15 +1338,23 @@ fun WordViewerScreen(
                                     para.bgArgb != null -> Color(para.bgArgb.toInt())
                                     else -> Color.Transparent
                                 }
+                                val topSpace = if (para.spaceBeforeDp > 0f) {
+                                    (para.spaceBeforeDp * committedScale).coerceIn(0f, 32f).dp
+                                } else paraPaddingVertical
+                                val bottomSpace = if (para.spaceAfterDp > 0f) {
+                                    (para.spaceAfterDp * committedScale).coerceIn(0f, 28f).dp
+                                } else paraPaddingVertical
+                                val leftIndent = (para.indentLeftDp * committedScale).coerceIn(0f, 64f).dp
                                 val paraModifier = if (highlightColor != Color.Transparent) {
                                     Modifier
                                         .fillMaxWidth()
+                                        .padding(start = leftIndent)
                                         .background(highlightColor, RoundedCornerShape(6.dp))
-                                        .padding(horizontal = 4.dp, vertical = paraPaddingVertical)
+                                        .padding(start = 4.dp, end = 4.dp, top = topSpace, bottom = bottomSpace)
                                 } else {
                                     Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 4.dp, vertical = paraPaddingVertical)
+                                        .padding(start = leftIndent + 4.dp, end = 4.dp, top = topSpace, bottom = bottomSpace)
                                 }
 
                                 Column(modifier = Modifier.fillMaxWidth()) {

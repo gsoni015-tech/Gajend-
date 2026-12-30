@@ -288,10 +288,20 @@ object PdfEditorHelper {
         } catch (e: Exception) {
             e.printStackTrace()
             runCatching { if (tempFile.exists()) tempFile.delete() }
+            val msg = e.localizedMessage.orEmpty()
+            val friendlyMsg = if (
+                e.javaClass.simpleName.contains("InvalidPassword", ignoreCase = true) ||
+                msg.contains("password", ignoreCase = true) ||
+                msg.contains("encrypted", ignoreCase = true)
+            ) {
+                "Password-protected PDF cannot be edited directly."
+            } else {
+                msg.ifBlank { "Failed to save lossless PDF." }
+            }
             PdfSaveResult(
                 success = false,
                 isLosslessVector = false,
-                errorMessage = e.localizedMessage ?: "Failed to save lossless PDF."
+                errorMessage = friendlyMsg
             )
         } finally {
             try { document?.close() } catch (_: Exception) {}
@@ -467,7 +477,7 @@ object PdfEditorHelper {
             val mat = Matrix.getRotateInstance(rad, center.x, center.y)
             cs.setTextMatrix(mat)
             cs.newLineAtOffset(-textWidth * 0.5f, -fontSize * 0.32f)
-            cs.showText(safeText)
+            runCatching { cs.showText(safeText) }
             cs.endText()
             cs.restoreGraphicsState()
         }
@@ -517,7 +527,7 @@ object PdfEditorHelper {
         cs.newLineAtOffset(startX, startY)
         lines.forEachIndexed { idx, line ->
             if (idx > 0) cs.newLineAtOffset(0f, -lineHeight)
-            if (line.isNotEmpty()) cs.showText(line)
+            if (line.isNotEmpty()) runCatching { cs.showText(line) }
         }
         cs.endText()
         cs.restoreGraphicsState()
@@ -534,7 +544,9 @@ object PdfEditorHelper {
     ) {
         val label = if (stamp.customText.isNotBlank()) stamp.customText else stamp.stampType.title
         val font = resolveFont(label, bold = true, italic = false, unicodeFont = unicodeFont)
-        val safeText = sanitizeForFont(label, font).ifBlank { stamp.stampType.title }
+        val safeText = sanitizeForFont(label, font).ifBlank {
+            sanitizeForFont(stamp.stampType.title, font)
+        }
         val stampW = visualW * 0.35f * stamp.scale.coerceIn(0.4f, 2.5f)
         val stampH = stampW * 0.45f
         val center = PdfCoordinateMapper.normalizedToPdfPoint(
@@ -558,12 +570,14 @@ object PdfEditorHelper {
         cs.addRect(-stampW * 0.5f, -stampH * 0.5f, stampW, stampH)
         cs.stroke()
 
-        cs.setNonStrokingColor(rgb[0], rgb[1], rgb[2])
-        cs.beginText()
-        cs.setFont(font, fontSize)
-        cs.newLineAtOffset(-textW * 0.5f, -fontSize * 0.33f)
-        cs.showText(safeText)
-        cs.endText()
+        if (safeText.isNotEmpty()) {
+            cs.setNonStrokingColor(rgb[0], rgb[1], rgb[2])
+            cs.beginText()
+            cs.setFont(font, fontSize)
+            cs.newLineAtOffset(-textW * 0.5f, -fontSize * 0.33f)
+            runCatching { cs.showText(safeText) }
+            cs.endText()
+        }
         cs.restoreGraphicsState()
     }
 
@@ -585,7 +599,27 @@ object PdfEditorHelper {
     }
 
     private fun sanitizeForFont(text: String, font: PDFont): String {
-        if (font is PDType0Font) return text.replace("\r", "")
+        if (font is PDType0Font) {
+            val sb = StringBuilder(text.length)
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                val charCount = Character.charCount(cp)
+                if (cp == '\r'.code) {
+                    i += charCount
+                    continue
+                }
+                val chunk = text.substring(i, i + charCount)
+                val encodable = runCatching { font.encode(chunk).isNotEmpty() }.getOrDefault(false)
+                if (encodable) {
+                    sb.append(chunk)
+                } else if (cp == '\n'.code || cp == '\t'.code || cp == ' '.code) {
+                    sb.append(' ')
+                }
+                i += charCount
+            }
+            return sb.toString()
+        }
         val sb = StringBuilder(text.length)
         for (ch in text) {
             if (ch == '\r') continue

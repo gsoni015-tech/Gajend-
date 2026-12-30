@@ -1141,5 +1141,12 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
             onComplete(result.createdFiles.isNotEmpty())
         }
     }
+    fun registerCreatedDocument(file: File, folderName: String = "Edited") {
+        viewModelScope.launch {
+            if (file.exists() && file.length() > 0L) {
+                repository.addCreatedPdf(file, folderName)
+            }
+            refreshDocuments(force = true)
+        }
+    }
 }
-

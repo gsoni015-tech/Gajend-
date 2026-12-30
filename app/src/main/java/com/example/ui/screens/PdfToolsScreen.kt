@@ -593,19 +593,24 @@ fun PdfToolsScreen(
                         tool = tool,
                         onClick = {
                             AppAnalytics.logToolOpened(context, tool.id)
-                            when (tool.id) {
-                                "pdf_to_word" -> pdfPickerForWord.launch(arrayOf("application/pdf"))
-                                "pdf_to_jpg" -> pdfPickerForJpg.launch(arrayOf("application/pdf"))
-                                "merge_pdf" -> pdfPickerForMerge.launch(arrayOf("application/pdf"))
-                                "organize_pdf" -> pdfPickerForOrganize.launch(arrayOf("application/pdf"))
-                                "edit_pdf" -> pdfPickerForEdit.launch(arrayOf("application/pdf"))
-                                "image_to_pdf" -> imagePicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                                "compress_pdf" -> pdfPickerForCompress.launch(arrayOf("application/pdf"))
-                                "split_pdf" -> pdfPickerForSplit.launch(arrayOf("application/pdf"))
-                                "lock_pdf" -> pdfPickerForLock.launch(arrayOf("application/pdf"))
-                                "recycle_bin" -> onNavigateToRecycleBin()
+                            val launchSelectedTool: () -> Unit = {
+                                when (tool.id) {
+                                    "pdf_to_word" -> pdfPickerForWord.launch(arrayOf("application/pdf"))
+                                    "pdf_to_jpg" -> pdfPickerForJpg.launch(arrayOf("application/pdf"))
+                                    "merge_pdf" -> pdfPickerForMerge.launch(arrayOf("application/pdf"))
+                                    "organize_pdf" -> pdfPickerForOrganize.launch(arrayOf("application/pdf"))
+                                    "edit_pdf" -> pdfPickerForEdit.launch(arrayOf("application/pdf"))
+                                    "image_to_pdf" -> imagePicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                    "compress_pdf" -> pdfPickerForCompress.launch(arrayOf("application/pdf"))
+                                    "split_pdf" -> pdfPickerForSplit.launch(arrayOf("application/pdf"))
+                                    "lock_pdf" -> pdfPickerForLock.launch(arrayOf("application/pdf"))
+                                    "recycle_bin" -> onNavigateToRecycleBin()
+                                }
+                            }
+                            AdMobManager.showToolOptionInterstitial(activity) {
+                                launchSelectedTool()
                             }
                         }
                     )
