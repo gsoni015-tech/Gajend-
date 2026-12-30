@@ -185,6 +185,7 @@ fun RecentFilesScreen(
         onQuickOrganize = { viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Organize(it)) },
         onQuickSplit = { viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Split(it)) },
         onQuickMerge = { viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Merge(it)) },
+        onQuickConvertToWord = { viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.ConvertToWord(it)) },
         modifier = modifier
     )
 
@@ -269,6 +270,7 @@ fun RecentFilesScreenContent(
     onQuickOrganize: (PdfEntity) -> Unit = {},
     onQuickSplit: (PdfEntity) -> Unit = {},
     onQuickMerge: (PdfEntity) -> Unit = {},
+    onQuickConvertToWord: (PdfEntity) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var previewEntity by remember { mutableStateOf<PdfEntity?>(null) }
@@ -586,6 +588,7 @@ fun RecentFilesScreenContent(
                                 onQuickOrganize = { onQuickOrganize(entity) },
                                 onQuickSplit = { onQuickSplit(entity) },
                                 onQuickMerge = { onQuickMerge(entity) },
+                                onQuickConvertToWord = { onQuickConvertToWord(entity) },
                                 onRemoveFromRecent = { onRemoveFromRecent(entity) },
                                 onDelete = { deleteEntity = entity }
                             )

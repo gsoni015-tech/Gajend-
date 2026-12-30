@@ -440,6 +440,7 @@ fun FileListScreen(
     val onQuickOrganizeAction = remember(viewModel) { { entity: PdfEntity -> viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Organize(entity)) } }
     val onQuickSplitAction = remember(viewModel) { { entity: PdfEntity -> viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Split(entity)) } }
     val onQuickMergeAction = remember(viewModel) { { entity: PdfEntity -> viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.Merge(entity)) } }
+    val onQuickWordAction = remember(viewModel) { { entity: PdfEntity -> viewModel.requestQuickPdfTool(PdfViewModel.QuickPdfToolRequest.ConvertToWord(entity)) } }
 
     // Folder picker: loads file and directly opens it without bottom "imported" toast
     val filePicker = rememberLauncherForActivityResult(
@@ -1120,6 +1121,7 @@ fun FileListScreen(
                                     onQuickOrganize = onQuickOrganizeAction,
                                     onQuickSplit = onQuickSplitAction,
                                     onQuickMerge = onQuickMergeAction,
+                                    onQuickConvertToWord = onQuickWordAction,
                                     onShare = onShareAction
                                 )
                             }
@@ -1164,6 +1166,7 @@ fun FileListScreen(
                                     onQuickOrganize = onQuickOrganizeAction,
                                     onQuickSplit = onQuickSplitAction,
                                     onQuickMerge = onQuickMergeAction,
+                                    onQuickConvertToWord = onQuickWordAction,
                                     onShare = onShareAction
                                 )
                             }
@@ -1654,6 +1657,7 @@ fun DocumentItemCard(
     onQuickOrganize: (PdfEntity) -> Unit = {},
     onQuickSplit: (PdfEntity) -> Unit = {},
     onQuickMerge: (PdfEntity) -> Unit = {},
+    onQuickConvertToWord: (PdfEntity) -> Unit = {},
     onShare: (PdfEntity) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -1928,6 +1932,15 @@ fun DocumentItemCard(
                             if (entity.documentType == DocumentType.PDF) {
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
                                 DropdownMenuItem(
+                                    text = { Text("Convert to Word (.docx)") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onQuickConvertToWord(entity)
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) },
+                                    modifier = Modifier.testTag("menu_pdf_to_word_${entity.title}")
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Split PDF (Lossless)") },
                                     onClick = {
                                         menuExpanded = false
@@ -2032,6 +2045,7 @@ fun DocumentGridItemCard(
     onQuickOrganize: (PdfEntity) -> Unit = {},
     onQuickSplit: (PdfEntity) -> Unit = {},
     onQuickMerge: (PdfEntity) -> Unit = {},
+    onQuickConvertToWord: (PdfEntity) -> Unit = {},
     onShare: (PdfEntity) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -2223,6 +2237,14 @@ fun DocumentGridItemCard(
                                     )
                                     if (entity.documentType == DocumentType.PDF) {
                                         HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                                        DropdownMenuItem(
+                                            text = { Text("Convert to Word (.docx)") },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onQuickConvertToWord(entity)
+                                            },
+                                            leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) }
+                                        )
                                         DropdownMenuItem(
                                             text = { Text("Split PDF (Lossless)") },
                                             onClick = {

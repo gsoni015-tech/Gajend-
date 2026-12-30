@@ -55,6 +55,7 @@ object AppAnalytics {
     fun normalizeToolName(rawToolId: String): String {
         return when (sanitizeParamValue(rawToolId)) {
             "lock_pdf", "unlock_pdf", "lock_unlock" -> "lock_unlock"
+            "pdf_to_word", "pdf2word", "convert_to_word" -> "pdf_to_word"
             else -> sanitizeParamValue(rawToolId)
         }
     }

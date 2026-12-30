@@ -110,6 +110,7 @@ internal fun RecentDocumentCard(
     onQuickOrganize: () -> Unit = {},
     onQuickSplit: () -> Unit = {},
     onQuickMerge: () -> Unit = {},
+    onQuickConvertToWord: () -> Unit = {},
     onRemoveFromRecent: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -311,6 +312,14 @@ internal fun RecentDocumentCard(
                     )
                     if (entity.documentType == DocumentType.PDF) {
                         HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                        DropdownMenuItem(
+                            text = { Text("Convert to Word (.docx)") },
+                            onClick = {
+                                menuExpanded = false
+                                onQuickConvertToWord()
+                            },
+                            leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) }
+                        )
                         DropdownMenuItem(
                             text = { Text("Split PDF (Lossless)") },
                             onClick = {

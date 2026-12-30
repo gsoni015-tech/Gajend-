@@ -356,7 +356,8 @@ fun MainAppContent(
                 }
             }
             is PdfViewModel.QuickPdfToolRequest.Split,
-            is PdfViewModel.QuickPdfToolRequest.Merge -> {
+            is PdfViewModel.QuickPdfToolRequest.Merge,
+            is PdfViewModel.QuickPdfToolRequest.ConvertToWord -> {
                 currentScreen = AppScreen.Main
                 selectedNavTab = MainNavTab.TOOLS
             }
@@ -450,6 +451,17 @@ fun MainAppContent(
                             onBack = { currentScreen = AppScreen.Main },
                             onNavigateToEdit = { entity ->
                                 currentScreen = AppScreen.Editor(File(entity.path))
+                            },
+                            onOpenDocumentFile = { file ->
+                                val outEntity = PdfEntity(
+                                    path = file.absolutePath,
+                                    title = file.name,
+                                    uriString = Uri.fromFile(file).toString(),
+                                    sizeBytes = file.length(),
+                                    lastModifiedTimestamp = file.lastModified(),
+                                    folderName = "Converted Word"
+                                )
+                                checkAndOpenDocument(outEntity)
                             },
                             initialPage = screen.initialPage
                         )

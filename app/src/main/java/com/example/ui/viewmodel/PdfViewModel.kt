@@ -21,6 +21,9 @@ import com.example.pdf.OrganizerPageItem
 import com.example.pdf.PdfPageOrganizerHelper
 import com.example.pdf.PdfToolsHelper
 import com.example.pdf.SplitRangeGroup
+import com.example.pdf.word.PdfToWordConverter
+import com.example.pdf.word.PdfToWordOptions
+import com.example.pdf.word.PdfToWordResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -228,6 +231,7 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         data class Split(val entity: PdfEntity) : QuickPdfToolRequest()
         data class Organize(val entity: PdfEntity) : QuickPdfToolRequest()
         data class Merge(val entity: PdfEntity) : QuickPdfToolRequest()
+        data class ConvertToWord(val entity: PdfEntity) : QuickPdfToolRequest()
     }
 
     val pendingQuickPdfTool = MutableStateFlow<QuickPdfToolRequest?>(null)
@@ -903,6 +907,42 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
                 ).show()
             } else {
                 Toast.makeText(context, "Conversion failed", Toast.LENGTH_SHORT).show()
+            }
+            onComplete(result)
+        }
+    }
+
+    fun executePdfToWord(
+        context: Context,
+        sourceFile: File,
+        options: PdfToWordOptions,
+        onComplete: (PdfToWordResult?) -> Unit
+    ) {
+        viewModelScope.launch {
+            isProcessing.value = true
+            progressMessage.value = "Preparing PDF to Word conversion..."
+            val result = try {
+                PdfToWordConverter.convert(
+                    context = context,
+                    sourceFile = sourceFile,
+                    options = options,
+                    onProgress = { _, _, msg ->
+                        progressMessage.value = msg
+                    }
+                )
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                null
+            }
+            isProcessing.value = false
+            if (result != null) {
+                repository.addCreatedPdf(result.outputFile, "Converted Word")
+                Toast.makeText(
+                    context,
+                    "Word file ready (${result.pagesConverted} pages) in ${result.displayLocation}",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                Toast.makeText(context, "PDF to Word conversion failed", Toast.LENGTH_SHORT).show()
             }
             onComplete(result)
         }

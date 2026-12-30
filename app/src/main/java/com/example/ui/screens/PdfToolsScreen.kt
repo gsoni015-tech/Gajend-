@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.LightMode
@@ -96,6 +97,7 @@ import com.example.analytics.AppAnalytics
 import com.example.data.local.AppearanceMode
 import com.example.data.local.PdfEntity
 import com.example.pdf.PdfToolsHelper
+import com.example.pdf.word.PdfToWordResult
 import com.example.ui.components.AppUpdateToolsCard
 import com.example.ui.components.AppearanceModeDialog
 import com.example.ui.components.DocumentPinDialog
@@ -154,6 +156,11 @@ fun PdfToolsScreen(
     var selectedPdfForJpg by remember { mutableStateOf<File?>(null) }
     var jpgConversionResult by remember { mutableStateOf<PdfToolsHelper.PdfToJpgResult?>(null) }
 
+    var showPdfToWordDialog by remember { mutableStateOf(false) }
+    var selectedPdfForWord by remember { mutableStateOf<File?>(null) }
+    var selectedPdfDisplayNameForWord by remember { mutableStateOf("") }
+    var wordConversionResult by remember { mutableStateOf<PdfToWordResult?>(null) }
+
     var showImageToPdfDialog by remember { mutableStateOf(false) }
     var selectedImageUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
 
@@ -205,6 +212,17 @@ fun PdfToolsScreen(
                     Toast.makeText(context, "Unable to read this PDF for merging", Toast.LENGTH_SHORT).show()
                 }
             }
+            is PdfViewModel.QuickPdfToolRequest.ConvertToWord -> {
+                viewModel.clearQuickPdfTool()
+                val readable = resolveReadablePdfFile(context, req.entity)
+                if (readable != null) {
+                    selectedPdfForWord = readable
+                    selectedPdfDisplayNameForWord = req.entity.title
+                    showPdfToWordDialog = true
+                } else {
+                    Toast.makeText(context, "Unable to read this PDF for Word conversion", Toast.LENGTH_SHORT).show()
+                }
+            }
             else -> Unit
         }
     }
@@ -234,6 +252,22 @@ fun PdfToolsScreen(
             if (file != null) {
                 selectedPdfForJpg = file
                 showPdfToJpgDialog = true
+            }
+        }
+    }
+
+    val pdfPickerForWord = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let {
+            val displayName = getFileNameFromUri(context, it)
+            val file = copyUriToTempFile(context, it, "word_source_${System.currentTimeMillis() % 1000}.pdf")
+            if (file != null) {
+                selectedPdfForWord = file
+                selectedPdfDisplayNameForWord = displayName
+                showPdfToWordDialog = true
+            } else {
+                Toast.makeText(context, "Unable to read selected PDF", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -321,6 +355,14 @@ fun PdfToolsScreen(
 
     val toolsList = remember(trashedCount) {
         listOf(
+            ToolItem(
+                id = "pdf_to_word",
+                title = "PDF to Word",
+                description = "Convert PDF to editable .docx with Hindi, tables, images & diagrams",
+                icon = Icons.Default.Description,
+                iconColor = Color(0xFF1D4ED8),
+                iconBg = Color(0xFFDBEAFE)
+            ),
             ToolItem(
                 id = "merge_pdf",
                 title = "Merge PDF",
@@ -552,6 +594,7 @@ fun PdfToolsScreen(
                         onClick = {
                             AppAnalytics.logToolOpened(context, tool.id)
                             when (tool.id) {
+                                "pdf_to_word" -> pdfPickerForWord.launch(arrayOf("application/pdf"))
                                 "pdf_to_jpg" -> pdfPickerForJpg.launch(arrayOf("application/pdf"))
                                 "merge_pdf" -> pdfPickerForMerge.launch(arrayOf("application/pdf"))
                                 "organize_pdf" -> pdfPickerForOrganize.launch(arrayOf("application/pdf"))
@@ -998,6 +1041,47 @@ fun PdfToolsScreen(
                 shareGeneratedPdf(context, created)
             },
             onDismiss = { splitCompletedResult = null }
+        )
+    }
+
+    // PDF to Word (.docx) Dialog
+    if (showPdfToWordDialog && selectedPdfForWord != null) {
+        val file = selectedPdfForWord!!
+        PdfToWordDialog(
+            sourceFile = file,
+            displayName = selectedPdfDisplayNameForWord.ifBlank { file.name },
+            onDismiss = { showPdfToWordDialog = false },
+            onConfirmConvert = { options ->
+                showPdfToWordDialog = false
+                viewModel.executePdfToWord(
+                    context = context,
+                    sourceFile = file,
+                    options = options
+                ) { result ->
+                    AppAnalytics.logToolCompleted(context, "pdf_to_word", success = result != null)
+                    if (result != null) {
+                        wordConversionResult = result
+                        if (activity != null) {
+                            AdMobManager.showTaskCompletionInterstitial(activity) {}
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    wordConversionResult?.let { result ->
+        PdfToWordCompletedDialog(
+            result = result,
+            onOpenFile = { created ->
+                wordConversionResult = null
+                onOpenDocumentFile(created)
+            },
+            onShareFile = { created ->
+                wordConversionResult = null
+                shareGeneratedDocx(context, created)
+            },
+            onDismiss = { wordConversionResult = null }
         )
     }
 

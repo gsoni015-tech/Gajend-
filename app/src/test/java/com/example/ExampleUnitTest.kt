@@ -1679,5 +1679,201 @@ class ExampleUnitTest {
     assertTrue(paras[5].isPageBreak)
     assertEquals(com.example.reader.WordMediaElement.PageBreakBlock, paras[5].mediaElements.single())
   }
+
+  @Test
+  fun pdfToWord_docxXmlBuilder_sanitizesAndRoundTripsThroughWordVisualParser() {
+    val sanitized = com.example.pdf.word.DocxXmlBuilder.sanitizeXmlText("A & B < C > \"D\" 'E'\u0000\u0007\u001F")
+    assertEquals("A &amp; B &lt; C &gt; &quot;D&quot; &apos;E&apos;", sanitized)
+
+    val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+    val spec = com.example.pdf.word.DocxDocumentSpec(
+      title = "Annual Report & Summary",
+      elements = listOf(
+        com.example.pdf.word.DocxBodyElement.Paragraph(
+          runs = listOf(
+            com.example.pdf.word.DocxRunSpec(
+              text = "Narayani Report — परिवाद सारांश",
+              isBold = true,
+              fontSizePt = 18f,
+              fontName = "Mangal",
+              colorRgbHex = "1D4ED8"
+            )
+          ),
+          align = com.example.pdf.word.DocxAlign.CENTER,
+          styleId = "Heading1"
+        ),
+        com.example.pdf.word.DocxBodyElement.Paragraph(
+          runs = listOf(
+            com.example.pdf.word.DocxRunSpec(
+              text = "Key Details & Values",
+              isItalic = true,
+              isUnderline = true,
+              isStrike = true,
+              fontSizePt = 12f,
+              colorRgbHex = "DC2626",
+              highlightName = "yellow"
+            )
+          )
+        ),
+        com.example.pdf.word.DocxBodyElement.Table(
+          rows = listOf(
+            com.example.pdf.word.DocxTableRowSpec(
+              isHeader = true,
+              cells = listOf(
+                com.example.pdf.word.DocxTableCellSpec(
+                  paragraphs = listOf(com.example.pdf.word.DocxBodyElement.Paragraph(listOf(com.example.pdf.word.DocxRunSpec("Item", isBold = true)))),
+                  bgRgbHex = "EFF6FF"
+                ),
+                com.example.pdf.word.DocxTableCellSpec(
+                  paragraphs = listOf(com.example.pdf.word.DocxBodyElement.Paragraph(listOf(com.example.pdf.word.DocxRunSpec("Amount", isBold = true)))),
+                  bgRgbHex = "EFF6FF"
+                )
+              )
+            ),
+            com.example.pdf.word.DocxTableRowSpec(
+              cells = listOf(
+                com.example.pdf.word.DocxTableCellSpec(
+                  paragraphs = listOf(com.example.pdf.word.DocxBodyElement.Paragraph(listOf(com.example.pdf.word.DocxRunSpec("Printing"))))
+                ),
+                com.example.pdf.word.DocxTableCellSpec(
+                  paragraphs = listOf(com.example.pdf.word.DocxBodyElement.Paragraph(listOf(com.example.pdf.word.DocxRunSpec("₹500"))))
+                )
+              )
+            )
+          ),
+          colWidthsTwips = listOf(4200, 4200)
+        ),
+        com.example.pdf.word.DocxBodyElement.Image(
+          mediaBytes = fakePng,
+          extension = "png",
+          widthPt = 180f,
+          heightPt = 90f,
+          align = com.example.pdf.word.DocxAlign.CENTER,
+          name = "Flowchart"
+        ),
+        com.example.pdf.word.DocxBodyElement.PageBreak
+      ),
+      includePageFooter = true
+    )
+
+    val zipBytes = com.example.pdf.word.DocxXmlBuilder.buildDocxBytes(spec)
+    val entries = linkedMapOf<String, ByteArray>()
+    java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(zipBytes)).use { zis ->
+      var entry = zis.nextEntry
+      while (entry != null) {
+        entries[entry.name] = zis.readBytes()
+        zis.closeEntry()
+        entry = zis.nextEntry
+      }
+    }
+
+    assertTrue(entries.containsKey("[Content_Types].xml"))
+    assertTrue(entries.containsKey("_rels/.rels"))
+    assertTrue(entries.containsKey("word/document.xml"))
+    assertTrue(entries.containsKey("word/_rels/document.xml.rels"))
+    assertTrue(entries.containsKey("word/styles.xml"))
+    assertTrue(entries.containsKey("word/settings.xml"))
+    assertTrue(entries.containsKey("word/footer1.xml"))
+    assertTrue(entries.containsKey("word/media/image1.png"))
+
+    val relsText = String(entries["word/_rels/document.xml.rels"]!!, Charsets.UTF_8)
+    val imgRelMatch = Regex("""Id="(rId\d+)"[^>]*Target="(media/image1\.png)"""").find(relsText)
+    assertNotNull(imgRelMatch)
+    val partRels = mapOf(imgRelMatch!!.groupValues[1] to "word/${imgRelMatch.groupValues[2]}")
+
+    val styleInfo = com.example.reader.WordVisualParser.parseDocxRichStyles(
+      java.io.ByteArrayInputStream(entries["word/styles.xml"]!!)
+    )
+    val paras = com.example.reader.WordVisualParser.parseWordPart(
+      inputStream = java.io.ByteArrayInputStream(entries["word/document.xml"]!!),
+      partRels = partRels,
+      styleInfo = styleInfo,
+      themeColors = com.example.reader.ExcelVisualParser.DEFAULT_THEME_COLORS,
+      loadZipBytes = { path -> entries[path] }
+    )
+
+    assertTrue(paras.size >= 5)
+    assertTrue(paras[0].isHeading)
+    assertEquals(com.example.reader.WordAlign.CENTER, paras[0].align)
+    assertTrue(paras[0].text.contains("परिवाद"))
+
+    val styledRun = paras[1].runs.first()
+    assertTrue(styledRun.isItalic)
+    assertTrue(styledRun.isUnderline)
+    assertTrue(styledRun.isStrike)
+    assertEquals(0xFFDC2626L, styledRun.textColorArgb)
+    assertEquals(0xFFFEF08AL, styledRun.highlightArgb)
+
+    val parsedTable = paras[2].mediaElements.single() as com.example.reader.WordMediaElement.TableBlock
+    assertEquals(2, parsedTable.rows.size)
+    assertTrue(parsedTable.rows[0].isHeader)
+    assertTrue(paras[2].text.contains("Printing"))
+    assertTrue(paras[2].text.contains("₹500"))
+
+    val parsedImg = paras[3].mediaElements.single() as com.example.reader.WordMediaElement.ImageBlock
+    assertEquals("Flowchart", parsedImg.name)
+    assertEquals(fakePng.size, parsedImg.imageBytes.size)
+
+    assertTrue(paras[4].isPageBreak)
+  }
+
+  @Test
+  fun pdfToWord_layoutAnalyzer_detectsHeadingAlignmentTablesAndKrutiDev() {
+    val chunks = listOf(
+      // Centered big title
+      com.example.pdf.word.PdfExtractedChunk("OFFICE NOTICE", x = 220f, y = 40f, width = 160f, height = 20f, fontSizePt = 19f, isBold = true),
+      // Normal body paragraph lines
+      com.example.pdf.word.PdfExtractedChunk("Subject:", x = 40f, y = 90f, width = 45f, height = 11f, fontSizePt = 11f, isBold = true),
+      com.example.pdf.word.PdfExtractedChunk("Quarterly", x = 90f, y = 90f, width = 48f, height = 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("Summary", x = 142f, y = 90f, width = 46f, height = 11f, fontSizePt = 11f),
+      // Multi-column table (3 rows, 3 aligned columns)
+      com.example.pdf.word.PdfExtractedChunk("Name", x = 40f, y = 140f, width = 40f, height = 11f, fontSizePt = 11f, isBold = true),
+      com.example.pdf.word.PdfExtractedChunk("Dept", x = 220f, y = 140f, width = 40f, height = 11f, fontSizePt = 11f, isBold = true),
+      com.example.pdf.word.PdfExtractedChunk("Score", x = 400f, y = 140f, width = 40f, height = 11f, fontSizePt = 11f, isBold = true),
+
+      com.example.pdf.word.PdfExtractedChunk("Amit", x = 40f, y = 160f, width = 35f, height = 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("Admin", x = 220f, y = 160f, width = 38f, height = 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("95", x = 400f, y = 160f, width = 20f, height = 11f, fontSizePt = 11f),
+
+      com.example.pdf.word.PdfExtractedChunk("Riya", x = 40f, y = 180f, width = 35f, height = 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("Sales", x = 220f, y = 180f, width = 38f, height = 11f, fontSizePt = 11f),
+      com.example.pdf.word.PdfExtractedChunk("89", x = 400f, y = 180f, width = 20f, height = 11f, fontSizePt = 11f)
+    )
+
+    val analyzed = com.example.pdf.word.PdfWordLayoutAnalyzer.analyzePageChunks(
+      chunks = chunks,
+      pageWidthPt = 595f,
+      convertKrutiDevToUnicode = true,
+      detectTables = true
+    )
+
+    assertTrue(analyzed.hasSubstantialText)
+    assertEquals(1, analyzed.tablesDetected)
+    val headingPara = analyzed.elements.first() as com.example.pdf.word.DocxBodyElement.Paragraph
+    assertEquals("Heading1", headingPara.styleId)
+    assertEquals(com.example.pdf.word.DocxAlign.CENTER, headingPara.align)
+
+    val table = analyzed.elements.filterIsInstance<com.example.pdf.word.DocxBodyElement.Table>().single()
+    assertEquals(3, table.rows.size)
+    assertEquals(3, table.colWidthsTwips.size)
+    assertTrue(table.rows[0].isHeader)
+
+    // Kruti Dev font-hint conversion produces Unicode Devanagari
+    val converted = com.example.pdf.word.PdfWordLayoutAnalyzer.maybeConvertKrutiDev("dk;kZy;", "Kruti Dev 010", true)
+    assertTrue(converted.any { it in '\u0900'..'\u097F' })
+  }
+
+  @Test
+  fun pdfToWord_analyticsAndOptions_defaultsValid() {
+    assertEquals("pdf_to_word", com.example.analytics.AppAnalytics.normalizeToolName("pdf_to_word"))
+    assertEquals("pdf_to_word", com.example.analytics.AppAnalytics.normalizeToolName("convert_to_word"))
+    val opts = com.example.pdf.word.PdfToWordOptions()
+    assertEquals(com.example.pdf.word.PdfToWordMode.EDITABLE_HYBRID, opts.mode)
+    assertTrue(opts.includeImagesAndDiagrams)
+    assertTrue(opts.detectTables)
+    assertTrue(opts.ocrFallbackForScannedPages)
+    assertTrue(opts.convertKrutiDevToUnicode)
+  }
 }
+
 

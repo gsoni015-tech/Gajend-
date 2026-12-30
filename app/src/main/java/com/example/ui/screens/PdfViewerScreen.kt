@@ -64,6 +64,7 @@ import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Info
@@ -122,9 +123,11 @@ import com.example.ads.AdMobBannerView
 import com.example.ads.AdMobManager
 import com.example.data.cache.PdfFastCacheManager
 import com.example.data.local.PdfEntity
+import com.example.analytics.AppAnalytics
 import com.example.pdf.PdfPrintHelper
 import com.example.pdf.PdfToolsHelper
 import com.example.pdf.text.DocumentSearchUtils
+import com.example.pdf.word.PdfToWordResult
 import com.example.ui.components.ComposePdfViewer
 import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.PdfBookmarksSheet
@@ -147,6 +150,7 @@ fun PdfViewerScreen(
     viewModel: PdfViewModel,
     onBack: () -> Unit,
     onNavigateToEdit: (PdfEntity) -> Unit,
+    onOpenDocumentFile: (File) -> Unit = {},
     modifier: Modifier = Modifier,
     initialPage: Int = 1
 ) {
@@ -411,8 +415,12 @@ fun PdfViewerScreen(
     var showMenu by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
     var showCompressDialog by remember { mutableStateOf(false) }
+    var showPdfToWordDialog by remember { mutableStateOf(false) }
+    var wordConversionResult by remember { mutableStateOf<PdfToWordResult?>(null) }
     var showDetailsDialog by remember { mutableStateOf(false) }
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
+    val isConvertingToWord by viewModel.isProcessing.collectAsState()
+    val wordProgressMessage by viewModel.progressMessage.collectAsState()
 
     val isBookmarked by viewModel.currentBookmarkStatus.collectAsState()
     val currentBookmarks by viewModel.currentBookmarks.collectAsState()
@@ -808,6 +816,16 @@ fun PdfViewerScreen(
                                     },
                                     leadingIcon = { Icon(Icons.Default.TextFields, null, modifier = Modifier.size(18.dp)) },
                                     modifier = Modifier.testTag("viewer_run_ocr_option")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Convert to Word (.docx)") },
+                                    onClick = {
+                                        showMenu = false
+                                        AppAnalytics.logToolOpened(context, "pdf_to_word")
+                                        showPdfToWordDialog = true
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Description, null, modifier = Modifier.size(18.dp)) },
+                                    modifier = Modifier.testTag("viewer_pdf_to_word_option")
                                 )
                                 DropdownMenuItem(
                                     text = { Text("Compress PDF") },
@@ -1258,6 +1276,63 @@ fun PdfViewerScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    if (showPdfToWordDialog) {
+        val activeSource = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
+        PdfToWordDialog(
+            sourceFile = activeSource,
+            displayName = entity.title,
+            onDismiss = { showPdfToWordDialog = false },
+            onConfirmConvert = { options ->
+                showPdfToWordDialog = false
+                viewModel.executePdfToWord(
+                    context = context,
+                    sourceFile = activeSource,
+                    options = options
+                ) { result ->
+                    AppAnalytics.logToolCompleted(context, "pdf_to_word", success = result != null)
+                    if (result != null) {
+                        wordConversionResult = result
+                        if (activity != null) {
+                            AdMobManager.showTaskCompletionInterstitial(activity) {}
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    wordConversionResult?.let { result ->
+        PdfToWordCompletedDialog(
+            result = result,
+            onOpenFile = { created ->
+                wordConversionResult = null
+                onOpenDocumentFile(created)
+            },
+            onShareFile = { created ->
+                wordConversionResult = null
+                shareGeneratedDocx(context, created)
+            },
+            onDismiss = { wordConversionResult = null }
+        )
+    }
+
+    if (isConvertingToWord && wordProgressMessage.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Converting PDF to Word", fontWeight = FontWeight.Bold) },
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), color = BrandPrimary)
+                    Text(wordProgressMessage, fontSize = 13.sp)
+                }
+            },
+            confirmButton = {}
         )
     }
 
