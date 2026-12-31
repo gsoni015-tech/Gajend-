@@ -61,3 +61,12 @@
 -dontnote sun.java2d.cmm.kcms.KcmsServiceProvider
 -dontwarn java.awt.**
 -dontwarn javax.imageio.**
+
+# WebView JavaScript bridge methods (needed with R8 shrinking enabled)
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.example.ui.screens.OfficeEditorJsBridge { *; }
+-dontwarn android.webkit.**
+

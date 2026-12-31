@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.FitScreen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -188,7 +189,8 @@ fun ExcelViewerScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onDelete: ((PdfEntity) -> Unit)? = null,
-    onDeletePermanently: ((PdfEntity) -> Unit)? = null
+    onDeletePermanently: ((PdfEntity) -> Unit)? = null,
+    onEdit: ((PdfEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -676,6 +678,20 @@ fun ExcelViewerScreen(
                                 tint = BrandPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
+
+                        if (onEdit != null) {
+                            IconButton(
+                                onClick = { onEdit(entity) },
+                                modifier = Modifier.testTag("excel_edit_webview_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "Edit Spreadsheet",
+                                    tint = BrandPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         // Print Excel spreadsheet

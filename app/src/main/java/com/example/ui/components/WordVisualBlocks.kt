@@ -61,6 +61,7 @@ import com.example.ui.theme.AppFonts
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
+import com.example.util.ScriptFontMapper
 import kotlin.math.roundToInt
 
 enum class WordViewMode(val label: String) {
@@ -226,6 +227,57 @@ fun isVeryDarkColor(color: Color): Boolean {
 
 fun formatRunDisplayText(run: WordRun): String {
     return if (run.isAllCaps || run.isSmallCaps) run.text.uppercase() else run.text
+}
+
+/**
+ * Appends a Word run using script-aware Hindi vs English segmentation.
+ * When the user selects Kruti Dev, ONLY Hindi portions receive the Kruti Dev font
+ * (with Unicode-to-Kruti-Dev auto-mapping when Unicode Devanagari is present);
+ * English/Latin words stay untouched in a crisp Latin font.
+ */
+fun androidx.compose.ui.text.AnnotatedString.Builder.appendScriptAwareWordRun(
+    displayText: String,
+    baseStyle: SpanStyle,
+    selectedFontOverride: AppFonts.SupportedFont?,
+    fallbackLatinFont: AppFonts.SupportedFont = AppFonts.SupportedFont.ENGLISH_OPEN_SANS
+) {
+    if (displayText.isEmpty()) return
+    if (selectedFontOverride != AppFonts.SupportedFont.KRUTI_DEV &&
+        selectedFontOverride != AppFonts.SupportedFont.HINDI_NOTO
+    ) {
+        withStyle(baseStyle) {
+            append(displayText)
+        }
+        return
+    }
+    val segments = ScriptFontMapper.segmentByScript(displayText, treatAsKrutiWhenLikely = true)
+    for (seg in segments) {
+        when (seg.script) {
+            ScriptFontMapper.ScriptType.HINDI_DEVANAGARI -> {
+                if (selectedFontOverride == AppFonts.SupportedFont.KRUTI_DEV) {
+                    val mapped = ScriptFontMapper.unicodeToKrutiDev(seg.text)
+                    withStyle(baseStyle.copy(fontFamily = AppFonts.SupportedFont.KRUTI_DEV.fontFamily)) {
+                        append(mapped)
+                    }
+                } else {
+                    withStyle(baseStyle.copy(fontFamily = AppFonts.SupportedFont.HINDI_NOTO.fontFamily)) {
+                        append(seg.text)
+                    }
+                }
+            }
+            ScriptFontMapper.ScriptType.HINDI_KRUTI_DEV -> {
+                withStyle(baseStyle.copy(fontFamily = AppFonts.SupportedFont.KRUTI_DEV.fontFamily)) {
+                    append(seg.text)
+                }
+            }
+            ScriptFontMapper.ScriptType.LATIN_ENGLISH,
+            ScriptFontMapper.ScriptType.NEUTRAL -> {
+                withStyle(baseStyle.copy(fontFamily = fallbackLatinFont.fontFamily)) {
+                    append(seg.text)
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -569,12 +621,10 @@ private fun WordCellParagraphView(
                             onHyperlinkClick(url)
                         }
                     ) {
-                        append(display)
+                        appendScriptAwareWordRun(display, style, selectedFontOverride)
                     }
                 } else {
-                    withStyle(style) {
-                        append(display)
-                    }
+                    appendScriptAwareWordRun(display, style, selectedFontOverride)
                 }
             }
         } else {

@@ -14,14 +14,18 @@ enum class DocumentType {
             val lowerTitle = title.lowercase()
             return when {
                 lowerPath.endsWith(".pdf") || lowerTitle.endsWith(".pdf") -> PDF
-                lowerPath.endsWith(".docx") || lowerPath.endsWith(".doc") || lowerPath.endsWith(".rtf") ||
-                    lowerTitle.endsWith(".docx") || lowerTitle.endsWith(".doc") || lowerTitle.endsWith(".rtf") -> WORD
-                lowerPath.endsWith(".xlsx") || lowerPath.endsWith(".xls") || lowerPath.endsWith(".csv") ||
-                    lowerTitle.endsWith(".xlsx") || lowerTitle.endsWith(".xls") || lowerTitle.endsWith(".csv") -> EXCEL
+                lowerPath.endsWith(".docx") || lowerPath.endsWith(".docm") || lowerPath.endsWith(".dotx") ||
+                    lowerPath.endsWith(".doc") || lowerPath.endsWith(".rtf") || lowerPath.endsWith(".odt") ||
+                    lowerTitle.endsWith(".docx") || lowerTitle.endsWith(".docm") || lowerTitle.endsWith(".dotx") ||
+                    lowerTitle.endsWith(".doc") || lowerTitle.endsWith(".rtf") || lowerTitle.endsWith(".odt") -> WORD
+                lowerPath.endsWith(".xlsx") || lowerPath.endsWith(".xlsm") || lowerPath.endsWith(".xls") ||
+                    lowerPath.endsWith(".csv") || lowerPath.endsWith(".ods") ||
+                    lowerTitle.endsWith(".xlsx") || lowerTitle.endsWith(".xlsm") || lowerTitle.endsWith(".xls") ||
+                    lowerTitle.endsWith(".csv") || lowerTitle.endsWith(".ods") -> EXCEL
                 lowerPath.endsWith(".pptx") || lowerPath.endsWith(".ppt") ||
-                    lowerPath.endsWith(".ppsx") || lowerPath.endsWith(".pps") ||
+                    lowerPath.endsWith(".ppsx") || lowerPath.endsWith(".pps") || lowerPath.endsWith(".odp") ||
                     lowerTitle.endsWith(".pptx") || lowerTitle.endsWith(".ppt") ||
-                    lowerTitle.endsWith(".ppsx") || lowerTitle.endsWith(".pps") -> PPT
+                    lowerTitle.endsWith(".ppsx") || lowerTitle.endsWith(".pps") || lowerTitle.endsWith(".odp") -> PPT
                 lowerPath.endsWith(".txt") || lowerPath.endsWith(".md") || lowerPath.endsWith(".log") ||
                     lowerTitle.endsWith(".txt") || lowerTitle.endsWith(".md") || lowerTitle.endsWith(".log") -> TEXT
                 else -> OTHER

@@ -98,7 +98,9 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.minimumInteractiveComponentSize
 import com.example.data.local.CustomFolderEntity
 import com.example.data.local.CustomTagEntity
 import com.example.ui.components.AssignFolderAndTagsSheet
@@ -306,6 +308,10 @@ fun FileListScreen(
     val documentTagsMap by viewModel.documentTagsMap.collectAsState()
     val activeFolderFilterId by viewModel.activeFolderFilterId.collectAsState()
     val activeTagFilterId by viewModel.activeTagFilterId.collectAsState()
+    val removableVolumes by viewModel.removableVolumes.collectAsState()
+    val connectedExternalTrees by viewModel.connectedExternalTrees.collectAsState()
+    var showExternalStorageDialog by remember { mutableStateOf(false) }
+    var dismissedUsbBanner by remember { mutableStateOf(false) }
     var hasPermission by remember { mutableStateOf(PermissionUtils.hasStoragePermission(context)) }
 
     val folderCounts = remember(allPdfs, documentFolderMap) {
@@ -449,6 +455,22 @@ fun FileListScreen(
         uri?.let {
             viewModel.importPdfAndOpen(it) { openedEntity ->
                 onOpenDocument(openedEntity)
+            }
+        }
+    }
+
+    // External storage / USB OTG pen drive folder picker (persisted SAF tree)
+    val externalTreePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) {
+            viewModel.connectExternalTree(treeUri) { count ->
+                val msg = if (count > 0) {
+                    "$count documents connected from external drive"
+                } else {
+                    "Folder connected (no supported documents found)"
+                }
+                android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -857,6 +879,36 @@ fun FileListScreen(
                                             )
                                         }
 
+                                        val hasUsbOrTree = removableVolumes.isNotEmpty() || connectedExternalTrees.isNotEmpty()
+                                        Box(contentAlignment = Alignment.Center) {
+                                            IconButton(
+                                                onClick = {
+                                                    viewModel.refreshExternalStorageState()
+                                                    showExternalStorageDialog = true
+                                                },
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("external_usb_storage_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Usb,
+                                                    contentDescription = "USB / Pen Drive Storage",
+                                                    tint = if (hasUsbOrTree) Color(0xFF0F766E) else BrandPrimary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                            if (hasUsbOrTree) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(top = 8.dp, end = 8.dp)
+                                                        .size(6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(0xFF16A34A))
+                                                )
+                                            }
+                                        }
+
                                         IconButton(
                                             onClick = {
                                                 filePicker.launch(SUPPORTED_DOCUMENT_MIME_TYPES)
@@ -975,6 +1027,66 @@ fun FileListScreen(
                                     .testTag("grant_document_access_button")
                             ) {
                                 Text("Allow", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+
+                // USB OTG / Pen Drive detected banner
+                if (!dismissedUsbBanner && removableVolumes.any { it.isMounted }) {
+                    val driveNames = removableVolumes.filter { it.isMounted }.joinToString(", ") { it.label }
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp)
+                            .testTag("usb_drive_detected_banner"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFECFDF5),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF6EE7B7))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Usb,
+                                contentDescription = "External Drive",
+                                tint = Color(0xFF047857),
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "External Drive / Pen Drive Detected",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.5.sp,
+                                    color = Color(0xFF065F46)
+                                )
+                                Text(
+                                    text = "$driveNames • Tap Connect to view files",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF047857)
+                                )
+                            }
+                            Button(
+                                onClick = { showExternalStorageDialog = true },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF047857)),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Text("Connect", fontSize = 11.sp)
+                            }
+                            IconButton(
+                                onClick = { dismissedUsbBanner = true },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = Color(0xFF065F46),
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
                     }
@@ -1354,6 +1466,148 @@ fun FileListScreen(
             onUpdateTag = { id, name, color -> viewModel.updateTag(id, name, color) },
             onDeleteTag = { id -> viewModel.deleteTag(id) },
             onDismiss = { showManageLabelsDialog = false }
+        )
+    }
+
+    if (showExternalStorageDialog) {
+        AlertDialog(
+            onDismissRequest = { showExternalStorageDialog = false },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Usb,
+                        contentDescription = null,
+                        tint = BrandPrimary
+                    )
+                    Text("Pen Drive / External Storage", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "पेनड्राइव या SD कार्ड की फाइलें देखने के लिए एक बार 'Connect Drive / Folder' दबाकर अपनी पेनड्राइव चुनें।",
+                        fontSize = 12.5.sp,
+                        color = TextSecondary
+                    )
+                    if (removableVolumes.isNotEmpty()) {
+                        Text(
+                            text = "Detected Drives:",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        removableVolumes.forEach { vol ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFFECFDF5),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Storage,
+                                        contentDescription = null,
+                                        tint = Color(0xFF047857),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "${vol.label} • ${if (vol.isMounted) "Mounted" else "Unmounted"}",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF065F46)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "No USB/SD drive detected automatically right now. You can still pick any external folder below.",
+                            fontSize = 11.5.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    if (connectedExternalTrees.isNotEmpty()) {
+                        Text(
+                            text = "Connected External Folders:",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        connectedExternalTrees.forEach { tree ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFFF1F5F9),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Folder,
+                                        contentDescription = null,
+                                        tint = BrandPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = tree.label,
+                                        fontSize = 12.sp,
+                                        color = TextPrimary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            viewModel.removeExternalTree(tree.uriString)
+                                        },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Disconnect folder",
+                                            tint = BrandCrimson,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            showExternalStorageDialog = false
+                            externalTreePicker.launch(null)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = BrandPrimary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("connect_external_drive_button")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Connect Drive / Folder", fontSize = 13.sp)
+                    }
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = {
+                            showExternalStorageDialog = false
+                            filePicker.launch(SUPPORTED_DOCUMENT_MIME_TYPES)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Pick Single File from USB", fontSize = 12.5.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showExternalStorageDialog = false }) {
+                    Text("Close")
+                }
+            }
         )
     }
 
@@ -2317,13 +2571,18 @@ private val SUPPORTED_DOCUMENT_MIME_TYPES = arrayOf(
     "application/pdf",
     "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-word.document.macroEnabled.12",
+    "application/vnd.oasis.opendocument.text",
     "application/rtf",
     "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel.sheet.macroEnabled.12",
+    "application/vnd.oasis.opendocument.spreadsheet",
     "text/csv",
     "application/vnd.ms-powerpoint",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+    "application/vnd.oasis.opendocument.presentation",
     "text/plain",
     "text/markdown"
 )

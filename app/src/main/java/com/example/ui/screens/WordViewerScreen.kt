@@ -5,8 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
@@ -59,18 +57,17 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInNew
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.ZoomIn
@@ -167,6 +164,7 @@ import com.example.ui.components.LongPressActionItem
 import com.example.ui.components.WordMediaElementView
 import com.example.ui.components.WordReaderTheme
 import com.example.ui.components.WordViewMode
+import com.example.ui.components.appendScriptAwareWordRun
 import com.example.ui.components.buildWordRunSpanStyle
 import com.example.ui.components.copyToClipboard
 import com.example.ui.components.formatRunDisplayText
@@ -183,8 +181,8 @@ import com.example.ui.theme.TextTertiary
 import com.example.ui.theme.WhiteMixBackground
 import com.example.ui.theme.WhiteMixBorder
 import com.example.ui.theme.WhiteMixSurface
+import com.example.util.ScriptFontMapper
 import java.io.File
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
@@ -196,7 +194,8 @@ fun WordViewerScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onDelete: ((PdfEntity) -> Unit)? = null,
-    onDeletePermanently: ((PdfEntity) -> Unit)? = null
+    onDeletePermanently: ((PdfEntity) -> Unit)? = null,
+    onEdit: ((PdfEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
@@ -266,38 +265,6 @@ fun WordViewerScreen(
     var searchQuery by remember(entity.path) { mutableStateOf("") }
     var currentMatchPos by remember(entity.path) { mutableIntStateOf(0) }
 
-    // Text-to-Speech (read-aloud) lifecycle
-    var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
-    var isTtsReady by remember { mutableStateOf(false) }
-    var isTtsSpeaking by remember { mutableStateOf(false) }
-    DisposableEffect(context) {
-        var engine: TextToSpeech? = null
-        engine = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                isTtsReady = true
-                engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) {
-                        isTtsSpeaking = false
-                    }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        isTtsSpeaking = false
-                    }
-                })
-            }
-        }
-        ttsEngine = engine
-        onDispose {
-            try {
-                engine?.stop()
-                engine?.shutdown()
-            } catch (_: Exception) {}
-            ttsEngine = null
-            isTtsSpeaking = false
-        }
-    }
-
     // Save reading position on exit
     DisposableEffect(entity.path) {
         onDispose {
@@ -305,39 +272,6 @@ fun WordViewerScreen(
                 .putInt(scrollPrefKey, wordListState.firstVisibleItemIndex)
                 .putInt(scrollOffsetPrefKey, wordListState.firstVisibleItemScrollOffset)
                 .apply()
-        }
-    }
-
-    val toggleTtsReadAloud: () -> Unit = {
-        val loaded = doc
-        val engine = ttsEngine
-        if (isTtsSpeaking) {
-            engine?.stop()
-            isTtsSpeaking = false
-        } else if (loaded != null && engine != null && isTtsReady) {
-            val startIdx = wordListState.firstVisibleItemIndex.coerceIn(0, (loaded.paragraphs.size - 1).coerceAtLeast(0))
-            val snippet = loaded.paragraphs
-                .drop(startIdx)
-                .asSequence()
-                .map { it.text.trim() }
-                .filter { it.isNotEmpty() }
-                .take(30)
-                .joinToString(". ")
-                .take(3800)
-            if (snippet.isNotBlank()) {
-                val hasDevanagari = snippet.any { it in '\u0900'..'\u097F' }
-                val targetLocale = if (hasDevanagari) Locale("hi", "IN") else Locale.getDefault()
-                val langRes = engine.setLanguage(targetLocale)
-                if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    engine.setLanguage(Locale.getDefault())
-                }
-                isTtsSpeaking = true
-                engine.speak(snippet, TextToSpeech.QUEUE_FLUSH, null, "word_reader_tts")
-            } else {
-                Toast.makeText(context, "No readable text from current position", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            Toast.makeText(context, "Text-to-speech is initializing...", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -706,6 +640,23 @@ fun WordViewerScreen(
                                 tint = BrandPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
+
+                        // Edit in WebView Office Editor
+                        if (onEdit != null) {
+                            IconButton(
+                                onClick = { onEdit(entity) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("word_edit_webview_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "Edit Document",
+                                    tint = BrandPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
 
                         // Print Word document
@@ -1139,40 +1090,6 @@ fun WordViewerScreen(
                                             .testTag("word_font_larger_btn")
                                     )
                                 }
-                            }
-                        }
-
-                        // Read-aloud TTS button
-                        Surface(
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { toggleTtsReadAloud() }
-                                .testTag("word_tts_button"),
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (isTtsSpeaking) BrandCrimson else Color(0xFFF3F6FC),
-                            border = BorderStroke(
-                                1.dp,
-                                if (isTtsSpeaking) BrandCrimson else BrandPrimary.copy(alpha = 0.25f)
-                            )
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (isTtsSpeaking) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                    contentDescription = if (isTtsSpeaking) "Stop Reading" else "Read Aloud",
-                                    tint = if (isTtsSpeaking) Color.White else BrandPrimary,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Text(
-                                    text = if (isTtsSpeaking) "Stop" else "Listen",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isTtsSpeaking) Color.White else TextPrimary
-                                )
                             }
                         }
 
@@ -2016,12 +1933,10 @@ fun WordViewerScreen(
                                                                             openHyperlink(url)
                                                                         }
                                                                     ) {
-                                                                        append(display)
+                                                                        appendScriptAwareWordRun(display, style, selectedFontOverride)
                                                                     }
                                                                 } else {
-                                                                    withStyle(style) {
-                                                                        append(display)
-                                                                    }
+                                                                    appendScriptAwareWordRun(display, style, selectedFontOverride)
                                                                 }
                                                             }
                                                         }

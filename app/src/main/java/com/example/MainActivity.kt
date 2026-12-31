@@ -101,6 +101,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import com.example.ui.screens.OfficeWebEditorScreen
 import com.example.ui.screens.PdfOrganizerScreen
 import com.example.ui.screens.RecycleBinScreen
 import com.example.ui.screens.WordViewerScreen
@@ -126,6 +127,7 @@ sealed class AppScreen {
     object Main : AppScreen()
     data class Viewer(val entity: PdfEntity, val initialPage: Int = 1) : AppScreen()
     data class Editor(val file: File) : AppScreen()
+    data class WebOfficeEditor(val entity: PdfEntity) : AppScreen()
     data class Organizer(val file: File, val displayName: String) : AppScreen()
     object RecycleBin : AppScreen()
 }
@@ -333,6 +335,7 @@ fun MainAppContent(
                 DocumentType.OTHER -> AppAnalytics.SCREEN_PDF_VIEWER
             }
             is AppScreen.Editor -> AppAnalytics.SCREEN_PDF_EDITOR
+            is AppScreen.WebOfficeEditor -> "office_web_editor"
             is AppScreen.Organizer -> "pdf_organizer"
             is AppScreen.RecycleBin -> "recycle_bin"
         }
@@ -447,7 +450,10 @@ fun MainAppContent(
                             onDeletePermanently = { entityToDelete ->
                                 currentScreen = AppScreen.Main
                                 viewModel.permanentlyDeletePdf(entityToDelete)
-                            }
+                            },
+                            onEdit = if (screen.entity.documentType != DocumentType.PPT) {
+                                { entityToEdit -> currentScreen = AppScreen.WebOfficeEditor(entityToEdit) }
+                            } else null
                         )
                     }
                     DocumentType.EXCEL -> {
@@ -461,6 +467,9 @@ fun MainAppContent(
                             onDeletePermanently = { entityToDelete ->
                                 currentScreen = AppScreen.Main
                                 viewModel.permanentlyDeletePdf(entityToDelete)
+                            },
+                            onEdit = { entityToEdit ->
+                                currentScreen = AppScreen.WebOfficeEditor(entityToEdit)
                             }
                         )
                     }
@@ -504,6 +513,16 @@ fun MainAppContent(
                 file = screen.file,
                 viewModel = viewModel,
                 onBack = { currentScreen = AppScreen.Main }
+            )
+        }
+
+        is AppScreen.WebOfficeEditor -> {
+            OfficeWebEditorScreen(
+                entity = screen.entity,
+                onBack = { currentScreen = AppScreen.Viewer(screen.entity) },
+                onSaved = { updated ->
+                    currentScreen = AppScreen.Viewer(updated)
+                }
             )
         }
 

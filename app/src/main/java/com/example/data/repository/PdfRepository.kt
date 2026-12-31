@@ -18,6 +18,7 @@ import com.example.data.local.PdfDao
 import com.example.data.local.PdfDatabase
 import com.example.data.local.PdfEntity
 import com.example.data.local.TrashedPdfEntity
+import com.example.util.ExternalStorageHelper
 import com.example.util.PermissionUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -538,6 +539,49 @@ class PdfRepository(private val context: Context) {
                 flushDiscoveredBatches(force = true)
             }
 
+            // Stage 3b: Mounted removable storage volumes (USB OTG pen drives, microSD cards)
+            val removableVolumes = ExternalStorageHelper.getMountedRemovableVolumes(context)
+            for (vol in removableVolumes) {
+                val volDir = vol.directory
+                if (vol.isMounted && volDir != null && volDir.exists() && volDir.canRead()) {
+                    scanDirectoryRecursively(
+                        dir = volDir,
+                        currentDepth = 0,
+                        maxDepth = 5,
+                        visitedDirs = visitedDirs,
+                        onFileFound = { entity, isExternal ->
+                            registerDiscoveredEntity(
+                                entity.copy(folderName = vol.label.ifBlank { entity.folderName }),
+                                isExternalFile = isExternal
+                            )
+                        }
+                    )
+                }
+            }
+            flushDiscoveredBatches(force = true)
+
+            // Stage 3c: Persisted SAF folder trees (pen drives / external folders granted via system picker)
+            val persistedTrees = ExternalStorageHelper.getPersistedTrees(context)
+            for (tree in persistedTrees) {
+                val docs = ExternalStorageHelper.scanTreeDocuments(context, Uri.parse(tree.uriString))
+                for (doc in docs) {
+                    val uriStr = doc.uri.toString()
+                    val entity = PdfEntity(
+                        path = uriStr,
+                        title = doc.name,
+                        uriString = uriStr,
+                        sizeBytes = doc.sizeBytes,
+                        lastModifiedTimestamp = doc.lastModifiedMs,
+                        folderName = doc.folderLabel.ifBlank { tree.label }
+                    )
+                    registerDiscoveredEntity(entity, isExternalFile = true)
+                    if (pendingNew.size >= 50) {
+                        flushDiscoveredBatches(force = false)
+                    }
+                }
+            }
+            flushDiscoveredBatches(force = true)
+
             // Stage 4: Background deduplication, deleted-file pruning, and cache warm-up
             deduplicateDatabaseInternal()
 
@@ -549,6 +593,10 @@ class PdfRepository(private val context: Context) {
 
             for (existing in currentEntities) {
                 if (existing.path in alreadyDeletedPaths || existing.path in pathsToDelete) continue
+                // Preserve SAF external/pen-drive entries even while the USB drive is temporarily unplugged
+                if (existing.path.startsWith("content://") && !existing.path.startsWith("content://media/")) {
+                    continue
+                }
                 val canVerify = if (existing.path.startsWith("content://")) {
                     hasMediaStoreReadAccess
                 } else {
@@ -694,12 +742,61 @@ class PdfRepository(private val context: Context) {
     }
 
     private fun hasKnownDocumentExtension(name: String): Boolean {
-        val lower = name.lowercase()
-        return lower.endsWith(".pdf") ||
-            lower.endsWith(".docx") || lower.endsWith(".doc") || lower.endsWith(".rtf") ||
-            lower.endsWith(".xlsx") || lower.endsWith(".xls") || lower.endsWith(".csv") ||
-            lower.endsWith(".pptx") || lower.endsWith(".ppt") || lower.endsWith(".ppsx") || lower.endsWith(".pps") ||
-            lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".log")
+        return ExternalStorageHelper.isSupportedDocumentName(name)
+    }
+
+    /**
+     * Scans a newly authorized SAF directory tree (e.g., USB OTG pen drive) and inserts
+     * discovered documents into Room immediately. Returns the count of indexed documents.
+     */
+    suspend fun scanAndImportExternalTree(treeUri: Uri): Int = withContext(Dispatchers.IO) {
+        val treeInfo = ExternalStorageHelper.persistTreeUri(context, treeUri)
+        val discovered = ExternalStorageHelper.scanTreeDocuments(context, treeUri)
+        if (discovered.isEmpty()) return@withContext 0
+        val existingByPath = dao.getAllPdfsList().associateBy { it.path }
+        val toInsert = discovered.map { doc ->
+            val uriStr = doc.uri.toString()
+            val prev = existingByPath[uriStr]
+            if (prev != null) {
+                prev.copy(
+                    title = doc.name,
+                    sizeBytes = doc.sizeBytes,
+                    lastModifiedTimestamp = doc.lastModifiedMs,
+                    folderName = doc.folderLabel.ifBlank { treeInfo.label }
+                )
+            } else {
+                PdfEntity(
+                    path = uriStr,
+                    title = doc.name,
+                    uriString = uriStr,
+                    sizeBytes = doc.sizeBytes,
+                    lastModifiedTimestamp = doc.lastModifiedMs,
+                    folderName = doc.folderLabel.ifBlank { treeInfo.label }
+                )
+            }
+        }
+        toInsert.chunked(200).forEach { chunk ->
+            dao.insertPdfs(chunk)
+        }
+        toInsert.size
+    }
+
+    suspend fun removeExternalTreeAndEntries(uriString: String) = withContext(Dispatchers.IO) {
+        ExternalStorageHelper.removeTreeUri(context, uriString)
+        val all = dao.getAllPdfsList()
+        val treePrefix = try {
+            val id = DocumentsContract.getTreeDocumentId(Uri.parse(uriString))
+            "tree/${Uri.encode(id)}"
+        } catch (_: Exception) {
+            uriString
+        }
+        val toRemove = all.filter {
+            it.path.startsWith("content://") &&
+                (it.path.contains(treePrefix, ignoreCase = true) || it.path.startsWith(uriString))
+        }.map { it.path }
+        if (toRemove.isNotEmpty()) {
+            toRemove.chunked(200).forEach { dao.deletePdfsByPaths(it) }
+        }
     }
 
     private fun extensionFromMimeType(mimeType: String?): String? {

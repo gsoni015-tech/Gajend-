@@ -1,9 +1,15 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbManager
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.cache.PdfFastCacheManager
@@ -25,6 +31,9 @@ import com.example.pdf.word.PdfToWordConverter
 import com.example.pdf.word.PdfToWordOptions
 import com.example.pdf.word.PdfToWordOutcome
 import com.example.pdf.word.PdfToWordResult
+import com.example.util.ExternalStorageHelper
+import com.example.util.ExternalTreeInfo
+import com.example.util.ExternalVolumeInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -181,6 +190,24 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     val pendingInitialPage = MutableStateFlow<Int?>(null)
     private var lastScanCompletedAtMs: Long = 0L
 
+    val removableVolumes = MutableStateFlow<List<ExternalVolumeInfo>>(emptyList())
+    val connectedExternalTrees = MutableStateFlow<List<ExternalTreeInfo>>(emptyList())
+    private var usbReceiverRegistered = false
+    private val usbStorageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshExternalStorageState()
+            if (intent?.action == Intent.ACTION_MEDIA_MOUNTED ||
+                intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED
+            ) {
+                viewModelScope.launch {
+                    delay(1200L)
+                    refreshExternalStorageState()
+                    refreshDocuments(force = true)
+                }
+            }
+        }
+    }
+
     val allPdfs = repository.allPdfs.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
@@ -331,11 +358,70 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
         try {
             storageContentObserver.register()
         } catch (_: Throwable) {}
+        try {
+            val mediaFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_MEDIA_MOUNTED)
+                addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+                addAction(Intent.ACTION_MEDIA_REMOVED)
+                addAction(Intent.ACTION_MEDIA_EJECT)
+                addDataScheme("file")
+            }
+            ContextCompat.registerReceiver(
+                application,
+                usbStorageReceiver,
+                mediaFilter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            val usbFilter = IntentFilter().apply {
+                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            }
+            ContextCompat.registerReceiver(
+                application,
+                usbStorageReceiver,
+                usbFilter,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            usbReceiverRegistered = true
+        } catch (_: Throwable) {}
+        refreshExternalStorageState()
         viewModelScope.launch {
             isScanning.value = true
             try {
                 repository.initialize()
                 lastScanCompletedAtMs = System.currentTimeMillis()
+            } finally {
+                isScanning.value = false
+            }
+        }
+    }
+
+    fun refreshExternalStorageState() {
+        val app = getApplication<Application>()
+        removableVolumes.value = ExternalStorageHelper.getMountedRemovableVolumes(app)
+        connectedExternalTrees.value = ExternalStorageHelper.getPersistedTrees(app)
+    }
+
+    fun connectExternalTree(treeUri: Uri, onComplete: (Int) -> Unit = {}) {
+        viewModelScope.launch {
+            isScanning.value = true
+            try {
+                val count = repository.scanAndImportExternalTree(treeUri)
+                refreshExternalStorageState()
+                onComplete(count)
+            } finally {
+                isScanning.value = false
+            }
+        }
+    }
+
+    fun removeExternalTree(uriString: String, onComplete: () -> Unit = {}) {
+        viewModelScope.launch {
+            isScanning.value = true
+            try {
+                repository.removeExternalTreeAndEntries(uriString)
+                refreshExternalStorageState()
+                onComplete()
             } finally {
                 isScanning.value = false
             }
@@ -352,6 +438,12 @@ class PdfViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         storageContentObserver.release()
+        if (usbReceiverRegistered) {
+            try {
+                getApplication<Application>().unregisterReceiver(usbStorageReceiver)
+            } catch (_: Throwable) {}
+            usbReceiverRegistered = false
+        }
     }
 
     fun setSortMode(mode: SortMode) {
