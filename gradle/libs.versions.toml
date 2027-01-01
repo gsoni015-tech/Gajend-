@@ -45,8 +45,7 @@ playServicesAuth = "21.3.0"
 pdfboxAndroid = "2.0.27.0"
 playServicesMlkitOcr = "19.0.2"
 playServicesMlkitOcrDevanagari = "16.0.1"
-mlkitTranslate = "17.0.3"
-mlkitLanguageId = "17.0.6"
+playServicesMlkitLanguageId = "17.0.0"
 
 
 [libraries]
@@ -109,8 +108,7 @@ play-services-auth = { group = "com.google.android.gms", name = "play-services-a
 pdfbox-android = { group = "com.tom-roush", name = "pdfbox-android", version.ref = "pdfboxAndroid" }
 play-services-mlkit-text-recognition = { group = "com.google.android.gms", name = "play-services-mlkit-text-recognition", version.ref = "playServicesMlkitOcr" }
 play-services-mlkit-text-recognition-devanagari = { group = "com.google.android.gms", name = "play-services-mlkit-text-recognition-devanagari", version.ref = "playServicesMlkitOcrDevanagari" }
-mlkit-translate = { group = "com.google.mlkit", name = "translate", version.ref = "mlkitTranslate" }
-mlkit-language-id = { group = "com.google.mlkit", name = "language-id", version.ref = "mlkitLanguageId" }
+play-services-mlkit-language-id = { group = "com.google.android.gms", name = "play-services-mlkit-language-id", version.ref = "playServicesMlkitLanguageId" }
 
 
 [plugins]

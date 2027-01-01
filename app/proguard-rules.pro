@@ -50,11 +50,20 @@
 -keep class com.tom_roush.pdfbox.** { *; }
 -dontwarn com.tom_roush.pdfbox.**
 
-# BouncyCastle / SpongyCastle (used by PdfBox for RC4/AES PDF decryption via reflection)
--keep class org.bouncycastle.** { *; }
--keep,includedescriptorclasses class org.bouncycastle.** { *; }
+# BouncyCastle / SpongyCastle (targeted to packages PdfBox uses for RC4/AES/RSA/SHA/MD5 PDF decryption)
+-keep class org.bouncycastle.jce.provider.** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.AES** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.ARC4** { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.DES** { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.** { *; }
+-keep class org.bouncycastle.crypto.digests.** { *; }
+-keep class org.bouncycastle.crypto.engines.** { *; }
+-keep class org.bouncycastle.crypto.modes.** { *; }
+-keep class org.bouncycastle.crypto.params.** { *; }
+-keep class org.bouncycastle.asn1.** { *; }
+-keep class org.bouncycastle.security.** { *; }
 -dontwarn org.bouncycastle.**
--keep class org.spongycastle.** { *; }
+-keep class org.spongycastle.jce.provider.** { *; }
 -dontwarn org.spongycastle.**
 
 # Suppress benign Java SE AWT/ImageIO warnings from PdfBox on Android

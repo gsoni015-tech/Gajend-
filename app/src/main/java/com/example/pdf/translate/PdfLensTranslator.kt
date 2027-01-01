@@ -12,18 +12,20 @@ import com.example.pdf.text.NormalizedTextRect
 import com.example.pdf.text.PageTextLayout
 import com.example.util.KrutiDevConverter
 import com.google.android.gms.tasks.Task
-import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.languageid.LanguageIdentificationOptions
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
-import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
@@ -32,7 +34,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Metadata for one language supported by on-device Google ML Kit Translation.
+ * Metadata for one supported translation language (pure BCP-47 tag, zero bundled native model).
  */
 data class TranslateLanguageInfo(
     val tag: String,
@@ -72,7 +74,8 @@ data class TranslatedPageOverlay(
     val sourceLangTag: String,
     val targetLangTag: String,
     val blocks: List<TranslatedOverlayBlock>,
-    val usedOcr: Boolean = false
+    val usedOcr: Boolean = false,
+    val fromOfflineCache: Boolean = false
 )
 
 /**
@@ -88,32 +91,47 @@ internal data class SourceLineSegment(
  */
 sealed class TranslationUiStatus {
     data object Idle : TranslationUiStatus()
-    data class DownloadingModel(val languagePairLabel: String) : TranslationUiStatus()
     data class RecognizingPage(val pageNumber: Int) : TranslationUiStatus()
-    data class TranslatingPage(val pageNumber: Int) : TranslationUiStatus()
+    data class TranslatingPage(val pageNumber: Int, val modeLabel: String = "Online") : TranslationUiStatus()
     data class Ready(
         val pageNumber: Int,
         val sourceLangTag: String,
         val targetLangTag: String,
         val blockCount: Int,
-        val usedOcr: Boolean
+        val usedOcr: Boolean,
+        val fromOfflineCache: Boolean = false
     ) : TranslationUiStatus()
     data class Error(val message: String) : TranslationUiStatus()
 }
 
 /**
- * On-device Google Lens–style document translator powered by Google ML Kit Translation +
- * Language Identification + existing PDF text bounds / ML Kit OCR.
+ * Lightweight Online + Offline hybrid Google Lens–style document translator (0 MB native engine!).
  *
- * Every translated block retains normalized [0..1] page coordinates so Compose renders it
- * inside the exact same transform container as the PDF bitmap — zero drift at any zoom level.
+ * - Online: Uses Google Translate neural API (with MyMemory fallback) over OkHttp in batched
+ *   page requests for full sentence context and razor-sharp Indian language quality.
+ * - Offline: Persistently caches every translated page overlay and phrase dictionary on disk so
+ *   revisited pages and recurring phrases work 100% offline with zero native model bloat.
+ * - Language Detection & OCR: Uses unbundled Google Play Services ML Kit (0 MB inside APK).
  */
 object PdfLensTranslator {
 
     private const val MAX_RENDER_DIM_PX = 1600
-    private const val MAX_CACHED_PAGES = 48
-    private const val MAX_CACHED_TRANSLATORS = 4
-    private const val MAX_CACHED_STRINGS = 1600
+    private const val MAX_CACHED_PAGES = 60
+    private const val MAX_CACHED_STRINGS = 4000
+    private const val MAX_DISK_PAGE_FILES = 80
+    private const val MAX_BATCH_CHARS = 1800
+    private const val CACHE_DIR_NAME = "translate_cache"
+    private const val PAGES_DIR_NAME = "pages"
+    private const val PHRASE_DICT_FILE = "phrases_v1.json"
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     val AUTO_LANGUAGE = TranslateLanguageInfo(
         tag = TranslateLanguageInfo.AUTO_TAG,
@@ -122,36 +140,11 @@ object PdfLensTranslator {
     )
 
     val SUPPORTED_LANGUAGES: List<TranslateLanguageInfo> = listOf(
-        TranslateLanguageInfo(TranslateLanguage.HINDI, "Hindi", "हिन्दी"),
-        TranslateLanguageInfo(TranslateLanguage.ENGLISH, "English", "English"),
-        TranslateLanguageInfo(TranslateLanguage.MARATHI, "Marathi", "मराठी"),
-        TranslateLanguageInfo(TranslateLanguage.GUJARATI, "Gujarati", "ગુજરાતી"),
-        TranslateLanguageInfo(TranslateLanguage.BENGALI, "Bengali", "বাংলা"),
-        TranslateLanguageInfo(TranslateLanguage.TAMIL, "Tamil", "தமிழ்"),
-        TranslateLanguageInfo(TranslateLanguage.TELUGU, "Telugu", "తెలుగు"),
-        TranslateLanguageInfo(TranslateLanguage.KANNADA, "Kannada", "ಕನ್ನಡ"),
-        TranslateLanguageInfo(TranslateLanguage.URDU, "Urdu", "اردو", isRtl = true),
-        TranslateLanguageInfo(TranslateLanguage.SPANISH, "Spanish", "Español"),
-        TranslateLanguageInfo(TranslateLanguage.FRENCH, "French", "Français"),
-        TranslateLanguageInfo(TranslateLanguage.GERMAN, "German", "Deutsch"),
-        TranslateLanguageInfo(TranslateLanguage.ARABIC, "Arabic", "العربية", isRtl = true),
-        TranslateLanguageInfo(TranslateLanguage.RUSSIAN, "Russian", "Русский"),
-        TranslateLanguageInfo(TranslateLanguage.CHINESE, "Chinese", "中文"),
-        TranslateLanguageInfo(TranslateLanguage.JAPANESE, "Japanese", "日本語"),
-        TranslateLanguageInfo(TranslateLanguage.KOREAN, "Korean", "한국어"),
-        TranslateLanguageInfo(TranslateLanguage.PORTUGUESE, "Portuguese", "Português"),
-        TranslateLanguageInfo(TranslateLanguage.ITALIAN, "Italian", "Italiano"),
-        TranslateLanguageInfo(TranslateLanguage.DUTCH, "Dutch", "Nederlands"),
-        TranslateLanguageInfo(TranslateLanguage.TURKISH, "Turkish", "Türkçe"),
-        TranslateLanguageInfo(TranslateLanguage.INDONESIAN, "Indonesian", "Bahasa Indonesia"),
-        TranslateLanguageInfo(TranslateLanguage.VIETNAMESE, "Vietnamese", "Tiếng Việt"),
-        TranslateLanguageInfo(TranslateLanguage.THAI, "Thai", "ไทย"),
-        TranslateLanguageInfo(TranslateLanguage.POLISH, "Polish", "Polski"),
-        TranslateLanguageInfo(TranslateLanguage.UKRAINIAN, "Ukrainian", "Українська"),
-        TranslateLanguageInfo(TranslateLanguage.GREEK, "Greek", "Ελληνικά"),
-        TranslateLanguageInfo(TranslateLanguage.PERSIAN, "Persian", "فارسی", isRtl = true),
-        TranslateLanguageInfo(TranslateLanguage.HEBREW, "Hebrew", "עברית", isRtl = true),
-        TranslateLanguageInfo(TranslateLanguage.SWAHILI, "Swahili", "Kiswahili")
+        TranslateLanguageInfo("hi", "Hindi", "हिन्दी"),
+        TranslateLanguageInfo("en", "English", "English"),
+        TranslateLanguageInfo("mr", "Marathi", "मराठी"),
+        TranslateLanguageInfo("gu", "Gujarati", "ગુજરાતી"),
+        TranslateLanguageInfo("bn", "Bengali", "বাংলা")
     )
 
     private val SUPPORTED_BY_TAG: Map<String, TranslateLanguageInfo> =
@@ -165,16 +158,6 @@ object PdfLensTranslator {
         )
     }
 
-    private val translatorCache = object : LinkedHashMap<String, Translator>(6, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Translator>?): Boolean {
-            if (size > MAX_CACHED_TRANSLATORS) {
-                runCatching { eldest?.value?.close() }
-                return true
-            }
-            return false
-        }
-    }
-
     private val pageOverlayCache =
         object : LinkedHashMap<String, TranslatedPageOverlay>(16, 0.75f, true) {
             override fun removeEldestEntry(
@@ -182,11 +165,14 @@ object PdfLensTranslator {
             ): Boolean = size > MAX_CACHED_PAGES
         }
 
-    private val stringCache = object : LinkedHashMap<String, String>(64, 0.75f, true) {
+    private val stringCache = object : LinkedHashMap<String, String>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
             return size > MAX_CACHED_STRINGS
         }
     }
+
+    @Volatile
+    private var phraseDictLoaded = false
 
     fun resolveLanguage(tag: String): TranslateLanguageInfo? {
         if (tag == TranslateLanguageInfo.AUTO_TAG) return AUTO_LANGUAGE
@@ -201,12 +187,14 @@ object PdfLensTranslator {
         return SUPPORTED_BY_TAG[tag]?.isRtl == true
     }
 
-    fun clearCaches() {
+    fun clearCaches(context: Context? = null) {
         synchronized(pageOverlayCache) { pageOverlayCache.clear() }
-        synchronized(stringCache) { stringCache.clear() }
-        synchronized(translatorCache) {
-            translatorCache.values.forEach { runCatching { it.close() } }
-            translatorCache.clear()
+        synchronized(stringCache) {
+            stringCache.clear()
+            phraseDictLoaded = false
+        }
+        if (context != null) {
+            runCatching { File(context.filesDir, CACHE_DIR_NAME).deleteRecursively() }
         }
     }
 
@@ -255,7 +243,6 @@ object PdfLensTranslator {
             .filter { it.text.isNotBlank() && it.rect.isValid() }
         if (validEntries.isEmpty()) return emptyList()
 
-        // Sort top-to-bottom into baseline rows, then left-to-right within each row.
         val sortedByY = validEntries.sortedBy { it.rect.centerY }
         val rows = mutableListOf<MutableList<com.example.pdf.text.PdfTextSpan>>()
 
@@ -308,7 +295,6 @@ object PdfLensTranslator {
                 } else {
                     val avgH = ((lastHeight + span.rect.height) * 0.5f).coerceAtLeast(0.005f)
                     val gap = span.rect.left - prev.right
-                    // Keep separate columns & table cells distinct.
                     val columnSplitThreshold = max(avgH * 2.2f, 0.032f)
                     if (gap > columnSplitThreshold) {
                         flush()
@@ -319,7 +305,6 @@ object PdfLensTranslator {
                         if (gap > avgH * 0.15f && !currentText.endsWith(" ")) {
                             currentText.append(' ')
                         } else if (!currentText.endsWith("-") && gap >= -avgH * 0.1f && !currentText.endsWith(" ")) {
-                            // Add a space between adjacent word spans produced by OCR/PDF extraction
                             currentText.append(' ')
                         }
                         currentText.append(piece)
@@ -340,7 +325,7 @@ object PdfLensTranslator {
     }
 
     /**
-     * Heuristic fallback when ML Kit Language ID returns "und" or runs on short script text.
+     * Heuristic fallback when Play Services Language ID returns "und" or is offline/unavailable.
      */
     internal fun detectScriptLanguageFallback(text: String): String {
         var devanagari = 0
@@ -380,32 +365,31 @@ object PdfLensTranslator {
         }
 
         val scores = listOf(
-            TranslateLanguage.HINDI to devanagari,
-            TranslateLanguage.BENGALI to bengali,
-            TranslateLanguage.GUJARATI to gujarati,
-            TranslateLanguage.TAMIL to tamil,
-            TranslateLanguage.TELUGU to telugu,
-            TranslateLanguage.KANNADA to kannada,
-            TranslateLanguage.ARABIC to arabic,
-            TranslateLanguage.RUSSIAN to cyrillic,
-            TranslateLanguage.GREEK to greek,
-            TranslateLanguage.HEBREW to hebrew,
-            TranslateLanguage.THAI to thai,
-            TranslateLanguage.KOREAN to hangul,
-            TranslateLanguage.JAPANESE to kana,
-            TranslateLanguage.CHINESE to han,
-            TranslateLanguage.ENGLISH to latin
+            "hi" to devanagari,
+            "bn" to bengali,
+            "gu" to gujarati,
+            "ta" to tamil,
+            "te" to telugu,
+            "kn" to kannada,
+            "ar" to arabic,
+            "ru" to cyrillic,
+            "el" to greek,
+            "he" to hebrew,
+            "th" to thai,
+            "ko" to hangul,
+            "ja" to kana,
+            "zh" to han,
+            "en" to latin
         )
-        return scores.maxByOrNull { it.second }?.takeIf { it.second > 0 }?.first
-            ?: TranslateLanguage.ENGLISH
+        return scores.maxByOrNull { it.second }?.takeIf { it.second > 0 }?.first ?: "en"
     }
 
     /**
-     * Identifies the dominant language of a page sample via ML Kit with script fallback.
+     * Identifies the dominant language of a page sample via unbundled ML Kit with script fallback.
      */
     suspend fun identifySourceLanguage(sampleText: String): String = withContext(Dispatchers.Default) {
         val clean = sampleText.take(600).trim()
-        if (clean.isEmpty()) return@withContext TranslateLanguage.ENGLISH
+        if (clean.isEmpty()) return@withContext "en"
         val mlTag = runCatching {
             languageIdentifier.identifyLanguage(clean).awaitTask()
         }.getOrNull()
@@ -431,8 +415,7 @@ object PdfLensTranslator {
         val r = (rect.right * w).roundToInt().coerceIn(l, w - 1)
         val b = (rect.bottom * h).roundToInt().coerceIn(t, h - 1)
 
-        // Sample border pixels around the box perimeter for clean paper/banner background color
-        val borderColors = IntArray(16)
+        val borderColors = IntArray(12)
         var bc = 0
         fun addBorder(px: Int, py: Int) {
             if (bc < borderColors.size) {
@@ -464,7 +447,6 @@ object PdfLensTranslator {
         }
 
         val bgLum = relativeLuminance(bgColor)
-        // Pick the highest-contrast ink sample inside the text box, falling back to dark charcoal / white
         var bestInk = if (bgLum > 0.45) 0xFF111827.toInt() else Color.WHITE
         var bestDiff = 0.0
         val stepX = max(1, (r - l) / 8)
@@ -484,7 +466,6 @@ object PdfLensTranslator {
             py += stepY
         }
 
-        // Enforce crisp readability even on low-contrast scanned pages
         val finalText = if (bestDiff >= 0.30) {
             bestInk
         } else {
@@ -501,8 +482,70 @@ object PdfLensTranslator {
     }
 
     /**
-     * Translates a single PDF page in-place while preserving exact normalized [0..1] word/line positions.
-     * Automatically falls back to on-device ML Kit OCR for scanned/image-only pages.
+     * Parses a Google Translate `client=gtx` JSON array response into a joined translated string.
+     */
+    internal fun parseGoogleTranslateResponse(jsonBody: String): String? {
+        return runCatching {
+            val root = JSONArray(jsonBody)
+            val sentences = root.optJSONArray(0) ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until sentences.length()) {
+                val item = sentences.optJSONArray(i) ?: continue
+                val piece = item.optString(0, "")
+                sb.append(piece)
+            }
+            sb.toString().takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    /**
+     * Parses a Google Translate `client=gtx` JSON array response including detected source language.
+     */
+    private fun parseGoogleTranslateResponseWithDetectedLang(jsonBody: String): Pair<String, String?>? {
+        return runCatching {
+            val root = JSONArray(jsonBody)
+            val text = parseGoogleTranslateResponse(jsonBody) ?: return null
+            val detected = root.optString(2, "").takeIf { it.isNotBlank() }
+            text to detected
+        }.getOrNull()
+    }
+
+    /**
+     * Parses a MyMemory backup translation API JSON response.
+     */
+    internal fun parseMyMemoryResponse(jsonBody: String): String? {
+        return runCatching {
+            val root = JSONObject(jsonBody)
+            val data = root.optJSONObject("responseData") ?: return null
+            val translated = data.optString("translatedText", "").trim()
+            translated.takeIf { it.isNotBlank() && !it.startsWith("MYMEMORY WARNING", ignoreCase = true) }
+        }.getOrNull()
+    }
+
+    /**
+     * Splits a list of source lines into HTTP-friendly batches keeping each request compact.
+     */
+    internal fun buildTranslationBatches(lines: List<String>, maxChars: Int = MAX_BATCH_CHARS): List<List<String>> {
+        if (lines.isEmpty()) return emptyList()
+        val batches = mutableListOf<MutableList<String>>()
+        var current = mutableListOf<String>()
+        var currentLen = 0
+        for (line in lines) {
+            val addLen = line.length + 1
+            if (current.isNotEmpty() && currentLen + addLen > maxChars) {
+                batches.add(current)
+                current = mutableListOf()
+                currentLen = 0
+            }
+            current.add(line)
+            currentLen += addLen
+        }
+        if (current.isNotEmpty()) batches.add(current)
+        return batches
+    }
+
+    /**
+     * Online + Offline hybrid page translation preserving exact normalized [0..1] word/line positions.
      */
     suspend fun translatePage(
         context: Context,
@@ -516,25 +559,45 @@ object PdfLensTranslator {
         onStatus: ((TranslationUiStatus) -> Unit)? = null
     ): Result<TranslatedPageOverlay> = withContext(Dispatchers.IO) {
         try {
-            val cached = getCachedPageOverlay(docCacheKey, pageIndex, sourceLangTag, targetLangTag)
-            if (cached != null) {
+            ensurePhraseDictLoaded(context)
+
+            val cacheKey = buildPageCacheKey(docCacheKey, pageIndex, sourceLangTag, targetLangTag)
+            // 1. Memory cache hit (0ms)
+            synchronized(pageOverlayCache) { pageOverlayCache[cacheKey] }?.let { cached ->
                 onStatus?.invoke(
                     TranslationUiStatus.Ready(
                         pageNumber = pageIndex + 1,
                         sourceLangTag = cached.sourceLangTag,
                         targetLangTag = cached.targetLangTag,
                         blockCount = cached.blocks.size,
-                        usedOcr = cached.usedOcr
+                        usedOcr = cached.usedOcr,
+                        fromOfflineCache = cached.fromOfflineCache
                     )
                 )
                 return@withContext Result.success(cached)
+            }
+
+            // 2. Persistent offline disk cache hit (works 100% without internet!)
+            readPageOverlayFromDisk(context, cacheKey)?.let { diskOverlay ->
+                val offlineTagged = diskOverlay.copy(fromOfflineCache = true)
+                synchronized(pageOverlayCache) { pageOverlayCache[cacheKey] = offlineTagged }
+                onStatus?.invoke(
+                    TranslationUiStatus.Ready(
+                        pageNumber = pageIndex + 1,
+                        sourceLangTag = offlineTagged.sourceLangTag,
+                        targetLangTag = offlineTagged.targetLangTag,
+                        blockCount = offlineTagged.blocks.size,
+                        usedOcr = offlineTagged.usedOcr,
+                        fromOfflineCache = true
+                    )
+                )
+                return@withContext Result.success(offlineTagged)
             }
 
             coroutineContext.ensureActive()
             var renderedBitmap: Bitmap? = null
             var usedOcr = false
             try {
-                // Render the page once for background color sampling (and OCR if needed).
                 renderedBitmap = renderPageBitmapForTranslate(context, file, uriString, pageIndex)
 
                 var activeLayout = existingLayout?.takeIf { it.spans.isNotEmpty() }
@@ -543,7 +606,7 @@ object PdfLensTranslator {
                 if (segments.isEmpty()) {
                     onStatus?.invoke(TranslationUiStatus.RecognizingPage(pageIndex + 1))
                     if (renderedBitmap != null) {
-                        val ocrMode = if (sourceLangTag == TranslateLanguage.ENGLISH) {
+                        val ocrMode = if (sourceLangTag == "en") {
                             OcrLanguageMode.ENGLISH_ONLY
                         } else {
                             OcrLanguageMode.HINDI_AND_ENGLISH
@@ -565,7 +628,7 @@ object PdfLensTranslator {
                 if (segments.isEmpty()) {
                     val emptyOverlay = TranslatedPageOverlay(
                         pageIndex = pageIndex,
-                        sourceLangTag = if (sourceLangTag == TranslateLanguageInfo.AUTO_TAG) TranslateLanguage.ENGLISH else sourceLangTag,
+                        sourceLangTag = if (sourceLangTag == TranslateLanguageInfo.AUTO_TAG) "en" else sourceLangTag,
                         targetLangTag = targetLangTag,
                         blocks = emptyList(),
                         usedOcr = usedOcr
@@ -574,17 +637,15 @@ object PdfLensTranslator {
                 }
 
                 coroutineContext.ensureActive()
-                val resolvedSource = if (sourceLangTag == TranslateLanguageInfo.AUTO_TAG) {
+                val detectedSource = if (sourceLangTag == TranslateLanguageInfo.AUTO_TAG) {
                     val sample = segments.take(18).joinToString(" ") { it.text }
                     identifySourceLanguage(sample)
                 } else {
                     sourceLangTag
                 }
-
                 val isTargetRtl = isRtlLanguage(targetLangTag)
 
-                // Short-circuit if source and target are already the same language
-                if (resolvedSource == targetLangTag) {
+                if (detectedSource == targetLangTag) {
                     val sameBlocks = segments.map { seg ->
                         val (bg, fg) = sampleSegmentColors(renderedBitmap, seg.rect)
                         TranslatedOverlayBlock(
@@ -598,18 +659,15 @@ object PdfLensTranslator {
                     }
                     val overlay = TranslatedPageOverlay(
                         pageIndex = pageIndex,
-                        sourceLangTag = resolvedSource,
+                        sourceLangTag = detectedSource,
                         targetLangTag = targetLangTag,
                         blocks = sameBlocks,
                         usedOcr = usedOcr
                     )
-                    synchronized(pageOverlayCache) {
-                        pageOverlayCache[buildPageCacheKey(docCacheKey, pageIndex, sourceLangTag, targetLangTag)] = overlay
-                    }
                     onStatus?.invoke(
                         TranslationUiStatus.Ready(
                             pageNumber = pageIndex + 1,
-                            sourceLangTag = resolvedSource,
+                            sourceLangTag = detectedSource,
                             targetLangTag = targetLangTag,
                             blockCount = sameBlocks.size,
                             usedOcr = usedOcr
@@ -618,76 +676,99 @@ object PdfLensTranslator {
                     return@withContext Result.success(overlay)
                 }
 
-                val translator = getOrCreateTranslator(resolvedSource, targetLangTag)
-                val pairLabel = "${displayNameFor(resolvedSource)} → ${displayNameFor(targetLangTag)}"
-                onStatus?.invoke(TranslationUiStatus.DownloadingModel(pairLabel))
-
-                val conditions = DownloadConditions.Builder().build()
-                try {
-                    translator.downloadModelIfNeeded(conditions).awaitTask()
-                } catch (e: Throwable) {
-                    val msg = e.localizedMessage.orEmpty()
-                    val friendly = if (msg.contains("network", ignoreCase = true) ||
-                        msg.contains("internet", ignoreCase = true) ||
-                        msg.contains("connect", ignoreCase = true) ||
-                        msg.contains("download", ignoreCase = true)
-                    ) {
-                        "Connect to internet briefly once to download the $pairLabel language pack."
-                    } else {
-                        "Could not download $pairLabel model: ${msg.ifBlank { "please try again." }}"
+                // 3. Check persistent offline phrase dictionary first (hits translate offline in 0ms)
+                val translations = HashMap<String, String>(segments.size)
+                val missingLines = mutableListOf<String>()
+                val seenMissing = HashSet<String>()
+                for (seg in segments) {
+                    val phraseKey = "$detectedSource|$targetLangTag|${seg.text}"
+                    val cachedStr = synchronized(stringCache) { stringCache[phraseKey] }
+                    if (cachedStr != null) {
+                        translations[seg.text] = cachedStr
+                    } else if (seenMissing.add(seg.text)) {
+                        missingLines.add(seg.text)
                     }
-                    onStatus?.invoke(TranslationUiStatus.Error(friendly))
-                    return@withContext Result.failure(IllegalStateException(friendly, e))
                 }
 
-                coroutineContext.ensureActive()
-                onStatus?.invoke(TranslationUiStatus.TranslatingPage(pageIndex + 1))
+                var finalSource = detectedSource
+                var usedOfflineOnly = missingLines.isEmpty()
 
-                val blocks = ArrayList<TranslatedOverlayBlock>(segments.size)
-                for (seg in segments) {
-                    coroutineContext.ensureActive()
-                    val cacheKey = "$resolvedSource|$targetLangTag|${seg.text}"
-                    val cachedStr = synchronized(stringCache) { stringCache[cacheKey] }
-                    val translated = if (cachedStr != null) {
-                        cachedStr
-                    } else {
-                        val out = runCatching { translator.translate(seg.text).awaitTask().trim() }
-                            .getOrNull()
-                            ?.takeIf { it.isNotBlank() }
-                            ?: seg.text
-                        synchronized(stringCache) { stringCache[cacheKey] = out }
-                        out
+                if (missingLines.isNotEmpty()) {
+                    onStatus?.invoke(TranslationUiStatus.TranslatingPage(pageIndex + 1, modeLabel = "Google Translate"))
+                    val batches = buildTranslationBatches(missingLines)
+                    var anyNetworkSuccess = false
+                    var lastFailure: Throwable? = null
+
+                    for (batch in batches) {
+                        coroutineContext.ensureActive()
+                        val onlineRes = translateBatchOnline(batch, detectedSource, targetLangTag)
+                        if (onlineRes != null) {
+                            anyNetworkSuccess = true
+                            val (batchMap, apiDetected) = onlineRes
+                            if (!apiDetected.isNullOrBlank() && sourceLangTag == TranslateLanguageInfo.AUTO_TAG) {
+                                finalSource = apiDetected
+                            }
+                            synchronized(stringCache) {
+                                batchMap.forEach { (orig, tr) ->
+                                    translations[orig] = tr
+                                    stringCache["$detectedSource|$targetLangTag|$orig"] = tr
+                                    if (finalSource != detectedSource) {
+                                        stringCache["$finalSource|$targetLangTag|$orig"] = tr
+                                    }
+                                }
+                            }
+                        } else {
+                            lastFailure = IllegalStateException("Network unavailable")
+                        }
                     }
+
+                    if (anyNetworkSuccess) {
+                        savePhraseDictToDisk(context)
+                    } else if (translations.isEmpty()) {
+                        val msg = "Offline: connect briefly to translate new pages. Previously translated pages work offline."
+                        onStatus?.invoke(TranslationUiStatus.Error(msg))
+                        return@withContext Result.failure(lastFailure ?: IllegalStateException(msg))
+                    } else {
+                        usedOfflineOnly = true
+                    }
+                }
+
+                val blocks = segments.map { seg ->
                     val (bg, fg) = sampleSegmentColors(renderedBitmap, seg.rect)
-                    blocks.add(
-                        TranslatedOverlayBlock(
-                            rect = seg.rect,
-                            originalText = seg.text,
-                            translatedText = translated,
-                            isRtl = isTargetRtl,
-                            backgroundColorArgb = bg,
-                            textColorArgb = fg
-                        )
+                    val out = translations[seg.text] ?: seg.text
+                    TranslatedOverlayBlock(
+                        rect = seg.rect,
+                        originalText = seg.text,
+                        translatedText = out,
+                        isRtl = isTargetRtl,
+                        backgroundColorArgb = bg,
+                        textColorArgb = fg
                     )
                 }
 
                 val overlay = TranslatedPageOverlay(
                     pageIndex = pageIndex,
-                    sourceLangTag = resolvedSource,
+                    sourceLangTag = finalSource,
                     targetLangTag = targetLangTag,
                     blocks = blocks,
-                    usedOcr = usedOcr
+                    usedOcr = usedOcr,
+                    fromOfflineCache = usedOfflineOnly
                 )
-                synchronized(pageOverlayCache) {
-                    pageOverlayCache[buildPageCacheKey(docCacheKey, pageIndex, sourceLangTag, targetLangTag)] = overlay
+
+                // Save complete page overlay persistently ONLY when all lines succeeded (no partial stale cache)
+                if (missingLines.all { translations.containsKey(it) }) {
+                    synchronized(pageOverlayCache) { pageOverlayCache[cacheKey] = overlay }
+                    savePageOverlayToDisk(context, cacheKey, overlay)
                 }
+
                 onStatus?.invoke(
                     TranslationUiStatus.Ready(
                         pageNumber = pageIndex + 1,
-                        sourceLangTag = resolvedSource,
+                        sourceLangTag = finalSource,
                         targetLangTag = targetLangTag,
                         blockCount = blocks.size,
-                        usedOcr = usedOcr
+                        usedOcr = usedOcr,
+                        fromOfflineCache = usedOfflineOnly
                     )
                 )
                 Result.success(overlay)
@@ -705,18 +786,197 @@ object PdfLensTranslator {
         }
     }
 
-    private fun getOrCreateTranslator(sourceTag: String, targetTag: String): Translator {
-        val key = "$sourceTag->$targetTag"
-        synchronized(translatorCache) {
-            translatorCache[key]?.let { return it }
-            val options = TranslatorOptions.Builder()
-                .setSourceLanguage(sourceTag)
-                .setTargetLanguage(targetTag)
-                .build()
-            val translator = Translation.getClient(options)
-            translatorCache[key] = translator
-            return translator
+    /**
+     * Translates a batch of lines via Google Translate public endpoint (full sentence context),
+     * falling back to MyMemory API per line if needed.
+     */
+    private fun translateBatchOnline(
+        lines: List<String>,
+        sourceTag: String,
+        targetTag: String
+    ): Pair<Map<String, String>, String?>? {
+        if (lines.isEmpty()) return emptyMap<String, String>() to null
+        val sanitized = lines.map { it.replace('\n', ' ').replace('\r', ' ').trim() }
+        val joined = sanitized.joinToString("\n")
+        val googleRes = callGoogleTranslate(joined, sourceTag, targetTag)
+        if (googleRes != null) {
+            val (translatedBlob, detectedLang) = googleRes
+            val splitOut = translatedBlob.split('\n').map { it.trim() }
+            if (splitOut.size == lines.size) {
+                val map = LinkedHashMap<String, String>(lines.size)
+                for (i in lines.indices) {
+                    map[lines[i]] = splitOut[i].ifBlank { lines[i] }
+                }
+                return map to detectedLang
+            }
+            // Line count differed -> translate each line individually for 100% alignment
+            val fallbackMap = LinkedHashMap<String, String>(lines.size)
+            var gotAny = false
+            for (i in lines.indices) {
+                val single = callGoogleTranslate(sanitized[i], sourceTag, targetTag)?.first
+                    ?: callMyMemory(sanitized[i], sourceTag, targetTag)
+                if (!single.isNullOrBlank()) {
+                    fallbackMap[lines[i]] = single
+                    gotAny = true
+                }
+            }
+            return if (gotAny) fallbackMap to detectedLang else null
         }
+
+        // Primary failed -> try MyMemory backup per line
+        val backupMap = LinkedHashMap<String, String>(lines.size)
+        var gotAny = false
+        for (i in lines.indices) {
+            val out = callMyMemory(sanitized[i], sourceTag, targetTag)
+            if (!out.isNullOrBlank()) {
+                backupMap[lines[i]] = out
+                gotAny = true
+            }
+        }
+        return if (gotAny) backupMap to null else null
+    }
+
+    private fun callGoogleTranslate(text: String, sourceTag: String, targetTag: String): Pair<String, String?>? {
+        return runCatching {
+            val encoded = URLEncoder.encode(text, "UTF-8")
+            val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sourceTag&tl=$targetTag&dt=t&q=$encoded"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                parseGoogleTranslateResponseWithDetectedLang(body)
+            }
+        }.getOrNull()
+    }
+
+    private fun callMyMemory(text: String, sourceTag: String, targetTag: String): String? {
+        return runCatching {
+            val encoded = URLEncoder.encode(text, "UTF-8")
+            val pair = "${if (sourceTag == "auto") "en" else sourceTag}|$targetTag"
+            val url = "https://api.mymemory.translated.net/get?q=$encoded&langpair=$pair"
+            val req = Request.Builder().url(url).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                parseMyMemoryResponse(body)
+            }
+        }.getOrNull()
+    }
+
+    private fun ensurePhraseDictLoaded(context: Context) {
+        synchronized(stringCache) {
+            if (phraseDictLoaded) return
+            phraseDictLoaded = true
+            runCatching {
+                val dictFile = File(File(context.filesDir, CACHE_DIR_NAME), PHRASE_DICT_FILE)
+                if (!dictFile.exists()) return
+                val obj = JSONObject(dictFile.readText())
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "")
+                    if (v.isNotBlank()) stringCache[k] = v
+                }
+            }
+        }
+    }
+
+    private fun savePhraseDictToDisk(context: Context) {
+        runCatching {
+            val dir = File(context.filesDir, CACHE_DIR_NAME).apply { mkdirs() }
+            val dictFile = File(dir, PHRASE_DICT_FILE)
+            val obj = JSONObject()
+            synchronized(stringCache) {
+                for ((k, v) in stringCache) {
+                    obj.put(k, v)
+                }
+            }
+            dictFile.writeText(obj.toString())
+        }
+    }
+
+    private fun hashKey(key: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(28)
+    }
+
+    private fun savePageOverlayToDisk(context: Context, key: String, overlay: TranslatedPageOverlay) {
+        runCatching {
+            val pagesDir = File(File(context.filesDir, CACHE_DIR_NAME), PAGES_DIR_NAME).apply { mkdirs() }
+            val file = File(pagesDir, "${hashKey(key)}.json")
+            val blocksArr = JSONArray()
+            for (b in overlay.blocks) {
+                blocksArr.put(
+                    JSONObject().apply {
+                        put("l", b.rect.left.toDouble())
+                        put("t", b.rect.top.toDouble())
+                        put("r", b.rect.right.toDouble())
+                        put("b", b.rect.bottom.toDouble())
+                        put("o", b.originalText)
+                        put("tr", b.translatedText)
+                        put("rtl", b.isRtl)
+                        put("bg", b.backgroundColorArgb)
+                        put("fg", b.textColorArgb)
+                    }
+                )
+            }
+            val root = JSONObject().apply {
+                put("p", overlay.pageIndex)
+                put("s", overlay.sourceLangTag)
+                put("t", overlay.targetLangTag)
+                put("ocr", overlay.usedOcr)
+                put("blocks", blocksArr)
+            }
+            file.writeText(root.toString())
+
+            // Enforce bounded offline disk cache
+            val allFiles = pagesDir.listFiles()?.sortedBy { it.lastModified() }.orEmpty()
+            if (allFiles.size > MAX_DISK_PAGE_FILES) {
+                allFiles.take(allFiles.size - MAX_DISK_PAGE_FILES).forEach { runCatching { it.delete() } }
+            }
+        }
+    }
+
+    private fun readPageOverlayFromDisk(context: Context, key: String): TranslatedPageOverlay? {
+        return runCatching {
+            val pagesDir = File(File(context.filesDir, CACHE_DIR_NAME), PAGES_DIR_NAME)
+            val file = File(pagesDir, "${hashKey(key)}.json")
+            if (!file.exists()) return null
+            val root = JSONObject(file.readText())
+            val blocksArr = root.optJSONArray("blocks") ?: return null
+            val blocks = ArrayList<TranslatedOverlayBlock>(blocksArr.length())
+            for (i in 0 until blocksArr.length()) {
+                val o = blocksArr.optJSONObject(i) ?: continue
+                val rect = NormalizedTextRect(
+                    left = o.optDouble("l", 0.0).toFloat(),
+                    top = o.optDouble("t", 0.0).toFloat(),
+                    right = o.optDouble("r", 0.0).toFloat(),
+                    bottom = o.optDouble("b", 0.0).toFloat()
+                )
+                if (!rect.isValid()) continue
+                blocks.add(
+                    TranslatedOverlayBlock(
+                        rect = rect,
+                        originalText = o.optString("o", ""),
+                        translatedText = o.optString("tr", ""),
+                        isRtl = o.optBoolean("rtl", false),
+                        backgroundColorArgb = o.optInt("bg", Color.WHITE),
+                        textColorArgb = o.optInt("fg", 0xFF111827.toInt())
+                    )
+                )
+            }
+            TranslatedPageOverlay(
+                pageIndex = root.optInt("p", 0),
+                sourceLangTag = root.optString("s", "en"),
+                targetLangTag = root.optString("t", "hi"),
+                blocks = blocks,
+                usedOcr = root.optBoolean("ocr", false),
+                fromOfflineCache = true
+            )
+        }.getOrNull()
     }
 
     private fun renderPageBitmapForTranslate(

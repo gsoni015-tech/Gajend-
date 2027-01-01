@@ -286,8 +286,7 @@ fun PdfTranslateFloatingBar(
         sourceInfo?.englishName ?: sourceLangTag.uppercase()
     }
     val targetLabel = targetInfo?.englishName ?: targetLangTag.uppercase()
-    val isBusy = status is TranslationUiStatus.DownloadingModel ||
-        status is TranslationUiStatus.RecognizingPage ||
+    val isBusy = status is TranslationUiStatus.RecognizingPage ||
         status is TranslationUiStatus.TranslatingPage
 
     Surface(
@@ -439,16 +438,18 @@ fun PdfTranslateFloatingBar(
                         )
                     }
                     val statusText = when (status) {
-                        is TranslationUiStatus.DownloadingModel ->
-                            "Downloading ${status.languagePairLabel} offline pack…"
                         is TranslationUiStatus.RecognizingPage ->
                             "Reading scanned text on page ${status.pageNumber} (OCR)…"
                         is TranslationUiStatus.TranslatingPage ->
-                            "Translating page ${status.pageNumber} in-place…"
+                            "Translating page ${status.pageNumber} (${status.modeLabel})…"
                         is TranslationUiStatus.Ready -> {
                             val srcName = PdfLensTranslator.displayNameFor(status.sourceLangTag)
                             val dstName = PdfLensTranslator.displayNameFor(status.targetLangTag)
-                            val modeLabel = if (showTranslated) "Translated" else "Showing original"
+                            val modeLabel = when {
+                                !showTranslated -> "Showing original"
+                                status.fromOfflineCache -> "Offline cache"
+                                else -> "Translated"
+                            }
                             val ocrSuffix = if (status.usedOcr) " • OCR" else ""
                             "$modeLabel: $srcName → $dstName (${status.blockCount} lines$ocrSuffix)"
                         }
@@ -487,7 +488,7 @@ fun PdfTranslateFloatingBar(
 }
 
 /**
- * Searchable multi-language picker supporting 30+ Indian and global languages.
+ * Compact language picker with the 5 most commonly used document languages.
  */
 @Composable
 fun TranslateLanguagePickerDialog(
@@ -497,21 +498,11 @@ fun TranslateLanguagePickerDialog(
     onSelect: (TranslateLanguageInfo) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var query by remember { mutableStateOf("") }
     val allOptions = remember(includeAutoDetect) {
         if (includeAutoDetect) {
             listOf(PdfLensTranslator.AUTO_LANGUAGE) + PdfLensTranslator.SUPPORTED_LANGUAGES
         } else {
             PdfLensTranslator.SUPPORTED_LANGUAGES
-        }
-    }
-    val filtered = remember(query, allOptions) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) allOptions
-        else allOptions.filter {
-            it.englishName.lowercase().contains(q) ||
-                it.nativeName.lowercase().contains(q) ||
-                it.tag.lowercase().contains(q)
         }
     }
 
@@ -522,58 +513,41 @@ fun TranslateLanguagePickerDialog(
         },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("Search language (Hindi, English, Tamil…)", fontSize = 13.sp) },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("translate_lang_search_input")
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                ) {
-                    items(filtered, key = { it.tag }) { lang ->
-                        val isSelected = lang.tag == selectedTag
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .defaultMinSize(minHeight = 48.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { onSelect(lang) }
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                                .testTag("translate_lang_option_${lang.tag}"),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                allOptions.forEach { lang ->
+                    val isSelected = lang.tag == selectedTag
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelect(lang) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .testTag("translate_lang_option_${lang.tag}"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = lang.nativeName,
+                                fontSize = 14.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) BrandPrimary else MaterialTheme.colorScheme.onSurface
+                            )
+                            if (lang.nativeName != lang.englishName) {
                                 Text(
-                                    text = lang.nativeName,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isSelected) BrandPrimary else MaterialTheme.colorScheme.onSurface
-                                )
-                                if (lang.nativeName != lang.englishName) {
-                                    Text(
-                                        text = lang.englishName,
-                                        fontSize = 11.5.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            if (isSelected) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Icon(
-                                    imageVector = Icons.Default.Check,
-                                    contentDescription = "Selected",
-                                    tint = BrandPrimary,
-                                    modifier = Modifier.size(18.dp)
+                                    text = lang.englishName,
+                                    fontSize = 11.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                        }
+                        if (isSelected) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Selected",
+                                tint = BrandPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
                 }

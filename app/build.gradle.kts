@@ -51,8 +51,16 @@ android {
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("release")
+      ndk {
+        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+      }
     }
-    debug { signingConfig = signingConfigs.getByName("debugConfig") }
+    debug {
+      signingConfig = signingConfigs.getByName("debugConfig")
+      ndk {
+        abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+      }
+    }
   }
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
@@ -67,6 +75,9 @@ android {
     localeFilters += listOf("en", "hi")
   }
   packaging {
+    jniLibs {
+      useLegacyPackaging = true
+    }
     resources {
       excludes += listOf(
         "META-INF/LICENSE*",
@@ -77,7 +88,8 @@ android {
         "META-INF/INDEX.LIST",
         "META-INF/com.android.tools/**",
         "DebugProbesKt.bin",
-        "kotlin-tooling-metadata.json"
+        "kotlin-tooling-metadata.json",
+        "org/bouncycastle/pqc/**"
       )
     }
   }
@@ -149,8 +161,7 @@ dependencies {
   implementation(libs.pdfbox.android)
   implementation(libs.play.services.mlkit.text.recognition)
   implementation(libs.play.services.mlkit.text.recognition.devanagari)
-  implementation(libs.mlkit.translate)
-  implementation(libs.mlkit.language.id)
+  implementation(libs.play.services.mlkit.language.id)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

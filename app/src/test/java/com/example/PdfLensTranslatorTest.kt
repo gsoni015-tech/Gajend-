@@ -8,26 +8,25 @@ import com.example.pdf.translate.PdfLensTranslator
 import com.example.pdf.translate.TranslateLanguageInfo
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], manifest = Config.NONE)
 class PdfLensTranslatorTest {
 
     @Test
-    fun supportedLanguages_includesMultiLanguageAndRtlMetadata() {
-        assertTrue(PdfLensTranslator.SUPPORTED_LANGUAGES.size >= 25)
+    fun supportedLanguages_containsOnlyMainFiveLanguages() {
+        assertEquals(5, PdfLensTranslator.SUPPORTED_LANGUAGES.size)
         assertEquals(TranslateLanguageInfo.AUTO_TAG, PdfLensTranslator.resolveLanguage("auto")?.tag)
         assertEquals("Hindi", PdfLensTranslator.displayNameFor("hi"))
         assertEquals("English", PdfLensTranslator.displayNameFor("en"))
         assertEquals("Marathi", PdfLensTranslator.displayNameFor("mr"))
         assertEquals("Gujarati", PdfLensTranslator.displayNameFor("gu"))
-        assertEquals("Tamil", PdfLensTranslator.displayNameFor("ta"))
-        assertEquals("Spanish", PdfLensTranslator.displayNameFor("es"))
-        assertEquals("French", PdfLensTranslator.displayNameFor("fr"))
-        assertEquals("German", PdfLensTranslator.displayNameFor("de"))
-        assertEquals("Japanese", PdfLensTranslator.displayNameFor("ja"))
-        assertTrue(PdfLensTranslator.isRtlLanguage("ur"))
-        assertTrue(PdfLensTranslator.isRtlLanguage("ar"))
-        assertTrue(PdfLensTranslator.isRtlLanguage("fa"))
-        assertTrue(PdfLensTranslator.isRtlLanguage("he"))
+        assertEquals("Bengali", PdfLensTranslator.displayNameFor("bn"))
+        assertNull(PdfLensTranslator.resolveLanguage("ja"))
+        assertNull(PdfLensTranslator.resolveLanguage("de"))
         assertFalse(PdfLensTranslator.isRtlLanguage("hi"))
         assertFalse(PdfLensTranslator.isRtlLanguage("en"))
     }
@@ -95,5 +94,29 @@ class PdfLensTranslatorTest {
         assertEquals("ko", PdfLensTranslator.detectScriptLanguageFallback("안녕하세요 세계"))
         assertEquals("zh", PdfLensTranslator.detectScriptLanguageFallback("你好世界"))
         assertEquals("en", PdfLensTranslator.detectScriptLanguageFallback("Hello world document"))
+    }
+
+    @Test
+    fun parseGoogleTranslateResponse_joinsSentencesCleanly() {
+        val sample = """[[["नमस्ते दुनिया\n","Hello World\n",null,null,10],["दूसरी पंक्ति","Second line",null,null,10]],null,"en"]"""
+        val parsed = PdfLensTranslator.parseGoogleTranslateResponse(sample)
+        assertEquals("नमस्ते दुनिया\nदूसरी पंक्ति", parsed)
+        assertNull(PdfLensTranslator.parseGoogleTranslateResponse("{}"))
+    }
+
+    @Test
+    fun parseMyMemoryResponse_extractsTranslatedTextAndIgnoresWarnings() {
+        val ok = """{"responseData":{"translatedText":"नमस्ते भारत"}}"""
+        assertEquals("नमस्ते भारत", PdfLensTranslator.parseMyMemoryResponse(ok))
+        val warn = """{"responseData":{"translatedText":"MYMEMORY WARNING: QUOTA EXCEEDED"}}"""
+        assertNull(PdfLensTranslator.parseMyMemoryResponse(warn))
+    }
+
+    @Test
+    fun buildTranslationBatches_respectsMaxChars() {
+        val lines = List(10) { "Line number $it with sample text" }
+        val batches = PdfLensTranslator.buildTranslationBatches(lines, maxChars = 75)
+        assertTrue(batches.size >= 4)
+        assertEquals(lines, batches.flatten())
     }
 }
