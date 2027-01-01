@@ -42,15 +42,9 @@ import com.example.pdf.ocr.OcrProgress
 import com.example.pdf.ocr.PdfOcrEngine
 import com.example.pdf.text.HindiTransliterator
 import com.example.pdf.text.NormalizedTextRect
-import com.example.pdf.text.PageTextContent
 import com.example.pdf.text.PageTextLayout
 import com.example.pdf.text.PdfTextExtractor
 import com.example.pdf.text.TextSearchMatch
-import com.example.ui.components.DocumentLongPressSheet
-import com.example.ui.components.LongPressActionItem
-import com.example.ui.components.copyToClipboard
-import com.example.ui.components.readFromClipboard
-import com.example.ui.components.sharePlainText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -86,6 +80,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ButtonDefaults
 import com.example.ui.components.DeleteOptionsDialog
+import com.example.ui.components.readFromClipboard
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -159,6 +154,7 @@ fun PdfViewerScreen(
     viewModel: PdfViewModel,
     onBack: () -> Unit,
     onNavigateToEdit: (PdfEntity) -> Unit,
+    onNavigateToEditAtPage: ((PdfEntity, Int) -> Unit)? = null,
     onOpenDocumentFile: (File) -> Unit = {},
     modifier: Modifier = Modifier,
     initialPage: Int = 1
@@ -212,11 +208,8 @@ fun PdfViewerScreen(
     var searchMatches by remember { mutableStateOf<List<TextSearchMatch>>(emptyList()) }
     var currentMatchIndex by remember { mutableIntStateOf(0) }
 
-    // Text Extraction State
+    // Haptic feedback for direct gestures
     val haptic = LocalHapticFeedback.current
-    var showExtractDialog by remember { mutableStateOf(false) }
-    var extractedTextContent by remember { mutableStateOf<PageTextContent?>(null) }
-    var isExtractingPage by remember { mutableStateOf(false) }
 
     var showBookmarksSheet by remember { mutableStateOf(false) }
 
@@ -403,8 +396,8 @@ fun PdfViewerScreen(
 
     val activeSearchMatch = if (isSearchActive) searchMatches.getOrNull(currentMatchIndex) else null
 
-    LaunchedEffect(file.absolutePath, unlockedFileForText?.absolutePath, isSearchActive, showExtractDialog) {
-        if ((isSearchActive || showExtractDialog) && allPdfTextMap.isEmpty()) {
+    LaunchedEffect(file.absolutePath, unlockedFileForText?.absolutePath, isSearchActive) {
+        if (isSearchActive && allPdfTextMap.isEmpty()) {
             isIndexingPdfText = true
             try {
                 // 1. Instant warm read from persistent SQLite FTS5 store (includes prior OCR pages!)
@@ -471,29 +464,6 @@ fun PdfViewerScreen(
             searchMatches = emptyList()
             currentMatchIndex = 0
             targetPageScrollFractionY = null
-        }
-    }
-
-    val openExtractTextDialog: (Int) -> Unit = { pageNumber ->
-        coroutineScope.launch {
-            isExtractingPage = true
-            try {
-                val activeTextFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
-                val activeUriString = if (activeTextFile == unlockedFileForText) null else entity.uriString
-                val content = PdfTextExtractor.extractPageText(
-                    file = activeTextFile,
-                    pageIndex = pageNumber - 1,
-                    totalPages = totalPages,
-                    context = context,
-                    uriString = activeUriString
-                )
-                extractedTextContent = content
-                showExtractDialog = true
-            } catch (e: Exception) {
-                Toast.makeText(context, "Could not extract text: ${e.message}", Toast.LENGTH_SHORT).show()
-            } finally {
-                isExtractingPage = false
-            }
         }
     }
 
@@ -862,20 +832,6 @@ fun PdfViewerScreen(
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Extract / Copy Page Text") },
-                                    onClick = {
-                                        showMenu = false
-                                        openExtractTextDialog(currentPage)
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Default.TextFields,
-                                            contentDescription = "Extract Page Text",
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                )
-                                DropdownMenuItem(
                                     text = { Text("Edit & Annotate") },
                                     onClick = {
                                         showMenu = false
@@ -1113,7 +1069,11 @@ fun PdfViewerScreen(
                 onPagePillClick = { showThumbnailBottomSheet = true },
                 onPageLongPress = { pageNum ->
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    openExtractTextDialog(pageNum)
+                    if (onNavigateToEditAtPage != null) {
+                        onNavigateToEditAtPage(entity, pageNum)
+                    } else {
+                        onNavigateToEdit(entity)
+                    }
                 },
                 onPageChanged = { page, total ->
                     currentPage = page
@@ -1588,125 +1548,6 @@ fun PdfViewerScreen(
                 viewModel.permanentlyDeletePdf(entity)
             },
             onDismiss = { showDeleteConfirmDialog = false }
-        )
-    }
-
-    // Long-Press / Extract Text Action Sheet (Copy, Paste Pad, Bookmark, Search, Edit, Print, Share)
-    if (showExtractDialog && extractedTextContent != null) {
-        val content = extractedTextContent!!
-        val allPagesText = remember(allPdfTextMap) {
-            allPdfTextMap.entries
-                .sortedBy { it.key }
-                .joinToString("\n\n") { it.value }
-                .trim()
-        }
-
-        DocumentLongPressSheet(
-            title = "Page ${content.pageNumber} of $totalPages",
-            subtitle = "${content.wordCount} words • ${content.characterCount} chars",
-            previewText = content.text,
-            isKrutiDevContent = content.isLegacyKrutiDev,
-            emptyPreviewMessage = "No extractable text found on this page (may be a scanned image).",
-            primaryActions = listOf(
-                LongPressActionItem(
-                    id = "copy_pdf_page",
-                    label = "Copy Page Text",
-                    subtitle = "Page ${content.pageNumber}",
-                    icon = Icons.Default.ContentCopy,
-                    tint = BrandPrimary,
-                    enabled = content.text.isNotBlank(),
-                    testTag = "pdf_long_press_copy_page"
-                ) {
-                    copyToClipboard(context, "Page ${content.pageNumber}", content.text)
-                    showExtractDialog = false
-                },
-                LongPressActionItem(
-                    id = "copy_pdf_all",
-                    label = "Copy Full PDF",
-                    subtitle = "$totalPages pages",
-                    icon = Icons.Default.SelectAll,
-                    tint = Color(0xFF0284C7),
-                    enabled = allPagesText.isNotBlank(),
-                    testTag = "pdf_long_press_copy_all"
-                ) {
-                    copyToClipboard(context, entity.title, allPagesText)
-                    showExtractDialog = false
-                }
-            ),
-            otherActions = listOf(
-                LongPressActionItem(
-                    id = "pdf_bookmark_page",
-                    label = if (isBookmarked) "Remove Bookmark" else "Bookmark Page",
-                    subtitle = "Page $currentPage",
-                    icon = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                    tint = BrandCrimson,
-                    testTag = "pdf_long_press_bookmark"
-                ) {
-                    viewModel.toggleCurrentBookmark(entity.path, content.pageNumber, "Page ${content.pageNumber}")
-                    showExtractDialog = false
-                },
-                LongPressActionItem(
-                    id = "pdf_view_bookmarks",
-                    label = "Bookmarks (${currentBookmarks.size})",
-                    subtitle = "Saved pages",
-                    icon = Icons.Default.Bookmarks,
-                    tint = BrandPrimary,
-                    testTag = "pdf_long_press_view_bookmarks"
-                ) {
-                    showExtractDialog = false
-                    showBookmarksSheet = true
-                },
-                LongPressActionItem(
-                    id = "pdf_search",
-                    label = "Search in PDF",
-                    subtitle = "Any language",
-                    icon = Icons.Default.Search,
-                    tint = BrandPrimary,
-                    testTag = "pdf_long_press_search"
-                ) {
-                    isSearchActive = true
-                    showExtractDialog = false
-                },
-                LongPressActionItem(
-                    id = "pdf_annotate_edit",
-                    label = "Edit & Annotate",
-                    subtitle = "Paste / draw / sign",
-                    icon = Icons.Default.Edit,
-                    tint = Color(0xFF7C3AED),
-                    testTag = "pdf_long_press_edit"
-                ) {
-                    showExtractDialog = false
-                    onNavigateToEdit(entity)
-                },
-                LongPressActionItem(
-                    id = "pdf_share_text",
-                    label = "Share Text",
-                    subtitle = "Send page text",
-                    icon = Icons.Default.Share,
-                    tint = Color(0xFFEA580C),
-                    enabled = content.text.isNotBlank(),
-                    testTag = "pdf_long_press_share_text"
-                ) {
-                    sharePlainText(context, "Page ${content.pageNumber} from ${entity.title}", content.text)
-                    showExtractDialog = false
-                },
-                LongPressActionItem(
-                    id = "pdf_print",
-                    label = "Print PDF",
-                    subtitle = "Printer / Save",
-                    icon = Icons.Default.Print,
-                    tint = BrandPrimary,
-                    testTag = "pdf_long_press_print"
-                ) {
-                    showExtractDialog = false
-                    PdfPrintHelper.printPdf(context, file, entity.uriString, entity.title)
-                }
-            ),
-            onPasteAndSearch = { query ->
-                isSearchActive = true
-                searchQuery = query
-            },
-            onDismiss = { showExtractDialog = false }
         )
     }
 

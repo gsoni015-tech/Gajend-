@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,8 +36,11 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.FormatColorFill
 import androidx.compose.material.icons.filled.Highlight
 import androidx.compose.material.icons.filled.RotateRight
@@ -52,6 +56,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -117,26 +122,15 @@ fun PdfEditorScreen(
     file: File,
     viewModel: PdfViewModel,
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    initialPage: Int = 1
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val activity = context as? Activity
-    val handleBack: () -> Unit = {
-        if (activity != null) {
-            AdMobManager.showBackPressInterstitial(activity) { onBack() }
-        } else {
-            onBack()
-        }
-    }
 
-    BackHandler { handleBack() }
-
-    LaunchedEffect(file.absolutePath) {
-        AdMobManager.loadInterstitial(context.applicationContext)
-    }
-
-    var activeTool by remember { mutableStateOf(EditorToolMode.VIEW) }
+    var activeTool by remember { mutableStateOf(EditorToolMode.EDIT_WORD) }
     var selectedColor by remember { mutableStateOf(0xFF1E3A8A) }
     var selectedHighlightColor by remember { mutableStateOf(0xFFFFEE58) }
     var strokeWidth by remember { mutableFloatStateOf(5f) }
@@ -145,7 +139,7 @@ fun PdfEditorScreen(
     var renderer by remember { mutableStateOf<PdfRenderer?>(null) }
     var pfd by remember { mutableStateOf<ParcelFileDescriptor?>(null) }
     var pageCount by remember { mutableIntStateOf(0) }
-    var currentPageIndex by remember { mutableIntStateOf(0) }
+    var currentPageIndex by remember { mutableIntStateOf((initialPage - 1).coerceAtLeast(0)) }
     var isLoadingDocument by remember { mutableStateOf(true) }
     var loadErrorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -163,13 +157,11 @@ fun PdfEditorScreen(
     var showFormFillDialog by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
 
-    // Inline Word Editing with Auto-Reflow
+    // Direct On-Screen Inline Word Editing with Auto-Reflow (MS Word style — no popup box!)
     var editableLinesByPage by remember(file.absolutePath) {
         mutableStateOf<Map<Int, List<com.example.pdf.edit.EditablePdfLine>>>(emptyMap())
     }
-    var pendingInlineEditTarget by remember {
-        mutableStateOf<Triple<Int, com.example.pdf.edit.EditablePdfLine, android.graphics.Bitmap?>?>(null)
-    }
+    var activeDirectEdit by remember { mutableStateOf<ActiveDirectInlineEdit?>(null) }
 
     LaunchedEffect(file.absolutePath) {
         val (_, layouts) = com.example.pdf.text.PdfTextExtractor.extractAllTextWithLayouts(file, context)
@@ -261,7 +253,61 @@ fun PdfEditorScreen(
         selectedAnnotationId = null
     }
 
+    LaunchedEffect(file.absolutePath) {
+        AdMobManager.loadInterstitial(context.applicationContext)
+    }
+
+    LaunchedEffect(file.absolutePath, pageCount) {
+        if (pageCount > 0 && initialPage > 1) {
+            val targetIdx = (initialPage - 1).coerceIn(0, pageCount - 1)
+            currentPageIndex = targetIdx
+            listState.scrollToItem(targetIdx)
+        }
+    }
+
+    fun commitDirectEdit() {
+        val editing = activeDirectEdit ?: return
+        val existingEdit = pageEditStates[editing.pageIndex]?.inlineTextEdits?.firstOrNull { it.id == editing.line.id }
+        val changedFromOriginal = editing.draftText.trim() != editing.line.text.trim()
+        val changedFromExisting = existingEdit != null && (
+            editing.draftText.trim() != existingEdit.editedLineText.trim() ||
+                editing.isBold != existingEdit.isBold ||
+                editing.textColorArgb != existingEdit.textColorArgb ||
+                editing.renderAsKrutiDev != existingEdit.renderAsKrutiDev
+            )
+        if (changedFromExisting || (existingEdit == null && changedFromOriginal)) {
+            recordHistoryState()
+            val newEdit = com.example.pdf.edit.PdfInlineReflowEngine.createInlineEdit(
+                id = editing.line.id,
+                line = editing.line,
+                editedText = editing.draftText,
+                bitmap = editing.bitmap,
+                isBold = editing.isBold,
+                overrideTextColorArgb = editing.textColorArgb,
+                renderAsKrutiDev = editing.renderAsKrutiDev
+            )
+            val state = getOrCreatePageState(editing.pageIndex)
+            val updated = state.inlineTextEdits.filterNot { it.id == editing.line.id } + newEdit
+            pageEditStates[editing.pageIndex] = state.copy(inlineTextEdits = updated)
+        }
+        activeDirectEdit = null
+    }
+
+    val handleBack: () -> Unit = {
+        if (activeDirectEdit != null) {
+            keyboardController?.hide()
+            commitDirectEdit()
+        } else if (activity != null) {
+            AdMobManager.showBackPressInterstitial(activity) { onBack() }
+        } else {
+            onBack()
+        }
+    }
+
+    BackHandler { handleBack() }
+
     fun undo() {
+        commitDirectEdit()
         if (undoStack.isNotEmpty()) {
             val previous = undoStack.removeAt(undoStack.lastIndex)
             redoStack.add(EditorHistorySnapshot(pageEditStates.toMap()))
@@ -273,6 +319,7 @@ fun PdfEditorScreen(
     }
 
     fun redo() {
+        commitDirectEdit()
         if (redoStack.isNotEmpty()) {
             val next = redoStack.removeAt(redoStack.lastIndex)
             undoStack.add(EditorHistorySnapshot(pageEditStates.toMap()))
@@ -378,6 +425,8 @@ fun PdfEditorScreen(
 
                             IconButton(
                                 onClick = {
+                                    keyboardController?.hide()
+                                    commitDirectEdit()
                                     isSaving = true
                                     val outDir = File(context.filesDir, "NarayaniDocuments").apply { mkdirs() }
                                     val outFile = File(outDir, "${file.nameWithoutExtension}_edited.pdf")
@@ -427,8 +476,29 @@ fun PdfEditorScreen(
             }
         },
         bottomBar = {
-            Column(modifier = Modifier.navigationBarsPadding()) {
-                if (activeTool == EditorToolMode.DRAW) {
+            Column(modifier = Modifier.navigationBarsPadding().imePadding()) {
+                val currentEditing = activeDirectEdit
+                if (currentEditing != null) {
+                    DirectTypingMiniToolbar(
+                        editing = currentEditing,
+                        onToggleBold = {
+                            activeDirectEdit = currentEditing.copy(isBold = !currentEditing.isBold)
+                        },
+                        onSelectColor = { argb ->
+                            activeDirectEdit = currentEditing.copy(textColorArgb = argb)
+                        },
+                        onToggleKrutiDev = {
+                            activeDirectEdit = currentEditing.copy(renderAsKrutiDev = !currentEditing.renderAsKrutiDev)
+                        },
+                        onClearLine = {
+                            activeDirectEdit = currentEditing.copy(draftText = "")
+                        },
+                        onDone = {
+                            keyboardController?.hide()
+                            commitDirectEdit()
+                        }
+                    )
+                } else if (activeTool == EditorToolMode.DRAW) {
                     EditorDrawOptionsBar(
                         selectedColor = selectedColor,
                         onSelectColor = { selectedColor = it },
@@ -488,6 +558,7 @@ fun PdfEditorScreen(
                                 isActive = activeTool == EditorToolMode.EDIT_WORD,
                                 testTag = "editor_tool_edit_word",
                                 onClick = {
+                                    commitDirectEdit()
                                     selectedAnnotationId = null
                                     activeTool = if (activeTool == EditorToolMode.EDIT_WORD) {
                                         EditorToolMode.VIEW
@@ -504,6 +575,7 @@ fun PdfEditorScreen(
                                 isActive = showFormFillDialog,
                                 testTag = "editor_tool_fill_form",
                                 onClick = {
+                                    commitDirectEdit()
                                     selectedAnnotationId = null
                                     showFormFillDialog = true
                                 }
@@ -515,6 +587,7 @@ fun PdfEditorScreen(
                                 label = "Draw",
                                 isActive = activeTool == EditorToolMode.DRAW,
                                 onClick = {
+                                    commitDirectEdit()
                                     selectedAnnotationId = null
                                     activeTool = if (activeTool == EditorToolMode.DRAW) EditorToolMode.VIEW else EditorToolMode.DRAW
                                 }
@@ -526,6 +599,7 @@ fun PdfEditorScreen(
                                 label = "Highlight",
                                 isActive = activeTool == EditorToolMode.HIGHLIGHT,
                                 onClick = {
+                                    commitDirectEdit()
                                     selectedAnnotationId = null
                                     activeTool = if (activeTool == EditorToolMode.HIGHLIGHT) EditorToolMode.VIEW else EditorToolMode.HIGHLIGHT
                                 }
@@ -538,6 +612,7 @@ fun PdfEditorScreen(
                                 isActive = activeTool == EditorToolMode.TEXT,
                                 testTag = "editor_tool_text",
                                 onClick = {
+                                    commitDirectEdit()
                                     val existingCount = getOrCreatePageState(currentPageIndex).textAnnotations.size
                                     val stagger = (existingCount % 5) * 0.06f
                                     pendingTextTarget = Triple(
@@ -555,6 +630,7 @@ fun PdfEditorScreen(
                                 label = "Signature",
                                 isActive = activeTool == EditorToolMode.SIGNATURE,
                                 onClick = {
+                                    commitDirectEdit()
                                     activeTool = EditorToolMode.SIGNATURE
                                     showSignatureDialog = true
                                 }
@@ -566,6 +642,7 @@ fun PdfEditorScreen(
                                 label = "Stamp",
                                 isActive = activeTool == EditorToolMode.STAMP,
                                 onClick = {
+                                    commitDirectEdit()
                                     activeTool = EditorToolMode.STAMP
                                     showStampDialog = true
                                 }
@@ -577,6 +654,7 @@ fun PdfEditorScreen(
                                 label = "Watermark",
                                 isActive = activeTool == EditorToolMode.WATERMARK,
                                 onClick = {
+                                    commitDirectEdit()
                                     activeTool = EditorToolMode.WATERMARK
                                     showWatermarkDialog = true
                                 }
@@ -746,7 +824,30 @@ fun PdfEditorScreen(
                                 },
                                 editableLines = editableLinesByPage[pageIdx].orEmpty(),
                                 onTapEditableLine = { targetPage, line, bmp ->
-                                    pendingInlineEditTarget = Triple(targetPage, line, bmp)
+                                    if (activeDirectEdit?.pageIndex == targetPage && activeDirectEdit?.line?.id == line.id) {
+                                        return@EditablePdfPageCard
+                                    }
+                                    commitDirectEdit()
+                                    val existingEdit = pageEditStates[targetPage]?.inlineTextEdits?.firstOrNull { it.id == line.id }
+                                    val (sampledBg, sampledFg) = com.example.pdf.translate.PdfLensTranslator.sampleSegmentColors(bmp, line.lineRect)
+                                    activeDirectEdit = ActiveDirectInlineEdit(
+                                        pageIndex = targetPage,
+                                        line = line,
+                                        bitmap = bmp,
+                                        draftText = existingEdit?.editedLineText ?: line.text,
+                                        backgroundColorArgb = existingEdit?.backgroundColorArgb ?: sampledBg,
+                                        textColorArgb = existingEdit?.textColorArgb ?: sampledFg,
+                                        isBold = existingEdit?.isBold ?: false,
+                                        renderAsKrutiDev = existingEdit?.renderAsKrutiDev ?: line.isKrutiDev
+                                    )
+                                },
+                                activeDirectEdit = activeDirectEdit,
+                                onDirectEditTextChange = { updatedText ->
+                                    activeDirectEdit = activeDirectEdit?.copy(draftText = updatedText)
+                                },
+                                onCommitDirectEdit = {
+                                    keyboardController?.hide()
+                                    commitDirectEdit()
                                 }
                             )
                             Spacer(modifier = Modifier.height(10.dp))
@@ -794,7 +895,7 @@ fun PdfEditorScreen(
                         if (editableLinesByPage.isEmpty()) {
                             "No embedded text lines yet (scanned PDF) — tap Text tool to write anywhere"
                         } else {
-                            "Tap any blue-outlined word/line to edit with automatic non-overlapping reflow"
+                            "Tap any blue-outlined line to type directly on the page"
                         }
                     } else {
                         "Tap anywhere on a page to place text • Drag any box to move"
@@ -830,34 +931,6 @@ fun PdfEditorScreen(
                 }
             }
         }
-    }
-
-    pendingInlineEditTarget?.let { (targetPage, line, bmp) ->
-        val existingEdit = pageEditStates[targetPage]?.inlineTextEdits?.firstOrNull { it.id == line.id }
-        com.example.ui.components.InlineWordEditDialog(
-            line = line,
-            initialText = existingEdit?.editedLineText ?: line.text,
-            initialBold = existingEdit?.isBold ?: false,
-            initialTextColorArgb = existingEdit?.textColorArgb ?: 0xFF111827.toInt(),
-            initialRenderAsKruti = existingEdit?.renderAsKrutiDev ?: line.isKrutiDev,
-            onApply = { editedText, isBold, colorArgb, asKruti ->
-                recordHistoryState()
-                val newEdit = com.example.pdf.edit.PdfInlineReflowEngine.createInlineEdit(
-                    id = line.id,
-                    line = line,
-                    editedText = editedText,
-                    bitmap = bmp,
-                    isBold = isBold,
-                    overrideTextColorArgb = colorArgb,
-                    renderAsKrutiDev = asKruti
-                )
-                val state = getOrCreatePageState(targetPage)
-                val updated = state.inlineTextEdits.filterNot { it.id == line.id } + newEdit
-                pageEditStates[targetPage] = state.copy(inlineTextEdits = updated)
-                pendingInlineEditTarget = null
-            },
-            onDismiss = { pendingInlineEditTarget = null }
-        )
     }
 
     if (showFormFillDialog) {
@@ -1232,3 +1305,165 @@ private fun EditorToolButton(
         )
     }
 }
+
+@Composable
+private fun DirectTypingMiniToolbar(
+    editing: ActiveDirectInlineEdit,
+    onToggleBold: () -> Unit,
+    onSelectColor: (Int) -> Unit,
+    onToggleKrutiDev: () -> Unit,
+    onClearLine: () -> Unit,
+    onDone: () -> Unit
+) {
+    val palette = listOf(
+        0xFF111827.toInt(),
+        0xFF1E3A8A.toInt(),
+        0xFFB91C1C.toInt(),
+        0xFF0F766E.toInt()
+    )
+
+    Surface(
+        color = WhiteMixSurface,
+        shadowElevation = 4.dp,
+        border = BorderStroke(1.dp, WhiteMixBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("direct_typing_mini_toolbar")
+    ) {
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onToggleBold,
+                        modifier = Modifier.testTag("direct_edit_bold_button")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (editing.isBold) BrandPrimary.copy(alpha = 0.14f) else Color.Transparent)
+                                .border(
+                                    width = if (editing.isBold) 1.dp else 0.dp,
+                                    color = if (editing.isBold) BrandPrimary else Color.Transparent,
+                                    shape = RoundedCornerShape(8.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FormatBold,
+                                contentDescription = "Bold",
+                                tint = if (editing.isBold) BrandPrimary else TextPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    palette.forEachIndexed { idx, argb ->
+                        val isSelected = editing.textColorArgb == argb
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(CircleShape)
+                                .clickable { onSelectColor(argb) }
+                                .testTag("direct_edit_color_$idx"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(if (isSelected) 22.dp else 18.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb))
+                                    .border(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) BrandPrimary else Color(0xFFCBD5E1),
+                                        shape = CircleShape
+                                    )
+                            )
+                        }
+                    }
+
+                    if (editing.line.isKrutiDev) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onToggleKrutiDev() }
+                                .testTag("direct_edit_kruti_toggle"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (editing.renderAsKrutiDev) BrandPrimary else Color(0xFFE2E8F0))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "KD",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (editing.renderAsKrutiDev) Color.White else TextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onClearLine,
+                        modifier = Modifier.testTag("direct_edit_clear_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "Clear line",
+                            tint = BrandCrimson,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onDone)
+                            .padding(end = 4.dp)
+                            .testTag("direct_edit_done_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(BrandPrimary)
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = "Done",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Done",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

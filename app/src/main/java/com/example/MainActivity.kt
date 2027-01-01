@@ -126,7 +126,7 @@ enum class MainNavTab(val title: String, val icon: ImageVector) {
 sealed class AppScreen {
     object Main : AppScreen()
     data class Viewer(val entity: PdfEntity, val initialPage: Int = 1) : AppScreen()
-    data class Editor(val file: File) : AppScreen()
+    data class Editor(val file: File, val initialPage: Int = 1) : AppScreen()
     data class WebOfficeEditor(val entity: PdfEntity) : AppScreen()
     data class Organizer(val file: File, val displayName: String) : AppScreen()
     object RecycleBin : AppScreen()
@@ -425,6 +425,18 @@ fun MainAppContent(
                                     ).show()
                                 }
                             },
+                            onNavigateToEditAtPage = { entity, pageNum ->
+                                val resolved = resolveReadablePdfFile(context, entity)
+                                if (resolved != null && resolved.exists() && resolved.length() > 0L) {
+                                    currentScreen = AppScreen.Editor(resolved, initialPage = pageNum)
+                                } else {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Unable to open this PDF for editing",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
                             onOpenDocumentFile = { file ->
                                 val outEntity = PdfEntity(
                                     path = file.absolutePath,
@@ -497,6 +509,18 @@ fun MainAppContent(
                                     ).show()
                                 }
                             },
+                            onNavigateToEditAtPage = { entity, pageNum ->
+                                val resolved = resolveReadablePdfFile(context, entity)
+                                if (resolved != null && resolved.exists() && resolved.length() > 0L) {
+                                    currentScreen = AppScreen.Editor(resolved, initialPage = pageNum)
+                                } else {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Unable to open this PDF for editing",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
                             onOpenDocumentFile = { file ->
                                 val outEntity = PdfEntity(
                                     path = file.absolutePath,
@@ -519,7 +543,8 @@ fun MainAppContent(
             PdfEditorScreen(
                 file = screen.file,
                 viewModel = viewModel,
-                onBack = { currentScreen = AppScreen.Main }
+                onBack = { currentScreen = AppScreen.Main },
+                initialPage = screen.initialPage
             )
         }
 

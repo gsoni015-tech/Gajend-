@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -59,6 +60,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
@@ -107,6 +110,17 @@ private fun toPageCoordinates(
     }
 }
 
+internal data class ActiveDirectInlineEdit(
+    val pageIndex: Int,
+    val line: com.example.pdf.edit.EditablePdfLine,
+    val bitmap: android.graphics.Bitmap?,
+    val draftText: String,
+    val backgroundColorArgb: Int,
+    val textColorArgb: Int,
+    val isBold: Boolean,
+    val renderAsKrutiDev: Boolean
+)
+
 @Composable
 internal fun EditablePdfPageCard(
     renderEngine: PdfRenderEngine,
@@ -134,6 +148,9 @@ internal fun EditablePdfPageCard(
     onDeleteSignatureAnnotation: (pageIndex: Int, id: String) -> Unit,
     editableLines: List<com.example.pdf.edit.EditablePdfLine> = emptyList(),
     onTapEditableLine: (pageIndex: Int, line: com.example.pdf.edit.EditablePdfLine, bitmap: android.graphics.Bitmap?) -> Unit = { _, _, _ -> },
+    activeDirectEdit: ActiveDirectInlineEdit? = null,
+    onDirectEditTextChange: (String) -> Unit = {},
+    onCommitDirectEdit: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var bitmap by remember(renderEngine, pageIndex) {
@@ -176,6 +193,8 @@ internal fun EditablePdfPageCard(
     val currentSelectedColor by rememberUpdatedState(selectedColor)
     val currentHighlightColor by rememberUpdatedState(selectedHighlightColor)
     val currentStrokeWidth by rememberUpdatedState(strokeWidth)
+    val currentActiveDirectEdit by rememberUpdatedState(activeDirectEdit)
+    val currentOnCommitDirectEdit by rememberUpdatedState(onCommitDirectEdit)
     val pageContext = LocalContext.current
     val devanagariTypeface = remember(pageContext) {
         runCatching {
@@ -252,6 +271,8 @@ internal fun EditablePdfPageCard(
                             val hit = com.example.pdf.edit.PdfInlineReflowEngine.hitTestLine(editableLines, nx, ny)
                             if (hit != null) {
                                 onTapEditableLine(pageIndex, hit, currentBitmap)
+                            } else if (currentActiveDirectEdit != null) {
+                                currentOnCommitDirectEdit()
                             }
                         }
                     } else if (currentActiveTool != EditorToolMode.DRAW && currentActiveTool != EditorToolMode.HIGHLIGHT) {
@@ -400,6 +421,10 @@ internal fun EditablePdfPageCard(
                     }
                     val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.SUBPIXEL_TEXT_FLAG)
                     for (edit in inlineEdits) {
+                        // Hide committed preview for the line currently being typed live on screen
+                        if (activeDirectEdit != null && activeDirectEdit.pageIndex == pageIndex && activeDirectEdit.line.id == edit.id) {
+                            continue
+                        }
                         val origLeftPx = edit.origLeft * size.width
                         val origTopPx = edit.origTop * size.height
                         val origRightPx = edit.origRight * size.width
@@ -453,13 +478,16 @@ internal fun EditablePdfPageCard(
                     }
                 }
 
-                // 2.6 Editable line dashed highlights in EDIT_WORD mode
+                // 2.6 Editable line dashed highlights in EDIT_WORD mode (skip active typing line)
                 if (currentActiveTool == EditorToolMode.EDIT_WORD && editableLines.isNotEmpty()) {
                     val dashEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
                     for (line in editableLines) {
+                        if (activeDirectEdit != null && activeDirectEdit.pageIndex == pageIndex && activeDirectEdit.line.id == line.id) {
+                            continue
+                        }
                         val r = line.lineRect
                         drawRect(
-                            color = Color(0xFF2563EB).copy(alpha = 0.08f),
+                            color = Color(0xFF2563EB).copy(alpha = 0.06f),
                             topLeft = Offset(r.left * size.width - 2f, r.top * size.height - 2f),
                             size = androidx.compose.ui.geometry.Size(
                                 (r.width * size.width + 4f).coerceAtLeast(4f),
@@ -467,13 +495,13 @@ internal fun EditablePdfPageCard(
                             )
                         )
                         drawRect(
-                            color = Color(0xFF2563EB).copy(alpha = 0.52f),
+                            color = Color(0xFF2563EB).copy(alpha = 0.42f),
                             topLeft = Offset(r.left * size.width - 2f, r.top * size.height - 2f),
                             size = androidx.compose.ui.geometry.Size(
                                 (r.width * size.width + 4f).coerceAtLeast(4f),
                                 (r.height * size.height + 4f).coerceAtLeast(4f)
                             ),
-                            style = Stroke(width = 1.2f, pathEffect = dashEffect)
+                            style = Stroke(width = 1.1f, pathEffect = dashEffect)
                         )
                     }
                 }
@@ -510,6 +538,93 @@ internal fun EditablePdfPageCard(
                         path = path,
                         color = if (isHighlight) Color(currentHighlightColor).copy(alpha = 0.5f) else Color(currentSelectedColor),
                         style = Stroke(width = if (isHighlight) currentStrokeWidth * 3f else currentStrokeWidth)
+                    )
+                }
+            }
+
+            // 4.5 Direct On-Screen Live Typing Overlay (MS Word–style, NO popup box!)
+            if (activeDirectEdit != null && activeDirectEdit.pageIndex == pageIndex) {
+                val rect = activeDirectEdit.line.lineRect
+                val leftPx = (rect.left * pageWidthPx - 2f).coerceAtLeast(0f)
+                val topPx = (rect.top * pageHeightPx - 2f).coerceAtLeast(0f)
+                val availWPx = ((activeDirectEdit.line.safeMaxRight - rect.left) * pageWidthPx + 4f)
+                    .coerceAtLeast(rect.width * pageWidthPx + 48f)
+                    .coerceAtMost((pageWidthPx - leftPx).coerceAtLeast(48f))
+                val minHPx = (rect.height * pageHeightPx + 6f).coerceAtLeast(22f)
+                val baseFontPx = (rect.height * pageHeightPx * 0.78f).coerceIn(10f, 44f)
+                val baseFontSp = with(density) { baseFontPx.toSp() }
+                val fieldWidthDp = with(density) { availWPx.toDp() }
+                val fieldMinHeightDp = with(density) { minHPx.toDp() }
+
+                val focusRequester = remember(activeDirectEdit.line.id) {
+                    FocusRequester()
+                }
+                val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+                LaunchedEffect(activeDirectEdit.line.id) {
+                    kotlinx.coroutines.delay(40L)
+                    runCatching { focusRequester.requestFocus() }
+                    keyboardController?.show()
+                }
+
+                var fieldValue by remember(activeDirectEdit.line.id) {
+                    mutableStateOf(
+                        androidx.compose.ui.text.input.TextFieldValue(
+                            text = activeDirectEdit.draftText,
+                            selection = androidx.compose.ui.text.TextRange(activeDirectEdit.draftText.length)
+                        )
+                    )
+                }
+                // Keep synced when mini toolbar clears the line
+                LaunchedEffect(activeDirectEdit.draftText) {
+                    if (activeDirectEdit.draftText != fieldValue.text) {
+                        fieldValue = androidx.compose.ui.text.input.TextFieldValue(
+                            text = activeDirectEdit.draftText,
+                            selection = androidx.compose.ui.text.TextRange(activeDirectEdit.draftText.length)
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
+                        .width(fieldWidthDp)
+                        .background(Color(activeDirectEdit.backgroundColorArgb), RoundedCornerShape(3.dp))
+                        .border(1.2.dp, Color(0xFF2563EB), RoundedCornerShape(3.dp))
+                        .padding(horizontal = 3.dp, vertical = 1.dp)
+                ) {
+                    androidx.compose.foundation.text.BasicTextField(
+                        value = fieldValue,
+                        onValueChange = { next ->
+                            val clean = next.text.replace('\r', ' ').replace('\n', ' ')
+                            fieldValue = if (clean == next.text) next else next.copy(text = clean)
+                            onDirectEditTextChange(clean)
+                        },
+                        textStyle = androidx.compose.ui.text.TextStyle(
+                            color = Color(activeDirectEdit.textColorArgb),
+                            fontSize = baseFontSp,
+                            lineHeight = baseFontSp * 1.18f,
+                            fontWeight = if (activeDirectEdit.isBold) FontWeight.Bold else FontWeight.Normal,
+                            fontFamily = if (activeDirectEdit.draftText.any { it.code in 0x0900..0x097F }) {
+                                AppFonts.NotoSansDevanagariFontFamily
+                            } else {
+                                androidx.compose.ui.text.font.FontFamily.Default
+                            }
+                        ),
+                        cursorBrush = androidx.compose.ui.graphics.SolidColor(Color(0xFF2563EB)),
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Done
+                        ),
+                        keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                            onDone = {
+                                keyboardController?.hide()
+                                onCommitDirectEdit()
+                            }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = fieldMinHeightDp)
+                            .focusRequester(focusRequester)
+                            .testTag("direct_inline_text_field")
                     )
                 }
             }
