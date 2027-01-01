@@ -83,7 +83,8 @@ internal fun DrawScope.drawTranslatedPageOverlay(
     bitmapWidth: Float,
     bitmapHeight: Float,
     readerTheme: ReaderThemeMode,
-    devanagariTypeface: Typeface?
+    devanagariTypeface: Typeface?,
+    krutiDevTypeface: Typeface? = null
 ) {
     val blocks = overlay.blocks
     if (blocks.isEmpty()) return
@@ -99,7 +100,8 @@ internal fun DrawScope.drawTranslatedPageOverlay(
     val canvas = drawContext.canvas.nativeCanvas
     val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
-    val targetIsDevanagari = overlay.targetLangTag in setOf("hi", "mr")
+    val targetIsDevanagari = overlay.targetLangTag == "hi"
+    val targetIsKrutiDev = overlay.targetLangTag == PdfLensTranslator.KRUTI_DEV_TAG
 
     data class BoxGeometry(
         val block: TranslatedOverlayBlock,
@@ -138,10 +140,10 @@ internal fun DrawScope.drawTranslatedPageOverlay(
         val adaptedFg = adaptColorForTheme(block.textColorArgb, readerTheme)
 
         textPaint.color = adaptedFg
-        textPaint.typeface = if ((targetIsDevanagari || containsDevanagari(text)) && devanagariTypeface != null) {
-            devanagariTypeface
-        } else {
-            Typeface.DEFAULT
+        textPaint.typeface = when {
+            targetIsKrutiDev && krutiDevTypeface != null -> krutiDevTypeface
+            (targetIsDevanagari || containsDevanagari(text)) && devanagariTypeface != null -> devanagariTypeface
+            else -> Typeface.DEFAULT
         }
 
         val alignment = if (block.isRtl) Layout.Alignment.ALIGN_OPPOSITE else Layout.Alignment.ALIGN_NORMAL
@@ -269,6 +271,8 @@ fun PdfTranslateFloatingBar(
     targetLangTag: String,
     showTranslated: Boolean,
     status: TranslationUiStatus,
+    translatedPagesCount: Int = 0,
+    totalPages: Int = 0,
     onOpenSourcePicker: () -> Unit,
     onOpenTargetPicker: () -> Unit,
     onSwapLanguages: () -> Unit,
@@ -437,29 +441,38 @@ fun PdfTranslateFloatingBar(
                             color = BrandPrimary
                         )
                     }
+                    val progressSuffix = if (totalPages > 1) {
+                        " • $translatedPagesCount/$totalPages pages"
+                    } else {
+                        ""
+                    }
                     val statusText = when (status) {
                         is TranslationUiStatus.RecognizingPage ->
-                            "Reading scanned text on page ${status.pageNumber} (OCR)…"
+                            "Reading scanned text on page ${status.pageNumber} (OCR)…$progressSuffix"
                         is TranslationUiStatus.TranslatingPage ->
-                            "Translating page ${status.pageNumber} (${status.modeLabel})…"
+                            "Translating page ${status.pageNumber} (${status.modeLabel})…$progressSuffix"
                         is TranslationUiStatus.Ready -> {
                             val srcName = PdfLensTranslator.displayNameFor(status.sourceLangTag)
                             val dstName = PdfLensTranslator.displayNameFor(status.targetLangTag)
                             val modeLabel = when {
                                 !showTranslated -> "Showing original"
-                                status.fromOfflineCache -> "Offline cache"
+                                status.missingLinesCount > 0 -> "Partial (${status.missingLinesCount} missed)"
+                                status.fromOfflineCache -> "Offline"
                                 else -> "Translated"
                             }
                             val ocrSuffix = if (status.usedOcr) " • OCR" else ""
-                            "$modeLabel: $srcName → $dstName (${status.blockCount} lines$ocrSuffix)"
+                            "$modeLabel: $srcName → $dstName (${status.blockCount} lines$ocrSuffix)$progressSuffix"
                         }
                         is TranslationUiStatus.Error -> status.message
                         TranslationUiStatus.Idle -> ""
                     }
+                    val showRetryBtn = status is TranslationUiStatus.Error ||
+                        (status is TranslationUiStatus.Ready && status.missingLinesCount > 0) ||
+                        (totalPages > 1 && translatedPagesCount < totalPages && !isBusy)
                     Text(
                         text = statusText,
                         fontSize = 11.sp,
-                        color = if (status is TranslationUiStatus.Error) {
+                        color = if (status is TranslationUiStatus.Error || (status is TranslationUiStatus.Ready && status.missingLinesCount > 0)) {
                             BrandCrimson
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -468,14 +481,14 @@ fun PdfTranslateFloatingBar(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    if (status is TranslationUiStatus.Error) {
+                    if (showRetryBtn) {
                         IconButton(
                             onClick = onRetry,
                             modifier = Modifier.testTag("translate_retry_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Refresh,
-                                contentDescription = "Retry translation",
+                                contentDescription = "Retry missing pages",
                                 tint = BrandCrimson,
                                 modifier = Modifier.size(18.dp)
                             )

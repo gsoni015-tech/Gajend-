@@ -65,12 +65,31 @@ data class WatermarkConfig(
     val applyToAllPages: Boolean = true
 )
 
+data class InlineTextEdit(
+    val id: String,
+    val pageIndex: Int,
+    val origLeft: Float,
+    val origTop: Float,
+    val origRight: Float,
+    val origBottom: Float,
+    val maxLineRight: Float = 0.96f,
+    val originalLineText: String,
+    val editedLineText: String,
+    val backgroundColorArgb: Int = 0xFFFFFFFF.toInt(),
+    val textColorArgb: Int = 0xFF111827.toInt(),
+    val isBold: Boolean = false,
+    val renderAsKrutiDev: Boolean = false,
+    val coverRightBound: Float = origRight,
+    val coverBottomBound: Float = origBottom
+)
+
 data class PageEditState(
     val pageId: String,
     val originalPageIndex: Int,
     val rotationDegrees: Int = 0,
     val strokes: List<DrawingStroke> = emptyList(),
     val textAnnotations: List<TextAnnotation> = emptyList(),
+    val inlineTextEdits: List<InlineTextEdit> = emptyList(),
     val signatureAnnotations: List<SignatureAnnotation> = emptyList(),
     val stampAnnotations: List<StampAnnotation> = emptyList(),
     val watermark: WatermarkConfig? = null

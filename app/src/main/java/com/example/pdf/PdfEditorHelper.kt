@@ -2,6 +2,8 @@ package com.example.pdf
 
 import android.content.Context
 import com.example.R
+import com.example.pdf.edit.PdfInlineReflowEngine
+import com.example.util.ScriptFontMapper
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSName
@@ -96,6 +98,7 @@ object PdfEditorHelper {
         val tempFile = File(outputFile.parentFile, ".tmp_lossless_${System.currentTimeMillis()}_${outputFile.name}")
         var document: PDDocument? = null
         var devanagariFont: PDType0Font? = null
+        var krutiDevFont: PDType0Font? = null
         var totalAnnotationsWritten = 0
 
         try {
@@ -106,6 +109,7 @@ object PdfEditorHelper {
             val needsDevanagariFont = pagesEditState.values.any { state ->
                 (state.watermark?.text?.let(PdfCoordinateMapper::requiresUnicodeFont) == true) ||
                     state.textAnnotations.any { PdfCoordinateMapper.requiresUnicodeFont(it.text) } ||
+                    state.inlineTextEdits.any { !it.renderAsKrutiDev && PdfCoordinateMapper.requiresUnicodeFont(it.editedLineText) } ||
                     state.stampAnnotations.any {
                         val label = it.customText.ifBlank { it.stampType.title }
                         PdfCoordinateMapper.requiresUnicodeFont(label)
@@ -114,6 +118,16 @@ object PdfEditorHelper {
             if (needsDevanagariFont) {
                 devanagariFont = runCatching {
                     context.resources.openRawResource(R.font.noto_sans_devanagari).use { stream ->
+                        PDType0Font.load(document, stream, true)
+                    }
+                }.getOrNull()
+            }
+            val needsKrutiFont = pagesEditState.values.any { state ->
+                state.inlineTextEdits.any { it.renderAsKrutiDev }
+            }
+            if (needsKrutiFont) {
+                krutiDevFont = runCatching {
+                    context.resources.openRawResource(R.font.kruti_dev_010).use { stream ->
                         PDType0Font.load(document, stream, true)
                     }
                 }.getOrNull()
@@ -149,9 +163,10 @@ object PdfEditorHelper {
                     totalAnnotationsWritten++
                 }
 
-                // 2. Highlighters & Vector Text / Stamps (APPEND translucent vector stream)
+                // 2. Highlighters, Inline Word Edits & Vector Text / Stamps (APPEND vector stream)
                 val highlighterStrokes = state.strokes.filter { it.isHighlighter && it.points.size >= 2 }
                 val hasOverlayVectorContent = highlighterStrokes.isNotEmpty() ||
+                    state.inlineTextEdits.isNotEmpty() ||
                     state.textAnnotations.isNotEmpty() ||
                     state.stampAnnotations.isNotEmpty()
 
@@ -166,6 +181,20 @@ object PdfEditorHelper {
                         // Highlighter paths rendered in MULTIPLY blend mode so black PDF text stays razor-sharp
                         for (stroke in highlighterStrokes) {
                             drawVectorHighlighter(cs, stroke, bounds, baseRotation, visualW)
+                            totalAnnotationsWritten++
+                        }
+                        // Inline word/line edits: patch original text bbox cleanly, then reflow text without overlap
+                        for (inlineEdit in state.inlineTextEdits) {
+                            drawVectorInlineTextEdit(
+                                cs = cs,
+                                edit = inlineEdit,
+                                bounds = bounds,
+                                visualW = visualW,
+                                visualH = visualH,
+                                baseRotation = baseRotation,
+                                unicodeFont = devanagariFont,
+                                krutiFont = krutiDevFont
+                            )
                             totalAnnotationsWritten++
                         }
                         for (textAnn in state.textAnnotations) {
@@ -576,6 +605,77 @@ object PdfEditorHelper {
             cs.setFont(font, fontSize)
             cs.newLineAtOffset(-textW * 0.5f, -fontSize * 0.33f)
             runCatching { cs.showText(safeText) }
+            cs.endText()
+        }
+        cs.restoreGraphicsState()
+    }
+
+    private fun drawVectorInlineTextEdit(
+        cs: PDPageContentStream,
+        edit: InlineTextEdit,
+        bounds: PdfCoordinateMapper.PdfBoxBounds,
+        visualW: Float,
+        visualH: Float,
+        baseRotation: Int,
+        unicodeFont: PDType0Font?,
+        krutiFont: PDType0Font?
+    ) {
+        val rawText = edit.editedLineText.trim()
+        val renderAsKruti = edit.renderAsKrutiDev && krutiFont != null
+        val preparedText = if (renderAsKruti && rawText.isNotEmpty()) {
+            ScriptFontMapper.unicodeToKrutiDev(rawText)
+        } else {
+            rawText
+        }
+        val font = when {
+            renderAsKruti && krutiFont != null -> krutiFont
+            else -> resolveFont(preparedText, bold = edit.isBold, italic = false, unicodeFont = unicodeFont)
+        }
+        val safeText = sanitizeForFont(preparedText, font)
+
+        val origBoxH = ((edit.origBottom - edit.origTop) * visualH).coerceAtLeast(8f)
+        val baseFontPt = (origBoxH * 0.84f).coerceIn(6.5f, 42f)
+        val maxAvailW = ((edit.maxLineRight - edit.origLeft) * visualW).coerceAtLeast(origBoxH * 2f)
+
+        val reflow = PdfInlineReflowEngine.computeReflowLines(
+            text = safeText,
+            baseFontSizePx = baseFontPt,
+            maxWidthPx = maxAvailW
+        ) { segment, sizePt ->
+            runCatching { font.getStringWidth(segment) / 1000f * sizePt }.getOrDefault(segment.length * sizePt * 0.55f)
+        }
+
+        val padX = 2.0f
+        val padY = 1.6f
+        val origBoxW = ((edit.origRight - edit.origLeft) * visualW).coerceAtLeast(6f)
+        val patchW = max(origBoxW, reflow.requiredWidthPx) + padX * 2f
+        val patchH = max(origBoxH, reflow.requiredHeightPx) + padY * 2f
+
+        val anchor = PdfCoordinateMapper.normalizedToPdfPoint(edit.origLeft, edit.origTop, bounds, baseRotation)
+        val rad = baseRotation * PI / 180.0
+        val cosA = cos(rad).toFloat()
+        val sinA = sin(rad).toFloat()
+        val bgRgb = PdfCoordinateMapper.argbToPdfRgb(edit.backgroundColorArgb.toLong() and 0xFFFFFFFFL)
+        val fgRgb = PdfCoordinateMapper.argbToPdfRgb(edit.textColorArgb.toLong() and 0xFFFFFFFFL)
+
+        cs.saveGraphicsState()
+        cs.transform(Matrix(cosA, sinA, -sinA, cosA, anchor.x, anchor.y))
+
+        // Clean solid patch matching sampled page background so no ghost letters bleed through
+        cs.setNonStrokingColor(bgRgb[0], bgRgb[1], bgRgb[2])
+        cs.addRect(-padX, -patchH + padY, patchW, patchH)
+        cs.fill()
+
+        if (safeText.isNotEmpty()) {
+            cs.setNonStrokingColor(fgRgb[0], fgRgb[1], fgRgb[2])
+            cs.beginText()
+            cs.setFont(font, reflow.fontSizePx)
+            val firstBaselineY = -padY - reflow.fontSizePx * 0.88f
+            cs.newLineAtOffset(0f, firstBaselineY)
+            reflow.lines.forEachIndexed { idx, line ->
+                if (idx > 0) cs.newLineAtOffset(0f, -reflow.lineHeightPx)
+                if (line.isNotEmpty()) runCatching { cs.showText(line) }
+            }
             cs.endText()
         }
         cs.restoreGraphicsState()

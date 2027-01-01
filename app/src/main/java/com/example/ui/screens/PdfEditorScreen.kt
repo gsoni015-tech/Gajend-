@@ -33,6 +33,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Assignment
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.FormatColorFill
@@ -102,7 +104,7 @@ import java.io.File
 import kotlin.math.abs
 
 enum class EditorToolMode {
-    VIEW, DRAW, HIGHLIGHT, TEXT, SIGNATURE, STAMP, WATERMARK
+    VIEW, EDIT_WORD, DRAW, HIGHLIGHT, TEXT, SIGNATURE, STAMP, WATERMARK
 }
 
 private data class EditorHistorySnapshot(
@@ -158,7 +160,25 @@ fun PdfEditorScreen(
     var showStampDialog by remember { mutableStateOf(false) }
     var showWatermarkDialog by remember { mutableStateOf(false) }
     var showGoToPageDialog by remember { mutableStateOf(false) }
+    var showFormFillDialog by remember { mutableStateOf(false) }
     var isSaving by remember { mutableStateOf(false) }
+
+    // Inline Word Editing with Auto-Reflow
+    var editableLinesByPage by remember(file.absolutePath) {
+        mutableStateOf<Map<Int, List<com.example.pdf.edit.EditablePdfLine>>>(emptyMap())
+    }
+    var pendingInlineEditTarget by remember {
+        mutableStateOf<Triple<Int, com.example.pdf.edit.EditablePdfLine, android.graphics.Bitmap?>?>(null)
+    }
+
+    LaunchedEffect(file.absolutePath) {
+        val (_, layouts) = com.example.pdf.text.PdfTextExtractor.extractAllTextWithLayouts(file, context)
+        if (layouts.isNotEmpty()) {
+            editableLinesByPage = layouts.mapValues { (_, layout) ->
+                com.example.pdf.edit.PdfInlineReflowEngine.buildEditableLines(layout)
+            }
+        }
+    }
 
     DisposableEffect(file.absolutePath) {
         isLoadingDocument = true
@@ -463,6 +483,34 @@ fun PdfEditorScreen(
                         }
                         item {
                             EditorToolButton(
+                                icon = Icons.Default.AutoFixHigh,
+                                label = "Edit Word",
+                                isActive = activeTool == EditorToolMode.EDIT_WORD,
+                                testTag = "editor_tool_edit_word",
+                                onClick = {
+                                    selectedAnnotationId = null
+                                    activeTool = if (activeTool == EditorToolMode.EDIT_WORD) {
+                                        EditorToolMode.VIEW
+                                    } else {
+                                        EditorToolMode.EDIT_WORD
+                                    }
+                                }
+                            )
+                        }
+                        item {
+                            EditorToolButton(
+                                icon = Icons.Default.Assignment,
+                                label = "Fill Form",
+                                isActive = showFormFillDialog,
+                                testTag = "editor_tool_fill_form",
+                                onClick = {
+                                    selectedAnnotationId = null
+                                    showFormFillDialog = true
+                                }
+                            )
+                        }
+                        item {
+                            EditorToolButton(
                                 icon = Icons.Default.Draw,
                                 label = "Draw",
                                 isActive = activeTool == EditorToolMode.DRAW,
@@ -695,6 +743,10 @@ fun PdfEditorScreen(
                                         signatureAnnotations = state.signatureAnnotations.filterNot { it.id == id }
                                     )
                                     if (selectedAnnotationId == id) selectedAnnotationId = null
+                                },
+                                editableLines = editableLinesByPage[pageIdx].orEmpty(),
+                                onTapEditableLine = { targetPage, line, bmp ->
+                                    pendingInlineEditTarget = Triple(targetPage, line, bmp)
                                 }
                             )
                             Spacer(modifier = Modifier.height(10.dp))
@@ -737,7 +789,16 @@ fun PdfEditorScreen(
                     )
                 }
 
-                if (activeTool == EditorToolMode.TEXT) {
+                if (activeTool == EditorToolMode.TEXT || activeTool == EditorToolMode.EDIT_WORD) {
+                    val hintMsg = if (activeTool == EditorToolMode.EDIT_WORD) {
+                        if (editableLinesByPage.isEmpty()) {
+                            "No embedded text lines yet (scanned PDF) — tap Text tool to write anywhere"
+                        } else {
+                            "Tap any blue-outlined word/line to edit with automatic non-overlapping reflow"
+                        }
+                    } else {
+                        "Tap anywhere on a page to place text • Drag any box to move"
+                    }
                     Surface(
                         color = BrandPrimary.copy(alpha = 0.92f),
                         shape = RoundedCornerShape(16.dp),
@@ -748,7 +809,7 @@ fun PdfEditorScreen(
                             .testTag("editor_text_tool_hint")
                     ) {
                         Text(
-                            text = "Tap anywhere on a page to place text • Drag any box to move",
+                            text = hintMsg,
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
@@ -769,6 +830,48 @@ fun PdfEditorScreen(
                 }
             }
         }
+    }
+
+    pendingInlineEditTarget?.let { (targetPage, line, bmp) ->
+        val existingEdit = pageEditStates[targetPage]?.inlineTextEdits?.firstOrNull { it.id == line.id }
+        com.example.ui.components.InlineWordEditDialog(
+            line = line,
+            initialText = existingEdit?.editedLineText ?: line.text,
+            initialBold = existingEdit?.isBold ?: false,
+            initialTextColorArgb = existingEdit?.textColorArgb ?: 0xFF111827.toInt(),
+            initialRenderAsKruti = existingEdit?.renderAsKrutiDev ?: line.isKrutiDev,
+            onApply = { editedText, isBold, colorArgb, asKruti ->
+                recordHistoryState()
+                val newEdit = com.example.pdf.edit.PdfInlineReflowEngine.createInlineEdit(
+                    id = line.id,
+                    line = line,
+                    editedText = editedText,
+                    bitmap = bmp,
+                    isBold = isBold,
+                    overrideTextColorArgb = colorArgb,
+                    renderAsKrutiDev = asKruti
+                )
+                val state = getOrCreatePageState(targetPage)
+                val updated = state.inlineTextEdits.filterNot { it.id == line.id } + newEdit
+                pageEditStates[targetPage] = state.copy(inlineTextEdits = updated)
+                pendingInlineEditTarget = null
+            },
+            onDismiss = { pendingInlineEditTarget = null }
+        )
+    }
+
+    if (showFormFillDialog) {
+        com.example.ui.components.PdfFormFillDialog(
+            file = file,
+            onFormSaved = { outFile ->
+                showFormFillDialog = false
+                viewModel.registerCreatedDocument(outFile, "Filled Form")
+            },
+            onOpenManualEdit = {
+                activeTool = if (editableLinesByPage.isNotEmpty()) EditorToolMode.EDIT_WORD else EditorToolMode.TEXT
+            },
+            onDismiss = { showFormFillDialog = false }
+        )
     }
 
     pendingTextTarget?.let { (targetPage, xPct, yPct) ->

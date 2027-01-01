@@ -132,6 +132,8 @@ internal fun EditablePdfPageCard(
     onMoveSignatureAnnotation: (pageIndex: Int, id: String, newX: Float, newY: Float) -> Unit,
     onResizeSignatureAnnotation: (pageIndex: Int, id: String, newScale: Float) -> Unit,
     onDeleteSignatureAnnotation: (pageIndex: Int, id: String) -> Unit,
+    editableLines: List<com.example.pdf.edit.EditablePdfLine> = emptyList(),
+    onTapEditableLine: (pageIndex: Int, line: com.example.pdf.edit.EditablePdfLine, bitmap: android.graphics.Bitmap?) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     var bitmap by remember(renderEngine, pageIndex) {
@@ -174,6 +176,23 @@ internal fun EditablePdfPageCard(
     val currentSelectedColor by rememberUpdatedState(selectedColor)
     val currentHighlightColor by rememberUpdatedState(selectedHighlightColor)
     val currentStrokeWidth by rememberUpdatedState(strokeWidth)
+    val pageContext = LocalContext.current
+    val devanagariTypeface = remember(pageContext) {
+        runCatching {
+            androidx.core.content.res.ResourcesCompat.getFont(
+                pageContext,
+                com.example.R.font.noto_sans_devanagari
+            )
+        }.getOrNull()
+    }
+    val krutiDevTypeface = remember(pageContext) {
+        runCatching {
+            androidx.core.content.res.ResourcesCompat.getFont(
+                pageContext,
+                com.example.R.font.kruti_dev_010
+            )
+        }.getOrNull()
+    }
 
     BoxWithConstraints(
         modifier = modifier
@@ -215,7 +234,7 @@ internal fun EditablePdfPageCard(
             modifier = Modifier
                 .fillMaxSize()
                 .onGloballyPositioned { pageCoords = it }
-                .pointerInput(pageIndex, currentActiveTool == EditorToolMode.TEXT, pageWidthPx, pageHeightPx) {
+                .pointerInput(pageIndex, currentActiveTool, pageWidthPx, pageHeightPx, editableLines, currentBitmap) {
                     if (currentActiveTool == EditorToolMode.TEXT) {
                         detectTapGestures { tapOffset ->
                             onActivatePage(pageIndex)
@@ -223,6 +242,17 @@ internal fun EditablePdfPageCard(
                             val xPct = (tapOffset.x / pageWidthPx).coerceIn(0.05f, 0.78f)
                             val yPct = (tapOffset.y / pageHeightPx).coerceIn(0.05f, 0.85f)
                             onTapPageForText(pageIndex, xPct, yPct)
+                        }
+                    } else if (currentActiveTool == EditorToolMode.EDIT_WORD) {
+                        detectTapGestures { tapOffset ->
+                            onActivatePage(pageIndex)
+                            onSelectAnnotation(null)
+                            val nx = (tapOffset.x / pageWidthPx).coerceIn(0f, 1f)
+                            val ny = (tapOffset.y / pageHeightPx).coerceIn(0f, 1f)
+                            val hit = com.example.pdf.edit.PdfInlineReflowEngine.hitTestLine(editableLines, nx, ny)
+                            if (hit != null) {
+                                onTapEditableLine(pageIndex, hit, currentBitmap)
+                            }
                         }
                     } else if (currentActiveTool != EditorToolMode.DRAW && currentActiveTool != EditorToolMode.HIGHLIGHT) {
                         awaitEachGesture {
@@ -360,6 +390,92 @@ internal fun EditablePdfPageCard(
                         pagePaint
                     )
                     drawContext.canvas.nativeCanvas.restore()
+                }
+
+                // 2.5 Inline Word Edits (live auto-reflow preview — zero overlap!)
+                val inlineEdits = pageState?.inlineTextEdits.orEmpty()
+                if (inlineEdits.isNotEmpty()) {
+                    val patchPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        style = android.graphics.Paint.Style.FILL
+                    }
+                    val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.SUBPIXEL_TEXT_FLAG)
+                    for (edit in inlineEdits) {
+                        val origLeftPx = edit.origLeft * size.width
+                        val origTopPx = edit.origTop * size.height
+                        val origRightPx = edit.origRight * size.width
+                        val origBottomPx = edit.origBottom * size.height
+                        val origH = (origBottomPx - origTopPx).coerceAtLeast(8f)
+                        val baseSize = (origH * 0.84f).coerceIn(6f, 48f)
+                        val maxW = ((edit.maxLineRight - edit.origLeft) * size.width).coerceAtLeast(origH * 2f)
+
+                        val drawStr = if (edit.renderAsKrutiDev && edit.editedLineText.isNotBlank()) {
+                            com.example.util.ScriptFontMapper.unicodeToKrutiDev(edit.editedLineText)
+                        } else {
+                            edit.editedLineText
+                        }
+                        textPaint.color = edit.textColorArgb
+                        textPaint.isFakeBoldText = edit.isBold
+                        textPaint.typeface = when {
+                            edit.renderAsKrutiDev && krutiDevTypeface != null -> krutiDevTypeface
+                            drawStr.any { it.code in 0x0900..0x097F } && devanagariTypeface != null -> devanagariTypeface
+                            else -> android.graphics.Typeface.DEFAULT
+                        }
+
+                        val reflow = com.example.pdf.edit.PdfInlineReflowEngine.computeReflowLines(
+                            text = drawStr,
+                            baseFontSizePx = baseSize,
+                            maxWidthPx = maxW
+                        ) { seg, sz ->
+                            textPaint.textSize = sz
+                            textPaint.measureText(seg)
+                        }
+                        val padX = 2.5f
+                        val padY = 2f
+                        val patchW = maxOf(origRightPx - origLeftPx, reflow.requiredWidthPx) + padX * 2f
+                        val patchH = maxOf(origH, reflow.requiredHeightPx) + padY * 2f
+                        patchPaint.color = edit.backgroundColorArgb
+                        drawContext.canvas.nativeCanvas.drawRect(
+                            origLeftPx - padX,
+                            origTopPx - padY,
+                            origLeftPx + patchW - padX,
+                            origTopPx + patchH - padY,
+                            patchPaint
+                        )
+                        if (drawStr.isNotBlank()) {
+                            textPaint.textSize = reflow.fontSizePx
+                            val fm = textPaint.fontMetrics
+                            var yBaseline = origTopPx + padY * 0.2f - fm.ascent
+                            for (ln in reflow.lines) {
+                                drawContext.canvas.nativeCanvas.drawText(ln, origLeftPx, yBaseline, textPaint)
+                                yBaseline += reflow.lineHeightPx
+                            }
+                        }
+                    }
+                }
+
+                // 2.6 Editable line dashed highlights in EDIT_WORD mode
+                if (currentActiveTool == EditorToolMode.EDIT_WORD && editableLines.isNotEmpty()) {
+                    val dashEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                    for (line in editableLines) {
+                        val r = line.lineRect
+                        drawRect(
+                            color = Color(0xFF2563EB).copy(alpha = 0.08f),
+                            topLeft = Offset(r.left * size.width - 2f, r.top * size.height - 2f),
+                            size = androidx.compose.ui.geometry.Size(
+                                (r.width * size.width + 4f).coerceAtLeast(4f),
+                                (r.height * size.height + 4f).coerceAtLeast(4f)
+                            )
+                        )
+                        drawRect(
+                            color = Color(0xFF2563EB).copy(alpha = 0.52f),
+                            topLeft = Offset(r.left * size.width - 2f, r.top * size.height - 2f),
+                            size = androidx.compose.ui.geometry.Size(
+                                (r.width * size.width + 4f).coerceAtLeast(4f),
+                                (r.height * size.height + 4f).coerceAtLeast(4f)
+                            ),
+                            style = Stroke(width = 1.2f, pathEffect = dashEffect)
+                        )
+                    }
                 }
 
                 // 3. Completed Strokes

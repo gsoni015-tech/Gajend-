@@ -2003,13 +2003,22 @@ fun PdfPageItem(
                         )
                     }.getOrNull()
                 }
+                val krutiDevTypeface = remember(pageContext) {
+                    runCatching {
+                        androidx.core.content.res.ResourcesCompat.getFont(
+                            pageContext,
+                            com.example.R.font.kruti_dev_010
+                        )
+                    }.getOrNull()
+                }
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     drawTranslatedPageOverlay(
                         overlay = translatedOverlay,
                         bitmapWidth = imageBitmap.width.toFloat(),
                         bitmapHeight = imageBitmap.height.toFloat(),
                         readerTheme = readerTheme,
-                        devanagariTypeface = devanagariTypeface
+                        devanagariTypeface = devanagariTypeface,
+                        krutiDevTypeface = krutiDevTypeface
                     )
                 }
             }

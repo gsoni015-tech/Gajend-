@@ -17,18 +17,29 @@ import org.robolectric.annotation.Config
 class PdfLensTranslatorTest {
 
     @Test
-    fun supportedLanguages_containsOnlyMainFiveLanguages() {
-        assertEquals(5, PdfLensTranslator.SUPPORTED_LANGUAGES.size)
+    fun supportedLanguages_containsMainLanguagesWithKrutiDev() {
+        assertEquals(4, PdfLensTranslator.SUPPORTED_LANGUAGES.size)
         assertEquals(TranslateLanguageInfo.AUTO_TAG, PdfLensTranslator.resolveLanguage("auto")?.tag)
         assertEquals("Hindi", PdfLensTranslator.displayNameFor("hi"))
         assertEquals("English", PdfLensTranslator.displayNameFor("en"))
-        assertEquals("Marathi", PdfLensTranslator.displayNameFor("mr"))
         assertEquals("Gujarati", PdfLensTranslator.displayNameFor("gu"))
-        assertEquals("Bengali", PdfLensTranslator.displayNameFor("bn"))
+        assertEquals("Kruti Dev", PdfLensTranslator.displayNameFor("kruti"))
+        assertNull(PdfLensTranslator.resolveLanguage("mr"))
+        assertNull(PdfLensTranslator.resolveLanguage("bn"))
         assertNull(PdfLensTranslator.resolveLanguage("ja"))
-        assertNull(PdfLensTranslator.resolveLanguage("de"))
         assertFalse(PdfLensTranslator.isRtlLanguage("hi"))
         assertFalse(PdfLensTranslator.isRtlLanguage("en"))
+        assertFalse(PdfLensTranslator.isRtlLanguage("kruti"))
+    }
+
+    @Test
+    fun isLikelyKrutiDevPage_detectsGarbledLegacyKrutiText() {
+        val krutiLines = listOf("Hkkjr ,d egku ns'k gS", "dk;kZy; vkns'k", "fnukad 12-05-2026")
+        assertTrue(PdfLensTranslator.isLikelyKrutiDevPage(krutiLines))
+        val englishLines = listOf("Official Invoice Statement", "Customer Name: Rajesh Kumar")
+        assertFalse(PdfLensTranslator.isLikelyKrutiDevPage(englishLines))
+        val unicodeHindiLines = listOf("भारत एक महान देश है", "कार्यालय आदेश")
+        assertFalse(PdfLensTranslator.isLikelyKrutiDevPage(unicodeHindiLines))
     }
 
     @Test

@@ -58,6 +58,7 @@ import kotlinx.coroutines.withContext
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Bookmarks
@@ -75,6 +76,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewSidebar
 import androidx.compose.material.icons.filled.WbSunny
@@ -222,6 +224,10 @@ fun PdfViewerScreen(
     var isRunningOcr by remember(entity.path) { mutableStateOf(false) }
     var ocrProgress by remember(entity.path) { mutableStateOf<OcrProgress?>(null) }
 
+    // Form Filling & Document Verification Dialogs
+    var showFormFillDialog by remember { mutableStateOf(false) }
+    var showVerificationDialog by remember { mutableStateOf(false) }
+
     // Google Lens-style Multi-Language In-Place Translate State
     var isTranslateActive by remember(entity.path) { mutableStateOf(false) }
     var translateSourceLang by remember { mutableStateOf(TranslateLanguageInfo.AUTO_TAG) }
@@ -237,40 +243,78 @@ fun PdfViewerScreen(
         mutableStateOf<TranslationUiStatus>(TranslationUiStatus.Idle)
     }
 
+    // Full-document translator: NOT keyed on currentPage so scrolling never cancels remaining pages!
+    // Always prioritizes the currently visible page first, then finishes every page (e.g. 5/5).
+    val latestCurrentPage by androidx.compose.runtime.rememberUpdatedState(currentPage)
+    val latestLayouts by androidx.compose.runtime.rememberUpdatedState(allPdfTextLayoutMap)
     LaunchedEffect(
         isTranslateActive,
-        currentPage,
+        totalPages,
         translateSourceLang,
         translateTargetLang,
         translateRetryTrigger,
-        allPdfTextLayoutMap,
         unlockedFileForText
     ) {
         if (!isTranslateActive) return@LaunchedEffect
-        val pageIdx = (currentPage - 1).coerceAtLeast(0)
+        val pageTotal = totalPages.coerceAtLeast(1)
         val activeFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
         val activeUri = if (activeFile == unlockedFileForText) null else entity.uriString
         val docKey = "${activeFile.absolutePath}_${activeFile.lastModified()}"
 
-        val result = PdfLensTranslator.translatePage(
-            context = context,
-            docCacheKey = docKey,
-            file = activeFile,
-            uriString = activeUri,
-            pageIndex = pageIdx,
-            existingLayout = allPdfTextLayoutMap[pageIdx],
-            sourceLangTag = translateSourceLang,
-            targetLangTag = translateTargetLang,
-            onStatus = { status -> translateStatus = status }
-        )
-        result.onSuccess { overlay ->
-            translatedOverlaysByPage = translatedOverlaysByPage + (pageIdx to overlay)
-            // Keep overlay visible automatically when a new page finishes translating
-            if (overlay.blocks.isEmpty()) {
-                translateStatus = TranslationUiStatus.Error(
-                    "No translatable text detected on page ${pageIdx + 1}."
-                )
+        val startIdx = (latestCurrentPage - 1).coerceIn(0, pageTotal - 1)
+        val orderedIndices = buildList {
+            add(startIdx)
+            for (i in 0 until pageTotal) {
+                if (i != startIdx) add(i)
             }
+        }
+
+        val pending = orderedIndices.filter { idx ->
+            val existing = translatedOverlaysByPage[idx]
+            existing == null || !existing.isComplete ||
+                existing.targetLangTag != translateTargetLang
+        }
+
+        for (pageIdx in pending) {
+            val result = PdfLensTranslator.translatePage(
+                context = context,
+                docCacheKey = docKey,
+                file = activeFile,
+                uriString = activeUri,
+                pageIndex = pageIdx,
+                existingLayout = latestLayouts[pageIdx],
+                sourceLangTag = translateSourceLang,
+                targetLangTag = translateTargetLang,
+                onStatus = { status -> translateStatus = status }
+            )
+            result.onSuccess { overlay ->
+                translatedOverlaysByPage = translatedOverlaysByPage + (pageIdx to overlay)
+            }
+            // Brief pacing between pages so online endpoints never rate-limit pages 4 & 5
+            if (pageTotal > 1) {
+                kotlinx.coroutines.delay(140L)
+            }
+        }
+
+        val doneCount = (0 until pageTotal).count { idx ->
+            val ov = translatedOverlaysByPage[idx]
+            ov != null && ov.isComplete
+        }
+        val currentOv = translatedOverlaysByPage[(latestCurrentPage - 1).coerceIn(0, pageTotal - 1)]
+        if (currentOv != null) {
+            translateStatus = TranslationUiStatus.Ready(
+                pageNumber = currentOv.pageIndex + 1,
+                sourceLangTag = currentOv.sourceLangTag,
+                targetLangTag = currentOv.targetLangTag,
+                blockCount = currentOv.blocks.size,
+                usedOcr = currentOv.usedOcr,
+                fromOfflineCache = currentOv.fromOfflineCache,
+                missingLinesCount = currentOv.missingLinesCount
+            )
+        } else if (doneCount == 0 && pageTotal > 0) {
+            translateStatus = TranslationUiStatus.Error(
+                "No translatable text detected or offline. Tap retry to try again."
+            )
         }
     }
 
@@ -846,6 +890,38 @@ fun PdfViewerScreen(
                                     }
                                 )
                                 DropdownMenuItem(
+                                    text = { Text("Fill PDF Form") },
+                                    onClick = {
+                                        showMenu = false
+                                        showFormFillDialog = true
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Assignment,
+                                            contentDescription = "Fill PDF Form",
+                                            tint = BrandPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("viewer_fill_form_option")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Verify Document") },
+                                    onClick = {
+                                        showMenu = false
+                                        showVerificationDialog = true
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.VerifiedUser,
+                                            contentDescription = "Verify Document",
+                                            tint = BrandPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("viewer_verify_document_option")
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Reading Theme (${readerTheme.title})") },
                                     onClick = {
                                         showMenu = false
@@ -1060,11 +1136,19 @@ fun PdfViewerScreen(
 
             // Google Lens-Style Floating Multi-Language Translate Bar
             if (isTranslateActive) {
+                val completePagesCount = remember(translatedOverlaysByPage, totalPages) {
+                    (0 until totalPages.coerceAtLeast(1)).count { idx ->
+                        val ov = translatedOverlaysByPage[idx]
+                        ov != null && ov.isComplete
+                    }
+                }
                 PdfTranslateFloatingBar(
                     sourceLangTag = translateSourceLang,
                     targetLangTag = translateTargetLang,
                     showTranslated = showTranslatedOverlay,
                     status = translateStatus,
+                    translatedPagesCount = completePagesCount,
+                    totalPages = totalPages.coerceAtLeast(1),
                     onOpenSourcePicker = { showSourceLangPicker = true },
                     onOpenTargetPicker = { showTargetLangPicker = true },
                     onSwapLanguages = {
@@ -1086,7 +1170,9 @@ fun PdfViewerScreen(
                     },
                     onToggleShowTranslated = { showTranslatedOverlay = !showTranslatedOverlay },
                     onRetry = {
-                        translatedOverlaysByPage = emptyMap()
+                        // Retry only missing/incomplete pages (or restart if none succeeded)
+                        val keepComplete = translatedOverlaysByPage.filterValues { it.isComplete }
+                        translatedOverlaysByPage = keepComplete
                         translateRetryTrigger++
                     },
                     onClose = {
@@ -1655,6 +1741,27 @@ fun PdfViewerScreen(
                 }
             },
             onDismiss = { showTargetLangPicker = false }
+        )
+    }
+
+    if (showFormFillDialog) {
+        val activeFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
+        com.example.ui.components.PdfFormFillDialog(
+            file = activeFile,
+            onFormSaved = { outFile ->
+                showFormFillDialog = false
+                viewModel.registerCreatedDocument(outFile, "Filled Form")
+            },
+            onOpenManualEdit = { onNavigateToEdit(entity) },
+            onDismiss = { showFormFillDialog = false }
+        )
+    }
+
+    if (showVerificationDialog) {
+        val activeFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
+        com.example.ui.components.PdfVerificationDialog(
+            file = activeFile,
+            onDismiss = { showVerificationDialog = false }
         )
     }
 }
