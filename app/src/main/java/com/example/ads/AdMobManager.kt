@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.ViewGroup
 import com.google.android.gms.ads.AdError
 import com.google.android.gms.ads.AdListener
+import com.google.android.gms.ads.AdLoader
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
@@ -19,6 +20,8 @@ import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
+import com.google.android.gms.ads.nativead.NativeAd
+import com.google.android.gms.ads.nativead.NativeAdOptions
 import com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAd
 import com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAdLoadCallback
 import kotlinx.coroutines.CoroutineScope
@@ -47,7 +50,7 @@ private data class PendingRewardedUnlockRequest(
  * Centralized Google Mobile Ads (AdMob) manager handling:
  * - Safe startup initialization wrapped in try-catch
  * - Single shared background-loaded Banner AdView reused across all screens (zero retry spam)
- * - Preloading & 30-second cooldown-gated Interstitial ads on document open / task completion
+ * - Preloading & 60-second cooldown-gated Interstitial ads on document open / task completion
  * - Preloading & on-demand Rewarded Interstitial ads for unlocking Pro PDF tools
  */
 object AdMobManager {
@@ -57,9 +60,15 @@ object AdMobManager {
     const val INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-9152382053485083/1469984904"
     const val REWARDED_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-9152382053485083/8342515019"
     const val BANNER_AD_UNIT_ID = "ca-app-pub-9152382053485083/7221005039"
+    // Official Google AdMob Native Advanced (App Install) test unit ID.
+    // Replace with your live Native Advanced ad unit ID from AdMob Console before Play Store release.
+    const val NATIVE_APP_INSTALL_AD_UNIT_ID = "ca-app-pub-3940256099942544/2247696110"
 
-    // Strict 30-second cooldown between Interstitial displays
-    const val INTERSTITIAL_COOLDOWN_MS = 30_000L
+    // Strict 60-second cooldown between Interstitial displays
+    const val INTERSTITIAL_COOLDOWN_MS = 60_000L
+
+    // Strict 60-second cooldown between Native App Install ad displays on Tools menu options
+    const val APP_INSTALL_AD_COOLDOWN_MS = 60_000L
 
     // 60-second cooldown after exhausted Interstitial/Rewarded retries; prevents OOM retry storms
     const val RETRY_EXHAUSTED_COOLDOWN_MS = 60_000L
@@ -133,6 +142,22 @@ object AdMobManager {
     private var pendingRewardedRequest: PendingRewardedUnlockRequest? = null
     @Volatile
     private var pendingRewardedTimeoutRunnable: Runnable? = null
+
+    private val _isAppInstallAdReadyFlow = MutableStateFlow(false)
+    val isAppInstallAdReadyFlow: StateFlow<Boolean> = _isAppInstallAdReadyFlow.asStateFlow()
+
+    @Volatile
+    private var nativeAppInstallAd: NativeAd? = null
+    @Volatile
+    private var isAppInstallLoading = false
+    @Volatile
+    private var appInstallRetryCount = 0
+    @Volatile
+    private var lastAppInstallFailureMs: Long = 0L
+    @Volatile
+    private var appInstallRetryRunnable: Runnable? = null
+    @Volatile
+    private var lastAppInstallShownTimestampMs: Long = 0L
 
     fun retryDelayForAttempt(attemptIndex: Int): Long {
         if (RETRY_DELAYS_MS.isEmpty()) return 4_000L
@@ -318,6 +343,7 @@ object AdMobManager {
                         preloadBannerAd(appContext)
                         loadInterstitial(appContext)
                         loadRewardedInterstitial(appContext)
+                        loadAppInstallAd(appContext)
                     }
                 }
             } catch (t: Throwable) {
@@ -351,6 +377,11 @@ object AdMobManager {
                     loadRewardedInterstitial(appContext)
                 }
             }
+            if (nativeAppInstallAd == null && !isAppInstallLoading && appInstallRetryRunnable == null) {
+                if (canAttemptRetryLoad(appInstallRetryCount, now, lastAppInstallFailureMs, isNetworkAvailable(appContext))) {
+                    loadAppInstallAd(appContext)
+                }
+            }
         }
     }
 
@@ -364,9 +395,11 @@ object AdMobManager {
                 try {
                     interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                     rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                    appInstallRetryRunnable?.let { mainHandler.removeCallbacks(it) }
                 } catch (_: Throwable) {}
                 interstitialRetryRunnable = null
                 rewardedRetryRunnable = null
+                appInstallRetryRunnable = null
                 try { sharedBannerAdView?.pause() } catch (_: Throwable) {}
                 @Suppress("DEPRECATION")
                 val isCritical = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
@@ -375,6 +408,9 @@ object AdMobManager {
                     interstitialAd = null
                     _isInterstitialReadyFlow.value = false
                     rewardedInterstitialAd = null
+                    try { nativeAppInstallAd?.destroy() } catch (_: Throwable) {}
+                    nativeAppInstallAd = null
+                    _isAppInstallAdReadyFlow.value = false
                 }
             }
         } catch (_: Throwable) {}
@@ -407,11 +443,12 @@ object AdMobManager {
             preloadBannerAd(appContext)
             loadInterstitial(appContext)
             loadRewardedInterstitial(appContext)
+            loadAppInstallAd(appContext)
         }
     }
 
     /**
-     * Timestamp-based 30-second anti-spam cooldown check for Interstitial displays.
+     * Timestamp-based 60-second anti-spam cooldown check for Interstitial displays.
      */
     fun canShowInterstitial(nowMs: Long = System.currentTimeMillis()): Boolean {
         return remainingInterstitialCooldownMs(nowMs) == 0L
@@ -428,28 +465,53 @@ object AdMobManager {
         lastInterstitialShownTimestampMs = timestampMs
     }
 
+    fun canShowAppInstallAd(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return remainingAppInstallCooldownMs(nowMs) == 0L
+    }
+
+    fun remainingAppInstallCooldownMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val lastShown = lastAppInstallShownTimestampMs
+        if (lastShown == 0L) return 0L
+        val elapsed = nowMs - lastShown
+        return if (elapsed >= APP_INSTALL_AD_COOLDOWN_MS) 0L else (APP_INSTALL_AD_COOLDOWN_MS - elapsed)
+    }
+
+    internal fun setLastAppInstallShownTimestampForTesting(timestampMs: Long) {
+        lastAppInstallShownTimestampMs = timestampMs
+    }
+
     internal fun resetForTesting() {
         try {
             interstitialRetryRunnable?.let { mainHandler.removeCallbacks(it) }
             rewardedRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+            appInstallRetryRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingRewardedTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         } catch (_: Throwable) {
             // Looper may not be prepared in plain JVM unit tests
         }
         interstitialRetryRunnable = null
         rewardedRetryRunnable = null
+        appInstallRetryRunnable = null
         pendingRewardedTimeoutRunnable = null
         currentActivityRef = null
         interstitialAd = null
         rewardedInterstitialAd = null
+        try {
+            nativeAppInstallAd?.destroy()
+        } catch (_: Throwable) {}
+        nativeAppInstallAd = null
         isInterstitialLoading = false
         isRewardedLoading = false
+        isAppInstallLoading = false
         interstitialRetryCount = 0
         rewardedRetryCount = 0
+        appInstallRetryCount = 0
         lastInterstitialFailureMs = 0L
         lastRewardedFailureMs = 0L
+        lastAppInstallFailureMs = 0L
         isShowingFullScreenAd = false
         lastInterstitialShownTimestampMs = 0L
+        lastAppInstallShownTimestampMs = 0L
         try {
             sharedBannerAdView?.destroy()
         } catch (_: Throwable) {}
@@ -464,6 +526,7 @@ object AdMobManager {
         _isInitializedFlow.value = false
         _isInterstitialReadyFlow.value = false
         _isRewardedLoadingFlow.value = false
+        _isAppInstallAdReadyFlow.value = false
     }
 
     private fun scheduleInterstitialRetry(context: Context) {
@@ -655,10 +718,121 @@ object AdMobManager {
 
     /**
      * Displays a preloaded AdMob Interstitial when the user taps an option in the Tools menu,
-     * respecting the 30-second cooldown and always invoking [onComplete] safely.
+     * respecting the 60-second cooldown and always invoking [onComplete] safely.
      */
     fun showToolOptionInterstitial(activity: Activity?, onComplete: () -> Unit) {
         showOpenDocumentInterstitial(activity, onComplete)
+    }
+
+    private fun scheduleAppInstallRetry(context: Context) {
+        val currentAttempt = appInstallRetryCount
+        if (currentAttempt >= MAX_LOAD_RETRIES) return
+        val delayMs = retryDelayForAttempt(currentAttempt)
+        appInstallRetryCount = currentAttempt + 1
+
+        appInstallRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        val appContext = context.applicationContext ?: context
+        val runnable = Runnable {
+            appInstallRetryRunnable = null
+            loadAppInstallAd(appContext)
+        }
+        appInstallRetryRunnable = runnable
+        try {
+            mainHandler.postDelayed(runnable, delayMs)
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * Preloads a Google AdMob Native Advanced (App Install) ad for display on Tools menu options.
+     */
+    fun loadAppInstallAd(context: Context, ignoreCooldown: Boolean = false) {
+        val appContext = context.applicationContext ?: context
+        if (!_isInitializedFlow.value) return
+        runOnMainThread {
+            if (nativeAppInstallAd != null || isAppInstallLoading) return@runOnMainThread
+            if (!ignoreCooldown && appInstallRetryRunnable != null) return@runOnMainThread
+
+            val now = System.currentTimeMillis()
+            if (!isNetworkAvailable(appContext)) return@runOnMainThread
+            if (!ignoreCooldown && !canAttemptRetryLoad(appInstallRetryCount, now, lastAppInstallFailureMs, true)) {
+                return@runOnMainThread
+            }
+            if (ignoreCooldown) {
+                appInstallRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                appInstallRetryRunnable = null
+                appInstallRetryCount = 0
+            } else if (appInstallRetryCount >= MAX_LOAD_RETRIES) {
+                appInstallRetryCount = 0
+            }
+
+            isAppInstallLoading = true
+            _isAppInstallAdReadyFlow.value = false
+            try {
+                val adLoader = AdLoader.Builder(appContext, NATIVE_APP_INSTALL_AD_UNIT_ID)
+                    .forNativeAd { loadedAd ->
+                        val previous = nativeAppInstallAd
+                        nativeAppInstallAd = loadedAd
+                        if (previous != null && previous !== loadedAd) {
+                            try { previous.destroy() } catch (_: Throwable) {}
+                        }
+                        isAppInstallLoading = false
+                        appInstallRetryCount = 0
+                        lastAppInstallFailureMs = 0L
+                        _isAppInstallAdReadyFlow.value = true
+                        Log.d(TAG, "AdMob Native App Install ad preloaded")
+                    }
+                    .withAdListener(object : AdListener() {
+                        override fun onAdFailedToLoad(loadAdError: LoadAdError) {
+                            isAppInstallLoading = false
+                            lastAppInstallFailureMs = System.currentTimeMillis()
+                            _isAppInstallAdReadyFlow.value = nativeAppInstallAd != null
+                            Log.w(TAG, "AdMob Native App Install ad failed to load: ${loadAdError.message}")
+                            scheduleAppInstallRetry(appContext)
+                        }
+                    })
+                    .withNativeAdOptions(
+                        NativeAdOptions.Builder()
+                            .setAdChoicesPlacement(NativeAdOptions.ADCHOICES_TOP_RIGHT)
+                            .build()
+                    )
+                    .build()
+                adLoader.loadAd(AdRequest.Builder().build())
+            } catch (t: Throwable) {
+                isAppInstallLoading = false
+                lastAppInstallFailureMs = System.currentTimeMillis()
+                _isAppInstallAdReadyFlow.value = false
+                Log.e(TAG, "Exception loading AdMob Native App Install ad", t)
+            }
+        }
+    }
+
+    /**
+     * Pops a cached Native App Install ad if ready and past its 60-second cooldown, immediately
+     * scheduling the next background preload. Returns null so callers proceed without blocking.
+     */
+    fun consumeReadyAppInstallAd(context: Context): NativeAd? {
+        val appContext = context.applicationContext ?: context
+        rememberActivityIfAvailable(context)
+        val now = System.currentTimeMillis()
+        if (!canShowAppInstallAd(now)) {
+            if (nativeAppInstallAd == null) {
+                loadAppInstallAd(appContext)
+            }
+            return null
+        }
+        val ad = nativeAppInstallAd
+        if (ad == null || isShowingFullScreenAd) {
+            if (ad == null) {
+                loadAppInstallAd(appContext, ignoreCooldown = true)
+            }
+            return null
+        }
+        nativeAppInstallAd = null
+        _isAppInstallAdReadyFlow.value = false
+        lastAppInstallShownTimestampMs = now
+        appInstallRetryCount = 0
+        loadAppInstallAd(appContext)
+        return ad
     }
 
     fun cancelPendingRewardedAd() {

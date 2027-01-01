@@ -93,7 +93,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ads.AdMobManager
+import com.example.ads.NativeAppInstallAdDialog
 import com.example.analytics.AppAnalytics
+import com.google.android.gms.ads.nativead.NativeAd
 import com.example.data.local.AppearanceMode
 import com.example.data.local.PdfEntity
 import com.example.pdf.PdfToolsHelper
@@ -154,6 +156,7 @@ fun PdfToolsScreen(
 
     var isProUnlocked by remember { mutableStateOf(false) }
     var showAppearanceDialog by remember { mutableStateOf(false) }
+    var activeAppInstallAd by remember { mutableStateOf<Pair<NativeAd, () -> Unit>?>(null) }
 
     var showPdfToJpgDialog by remember { mutableStateOf(false) }
     var selectedPdfForJpg by remember { mutableStateOf<File?>(null) }
@@ -615,7 +618,10 @@ fun PdfToolsScreen(
                                     "recycle_bin" -> onNavigateToRecycleBin()
                                 }
                             }
-                            AdMobManager.showToolOptionInterstitial(activity) {
+                            val readyAppInstallAd = AdMobManager.consumeReadyAppInstallAd(context)
+                            if (readyAppInstallAd != null) {
+                                activeAppInstallAd = readyAppInstallAd to launchSelectedTool
+                            } else {
                                 launchSelectedTool()
                             }
                         }
@@ -1233,6 +1239,17 @@ fun PdfToolsScreen(
                 TextButton(onClick = { AdMobManager.cancelPendingRewardedAd() }) {
                     Text("Cancel", color = TextSecondary)
                 }
+            }
+        )
+    }
+
+    activeAppInstallAd?.let { (nativeAd, proceed) ->
+        NativeAppInstallAdDialog(
+            nativeAd = nativeAd,
+            continueLabel = "Continue to Tool",
+            onContinue = {
+                activeAppInstallAd = null
+                proceed()
             }
         )
     }

@@ -439,7 +439,16 @@ fun MainAppContent(
                             initialPage = screen.initialPage
                         )
                     }
-                    DocumentType.WORD, DocumentType.PPT, DocumentType.TEXT -> {
+                    DocumentType.WORD, DocumentType.TEXT -> {
+                        OfficeWebEditorScreen(
+                            entity = screen.entity,
+                            onBack = { currentScreen = AppScreen.Main },
+                            onSaved = { updated ->
+                                currentScreen = AppScreen.Viewer(updated)
+                            }
+                        )
+                    }
+                    DocumentType.PPT -> {
                         WordViewerScreen(
                             entity = screen.entity,
                             onBack = { currentScreen = AppScreen.Main },
@@ -451,9 +460,7 @@ fun MainAppContent(
                                 currentScreen = AppScreen.Main
                                 viewModel.permanentlyDeletePdf(entityToDelete)
                             },
-                            onEdit = if (screen.entity.documentType != DocumentType.PPT) {
-                                { entityToEdit -> currentScreen = AppScreen.WebOfficeEditor(entityToEdit) }
-                            } else null
+                            onEdit = null
                         )
                     }
                     DocumentType.EXCEL -> {
@@ -517,9 +524,12 @@ fun MainAppContent(
         }
 
         is AppScreen.WebOfficeEditor -> {
+            val isExcel = screen.entity.documentType == DocumentType.EXCEL
             OfficeWebEditorScreen(
                 entity = screen.entity,
-                onBack = { currentScreen = AppScreen.Viewer(screen.entity) },
+                onBack = {
+                    currentScreen = if (isExcel) AppScreen.Viewer(screen.entity) else AppScreen.Main
+                },
                 onSaved = { updated ->
                     currentScreen = AppScreen.Viewer(updated)
                 }

@@ -130,6 +130,7 @@ import com.example.pdf.render.PdfTileMath
 import com.example.pdf.render.TileKey
 import com.example.pdf.render.drawPdfAnnotationShapes
 import com.example.pdf.text.NormalizedTextRect
+import com.example.pdf.translate.TranslatedPageOverlay
 import com.example.ui.viewmodel.ReaderThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -178,6 +179,7 @@ fun ComposePdfViewer(
     searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = emptyMap(),
     activeSearchHighlightPageIndex: Int? = null,
     activeSearchHighlightRects: List<NormalizedTextRect> = emptyList(),
+    translatedOverlaysByPage: Map<Int, TranslatedPageOverlay> = emptyMap(),
     showThumbnailBottomSheet: Boolean = false,
     showThumbnailDrawer: Boolean = false,
     showThumbnailStrip: Boolean = false,
@@ -513,6 +515,8 @@ fun ComposePdfViewer(
                 searchHighlightsByPage = searchHighlightsByPage,
                 activeSearchHighlightPageIndex = activeSearchHighlightPageIndex,
                 activeSearchHighlightRects = activeSearchHighlightRects,
+                translatedOverlaysByPage = translatedOverlaysByPage,
+                readerTheme = readerTheme,
                 pageAnnotationsMap = pageAnnotationsMap,
                 isPageLocked = isPageLocked,
                 onPageLongPress = onPageLongPress,
@@ -531,6 +535,8 @@ fun ComposePdfViewer(
                 searchHighlightsByPage = searchHighlightsByPage,
                 activeSearchHighlightPageIndex = activeSearchHighlightPageIndex,
                 activeSearchHighlightRects = activeSearchHighlightRects,
+                translatedOverlaysByPage = translatedOverlaysByPage,
+                readerTheme = readerTheme,
                 pageAnnotationsMap = pageAnnotationsMap,
                 isPageLocked = isPageLocked,
                 onPageLongPress = onPageLongPress,
@@ -1405,6 +1411,8 @@ private fun ContinuousVerticalViewer(
     searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = emptyMap(),
     activeSearchHighlightPageIndex: Int? = null,
     activeSearchHighlightRects: List<NormalizedTextRect> = emptyList(),
+    translatedOverlaysByPage: Map<Int, TranslatedPageOverlay> = emptyMap(),
+    readerTheme: ReaderThemeMode = ReaderThemeMode.LIGHT,
     pageAnnotationsMap: Map<Int, List<PdfAnnotShape>> = emptyMap(),
     isPageLocked: Boolean = false,
     onPageLongPress: (Int) -> Unit = {},
@@ -1503,7 +1511,9 @@ private fun ContinuousVerticalViewer(
                         highlightRects = searchHighlightsByPage[index].orEmpty(),
                         activeHighlightRects = pageActiveRects,
                         activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0,
-                        annotations = pageAnnotationsMap[index].orEmpty()
+                        annotations = pageAnnotationsMap[index].orEmpty(),
+                        translatedOverlay = translatedOverlaysByPage[index],
+                        readerTheme = readerTheme
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                 }
@@ -1559,6 +1569,8 @@ private fun PagedHorizontalViewer(
     searchHighlightsByPage: Map<Int, List<NormalizedTextRect>> = emptyMap(),
     activeSearchHighlightPageIndex: Int? = null,
     activeSearchHighlightRects: List<NormalizedTextRect> = emptyList(),
+    translatedOverlaysByPage: Map<Int, TranslatedPageOverlay> = emptyMap(),
+    readerTheme: ReaderThemeMode = ReaderThemeMode.LIGHT,
     pageAnnotationsMap: Map<Int, List<PdfAnnotShape>> = emptyMap(),
     isPageLocked: Boolean = false,
     onPageLongPress: (Int) -> Unit = {},
@@ -1629,7 +1641,9 @@ private fun PagedHorizontalViewer(
                         highlightRects = searchHighlightsByPage[pageIndex].orEmpty(),
                         activeHighlightRects = pageActiveRects,
                         activePulseKey = if (pageActiveRects.isNotEmpty()) targetPageJumpTrigger else 0,
-                        annotations = pageAnnotationsMap[pageIndex].orEmpty()
+                        annotations = pageAnnotationsMap[pageIndex].orEmpty(),
+                        translatedOverlay = translatedOverlaysByPage[pageIndex],
+                        readerTheme = readerTheme
                     )
                 }
             }
@@ -1743,7 +1757,9 @@ fun PdfPageItem(
     highlightRects: List<NormalizedTextRect> = emptyList(),
     activeHighlightRects: List<NormalizedTextRect> = emptyList(),
     activePulseKey: Int = 0,
-    annotations: List<PdfAnnotShape> = emptyList()
+    annotations: List<PdfAnnotShape> = emptyList(),
+    translatedOverlay: TranslatedPageOverlay? = null,
+    readerTheme: ReaderThemeMode = ReaderThemeMode.LIGHT
 ) {
     var bitmap by remember(renderEngine, pageIndex) {
         mutableStateOf(
@@ -1975,6 +1991,26 @@ fun PdfPageItem(
                             )
                         }
                     }
+                }
+            }
+            if (translatedOverlay != null && translatedOverlay.blocks.isNotEmpty()) {
+                val pageContext = LocalContext.current
+                val devanagariTypeface = remember(pageContext) {
+                    runCatching {
+                        androidx.core.content.res.ResourcesCompat.getFont(
+                            pageContext,
+                            com.example.R.font.noto_sans_devanagari
+                        )
+                    }.getOrNull()
+                }
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawTranslatedPageOverlay(
+                        overlay = translatedOverlay,
+                        bitmapWidth = imageBitmap.width.toFloat(),
+                        bitmapHeight = imageBitmap.height.toFloat(),
+                        readerTheme = readerTheme,
+                        devanagariTypeface = devanagariTypeface
+                    )
                 }
             }
         } else {

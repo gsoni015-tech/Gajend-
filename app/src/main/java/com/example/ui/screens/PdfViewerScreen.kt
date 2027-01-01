@@ -74,6 +74,7 @@ import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewSidebar
 import androidx.compose.material.icons.filled.WbSunny
@@ -127,12 +128,18 @@ import com.example.analytics.AppAnalytics
 import com.example.pdf.PdfPrintHelper
 import com.example.pdf.PdfToolsHelper
 import com.example.pdf.text.DocumentSearchUtils
+import com.example.pdf.translate.PdfLensTranslator
+import com.example.pdf.translate.TranslateLanguageInfo
+import com.example.pdf.translate.TranslatedPageOverlay
+import com.example.pdf.translate.TranslationUiStatus
 import com.example.pdf.word.PdfToWordResult
 import com.example.ui.components.ComposePdfViewer
 import com.example.ui.components.DocumentDetailsDialog
 import com.example.ui.components.PdfBookmarksSheet
 import com.example.ui.components.PdfSearchResultsListOverlay
+import com.example.ui.components.PdfTranslateFloatingBar
 import com.example.ui.components.PdfViewerScrollMode
+import com.example.ui.components.TranslateLanguagePickerDialog
 import com.example.ui.theme.BrandCrimson
 import com.example.ui.theme.BrandPrimary
 import com.example.ui.theme.TextPrimary
@@ -214,6 +221,58 @@ fun PdfViewerScreen(
     val ftsRepository = remember(context) { DocumentFtsSearchRepository(context) }
     var isRunningOcr by remember(entity.path) { mutableStateOf(false) }
     var ocrProgress by remember(entity.path) { mutableStateOf<OcrProgress?>(null) }
+
+    // Google Lens-style Multi-Language In-Place Translate State
+    var isTranslateActive by remember(entity.path) { mutableStateOf(false) }
+    var translateSourceLang by remember { mutableStateOf(TranslateLanguageInfo.AUTO_TAG) }
+    var translateTargetLang by remember { mutableStateOf("hi") }
+    var showTranslatedOverlay by remember(entity.path) { mutableStateOf(true) }
+    var showSourceLangPicker by remember { mutableStateOf(false) }
+    var showTargetLangPicker by remember { mutableStateOf(false) }
+    var translateRetryTrigger by remember { mutableIntStateOf(0) }
+    var translatedOverlaysByPage by remember(entity.path) {
+        mutableStateOf<Map<Int, TranslatedPageOverlay>>(emptyMap())
+    }
+    var translateStatus by remember(entity.path) {
+        mutableStateOf<TranslationUiStatus>(TranslationUiStatus.Idle)
+    }
+
+    LaunchedEffect(
+        isTranslateActive,
+        currentPage,
+        translateSourceLang,
+        translateTargetLang,
+        translateRetryTrigger,
+        allPdfTextLayoutMap,
+        unlockedFileForText
+    ) {
+        if (!isTranslateActive) return@LaunchedEffect
+        val pageIdx = (currentPage - 1).coerceAtLeast(0)
+        val activeFile = unlockedFileForText?.takeIf { it.exists() && it.canRead() } ?: file
+        val activeUri = if (activeFile == unlockedFileForText) null else entity.uriString
+        val docKey = "${activeFile.absolutePath}_${activeFile.lastModified()}"
+
+        val result = PdfLensTranslator.translatePage(
+            context = context,
+            docCacheKey = docKey,
+            file = activeFile,
+            uriString = activeUri,
+            pageIndex = pageIdx,
+            existingLayout = allPdfTextLayoutMap[pageIdx],
+            sourceLangTag = translateSourceLang,
+            targetLangTag = translateTargetLang,
+            onStatus = { status -> translateStatus = status }
+        )
+        result.onSuccess { overlay ->
+            translatedOverlaysByPage = translatedOverlaysByPage + (pageIdx to overlay)
+            // Keep overlay visible automatically when a new page finishes translating
+            if (overlay.blocks.isEmpty()) {
+                translateStatus = TranslationUiStatus.Error(
+                    "No translatable text detected on page ${pageIdx + 1}."
+                )
+            }
+        }
+    }
 
     val runDocumentOcr: (Boolean) -> Unit = { scanAll ->
         if (!isRunningOcr) {
@@ -639,6 +698,27 @@ fun PdfViewerScreen(
                             )
                         }
 
+                        // Google Lens-Style In-Place Translate Button
+                        IconButton(
+                            onClick = {
+                                if (!isTranslateActive) {
+                                    isSearchActive = false
+                                    isTranslateActive = true
+                                    showTranslatedOverlay = true
+                                } else {
+                                    isTranslateActive = false
+                                }
+                            },
+                            modifier = Modifier.testTag("viewer_translate_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Translate,
+                                contentDescription = if (isTranslateActive) "Close Translate" else "Translate document in-place",
+                                tint = if (isTranslateActive) BrandCrimson else BrandPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
                         // Horizontal / Vertical Slide Toggle Button
                         IconButton(
                             onClick = {
@@ -818,6 +898,21 @@ fun PdfViewerScreen(
                                     modifier = Modifier.testTag("viewer_run_ocr_option")
                                 )
                                 DropdownMenuItem(
+                                    text = { Text(if (isTranslateActive) "Hide Translate Overlay" else "Translate Page (Lens Overlay)") },
+                                    onClick = {
+                                        showMenu = false
+                                        if (!isTranslateActive) {
+                                            isSearchActive = false
+                                            isTranslateActive = true
+                                            showTranslatedOverlay = true
+                                        } else {
+                                            isTranslateActive = false
+                                        }
+                                    },
+                                    leadingIcon = { Icon(Icons.Default.Translate, null, modifier = Modifier.size(18.dp)) },
+                                    modifier = Modifier.testTag("viewer_translate_menu_option")
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Convert to Word (.docx)") },
                                     onClick = {
                                         showMenu = false
@@ -921,6 +1016,11 @@ fun PdfViewerScreen(
                 searchHighlightsByPage = searchHighlightsByPage,
                 activeSearchHighlightPageIndex = activeSearchMatch?.pageIndex,
                 activeSearchHighlightRects = activeSearchMatch?.highlightRects.orEmpty(),
+                translatedOverlaysByPage = if (isTranslateActive && showTranslatedOverlay) {
+                    translatedOverlaysByPage
+                } else {
+                    emptyMap()
+                },
                 showThumbnailBottomSheet = showThumbnailBottomSheet,
                 showThumbnailDrawer = showThumbnailDrawer,
                 showThumbnailStrip = showThumbnailStrip,
@@ -957,6 +1057,45 @@ fun PdfViewerScreen(
                     }
                 }
             )
+
+            // Google Lens-Style Floating Multi-Language Translate Bar
+            if (isTranslateActive) {
+                PdfTranslateFloatingBar(
+                    sourceLangTag = translateSourceLang,
+                    targetLangTag = translateTargetLang,
+                    showTranslated = showTranslatedOverlay,
+                    status = translateStatus,
+                    onOpenSourcePicker = { showSourceLangPicker = true },
+                    onOpenTargetPicker = { showTargetLangPicker = true },
+                    onSwapLanguages = {
+                        val effectiveSource = if (translateSourceLang == TranslateLanguageInfo.AUTO_TAG) {
+                            (translateStatus as? TranslationUiStatus.Ready)?.sourceLangTag
+                                ?: translatedOverlaysByPage[currentPage - 1]?.sourceLangTag
+                                ?: "en"
+                        } else {
+                            translateSourceLang
+                        }
+                        if (effectiveSource != translateTargetLang) {
+                            val newSource = translateTargetLang
+                            val newTarget = effectiveSource
+                            translateSourceLang = newSource
+                            translateTargetLang = newTarget
+                            translatedOverlaysByPage = emptyMap()
+                            showTranslatedOverlay = true
+                        }
+                    },
+                    onToggleShowTranslated = { showTranslatedOverlay = !showTranslatedOverlay },
+                    onRetry = {
+                        translatedOverlaysByPage = emptyMap()
+                        translateRetryTrigger++
+                    },
+                    onClose = {
+                        isTranslateActive = false
+                        translateStatus = TranslationUiStatus.Idle
+                    },
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
+            }
 
             // Multilingual Search Results List & Snippet Overlay
             if (isSearchActive) {
@@ -1482,6 +1621,40 @@ fun PdfViewerScreen(
                 searchQuery = query
             },
             onDismiss = { showExtractDialog = false }
+        )
+    }
+
+    if (showSourceLangPicker) {
+        TranslateLanguagePickerDialog(
+            title = "Translate From",
+            includeAutoDetect = true,
+            selectedTag = translateSourceLang,
+            onSelect = { lang ->
+                showSourceLangPicker = false
+                if (lang.tag != translateSourceLang) {
+                    translateSourceLang = lang.tag
+                    translatedOverlaysByPage = emptyMap()
+                    showTranslatedOverlay = true
+                }
+            },
+            onDismiss = { showSourceLangPicker = false }
+        )
+    }
+
+    if (showTargetLangPicker) {
+        TranslateLanguagePickerDialog(
+            title = "Translate To",
+            includeAutoDetect = false,
+            selectedTag = translateTargetLang,
+            onSelect = { lang ->
+                showTargetLangPicker = false
+                if (lang.tag != translateTargetLang) {
+                    translateTargetLang = lang.tag
+                    translatedOverlaysByPage = emptyMap()
+                    showTranslatedOverlay = true
+                }
+            },
+            onDismiss = { showTargetLangPicker = false }
         )
     }
 }
